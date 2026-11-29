@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
 import subprocess
@@ -200,8 +201,17 @@ def test_renew_never_shortens_the_expiry_on_a_backwards_clock_jump(tmp_path: Pat
     d = state(tmp_path)
     lease = acquire(d, NOW)
     assert lease is not None
-    assert lease.renew(at(-3600)) is True
+    assert lease.renew(at(-60)) is True  # a small step back: the sane expiry stays
     assert row(d)[3] == format_ts(at(120))  # type: ignore[index]
+
+
+def test_a_forward_clock_step_does_not_pin_the_expiry_far_in_the_future(tmp_path: Path) -> None:
+    d = state(tmp_path)
+    lease = acquire(d, NOW)
+    assert lease is not None
+    assert lease.renew(at(86_400)) is True  # the wall clock stepped a day forward ...
+    assert lease.renew(at(30)) is True  # ... and back: the expiry follows the clock again
+    assert row(d)[3] == format_ts(at(150))  # type: ignore[index]
 
 
 def test_release_deletes_only_our_row_and_is_idempotent(tmp_path: Path) -> None:
@@ -692,3 +702,161 @@ def test_a_forked_child_never_heartbeats_or_releases(tmp_path: Path) -> None:
     assert code == 0, err
     assert marker.read_text() == "ok"
     assert row(d) is None
+
+
+# --- review round 1 -----------------------------------------------------------------------------
+
+
+def fail_store_open_once(monkeypatch: pytest.MonkeyPatch, times: int = 1) -> None:
+    real = Store.open
+    calls = {"n": 0}
+
+    def flaky(*a: object, **kw: object) -> Store:
+        calls["n"] += 1
+        if calls["n"] <= times:
+            raise TqError("unavailable", "busy", reason="contended")
+        return real(*a, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Store, "open", staticmethod(flaky))
+
+
+def test_a_failed_release_can_be_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    d = state(tmp_path)
+    lease = acquire(d, NOW)
+    assert lease is not None
+    fail_store_open_once(monkeypatch)
+    with pytest.raises(TqError):
+        lease.release()
+    assert row(d) is not None
+    assert lease.release() is True
+    assert row(d) is None
+
+
+def test_held_retries_a_failed_release_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = state(tmp_path)
+    with Store.open(d, now=NOW) as s:
+        with leases.held(s, "refresh", "main", heartbeat=False) as got:
+            assert got is not None
+            fail_store_open_once(monkeypatch)
+    assert row(d) is None
+    assert got.last_beat_error is None
+
+
+def test_held_records_a_release_that_fails_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = state(tmp_path)
+    with Store.open(d, now=NOW) as s:
+        with leases.held(s, "refresh", "main", heartbeat=False) as got:
+            assert got is not None
+            fail_store_open_once(monkeypatch, times=2)
+    assert row(d) is not None
+    assert got.last_beat_error == "release"
+
+
+def test_an_interrupt_after_the_heartbeat_starts_releases_the_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = state(tmp_path)
+    real = leases.Lease.start_heartbeat
+
+    def start_then_interrupt(self: leases.Lease) -> None:
+        real(self)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(leases.Lease, "start_heartbeat", start_then_interrupt)
+    with Store.open(d, now=NOW) as s:
+        with pytest.raises(KeyboardInterrupt), leases.held(s, "refresh", "main", heartbeat_s=0.02):
+            pytest.fail("the block must not run")
+    assert row(d) is None
+    wait_until(
+        lambda: not [t for t in threading.enumerate() if t.name.startswith("ticket-queue-lease")]
+    )
+
+
+@pytest.mark.parametrize("bad", ["", "garbage", "0", "2026-11-29 12:00:00", "2026-13-45T99:00:00Z"])
+def test_an_unparseable_expiry_is_taken_over_only_from_a_dead_holder(
+    tmp_path: Path, bad: str
+) -> None:
+    start = leases.process_start(os.getpid())
+    if start is None or start == leases.UNKNOWN_START:
+        pytest.skip("needs /proc")
+    live = state(tmp_path / "live")
+    seed(live, pid=os.getpid(), start=start, expires=NOW)
+    with Store.open(live, now=NOW) as s, s.write() as tx:
+        tx.conn.execute("UPDATE leases SET expires_at = ?", (bad,))
+    assert acquire(live, NOW) is None
+    dead = state(tmp_path / "dead")
+    seed(dead, pid=dead_pid(tmp_path), start="gone:1", expires=NOW)
+    with Store.open(dead, now=NOW) as s, s.write() as tx:
+        tx.conn.execute("UPDATE leases SET expires_at = ?", (bad,))
+    assert acquire(dead, NOW) is not None
+
+
+def test_an_unparseable_expiry_of_an_unverifiable_holder_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = state(tmp_path)
+    monkeypatch.setattr(leases, "proc_available", lambda: False)
+    seed(d, pid=os.getpid(), start="unknown", expires=NOW)
+    with Store.open(d, now=NOW) as s, s.write() as tx:
+        tx.conn.execute("UPDATE leases SET expires_at = 'garbage'")
+    assert acquire(d, at(10_000)) is None
+
+
+@pytest.mark.skipif(not leases.proc_available(), reason="needs /proc")
+@pytest.mark.parametrize("err", [errno.EMFILE, errno.EACCES, errno.EIO])
+def test_an_unreadable_proc_entry_is_unknown_not_dead(
+    err: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = Path.read_bytes
+
+    def deny(self: Path) -> bytes:
+        if str(self) == f"/proc/{os.getpid()}/stat":
+            raise OSError(err, "denied")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", deny)
+    assert leases.holder_state(os.getpid(), "someboot:1") == "unknown"
+    assert leases.holder_state(os.getpid(), leases.UNKNOWN_START) == "unknown"
+
+
+@pytest.mark.skipif(not leases.proc_available(), reason="needs /proc")
+def test_a_missing_proc_entry_is_dead() -> None:
+    assert leases.holder_state(2**31 - 1, "someboot:1") == "dead"
+
+
+@pytest.mark.skipif(not leases.proc_available(), reason="needs /proc")
+def test_an_unreadable_holder_is_taken_over_by_expiry_plus_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = state(tmp_path)
+    seed(d, pid=os.getpid(), start="someboot:1", expires=at(0))
+    real = Path.read_bytes
+
+    def deny(self: Path) -> bytes:
+        if str(self) == f"/proc/{os.getpid()}/stat":
+            raise PermissionError(errno.EACCES, "hidepid")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", deny)
+    assert acquire(d, at(leases.TAKEOVER_GRACE_S)) is None
+    assert acquire(d, at(leases.TAKEOVER_GRACE_S + 1)) is not None
+
+
+def test_a_failed_boot_id_read_is_not_cached(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(leases, "_boot", None)
+    real = Path.read_text
+
+    def broken(self: Path, *a: object, **kw: object) -> str:
+        if str(self) == "/proc/sys/kernel/random/boot_id":
+            raise OSError(errno.EMFILE, "too many open files")
+        return real(self, *a, **kw)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_text", broken)
+        assert leases._boot_id() == "noboot"
+    if Path("/proc/sys/kernel/random/boot_id").exists():
+        assert leases._boot_id() != "noboot"

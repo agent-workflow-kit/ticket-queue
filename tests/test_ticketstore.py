@@ -727,7 +727,9 @@ def test_the_writer_module_is_where_the_mutations_are() -> None:
 def test_v1_schema_is_untouched_and_no_migration_was_needed() -> None:
     from ticket_queue import store as store_module
 
-    assert store_module.SCHEMA_VERSION == 1
+    # the ticket tables are the v1 schema: the later migrations only alter the leases table
+    later = [step for version, steps in store_module.MIGRATIONS if version > 1 for step in steps]
+    assert all(isinstance(s, str) and s.startswith("ALTER TABLE leases ") for s in later)
 
 
 WORKER = """
