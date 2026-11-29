@@ -430,10 +430,20 @@ def test_other_platforms_fall_back_to_realpath(
     assert inputfile.read_text_file(f, cap=10, what="x") == "hello"
 
 
-def test_config_reader_shares_the_descriptor_path_resolution() -> None:
-    from ticket_queue import config
-
-    assert config._descriptor_path is inputfile.fd_path
+def test_fd_path_other_platforms_without_a_path_uses_dev_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "f.txt").write_text("x")
+    dir_fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        fd = os.open("f.txt", os.O_RDONLY, dir_fd=dir_fd)
+        try:
+            monkeypatch.setattr(sys, "platform", "freebsd14")
+            assert inputfile.fd_path(fd) == os.path.realpath(f"/dev/fd/{fd}")
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
 
 
 def test_fd_path_resolves_a_descriptor_without_a_path(tmp_path: Path) -> None:

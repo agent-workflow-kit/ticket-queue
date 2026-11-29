@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from ticket_queue import config as config_module
+from ticket_queue import inputfile
 from ticket_queue.config import Config, default_config_path, load_config
 from ticket_queue.exitcodes import TqError
 
@@ -418,7 +419,7 @@ def test_proc_file_check_applies_to_the_resolved_path(
     monkeypatch: pytest.MonkeyPatch, cfg_dir: Path
 ) -> None:
     path = write(cfg_dir / "config.yaml", "")
-    monkeypatch.setattr(config_module, "_descriptor_path", lambda fd: "/proc/1/environ")
+    monkeypatch.setattr(inputfile, "fd_path", lambda fd: "/proc/1/environ")
     assert "/proc" in refusal(path).message
 
 
@@ -869,6 +870,6 @@ def test_unresolvable_descriptor_path_is_refused(
     monkeypatch: pytest.MonkeyPatch, cfg_dir: Path
 ) -> None:
     path = write(cfg_dir / "config.yaml", "")
-    monkeypatch.setattr(config_module, "_descriptor_path", lambda fd: None)
+    monkeypatch.setattr(inputfile, "fd_path", lambda fd: None)
     err = refusal(path)
     assert err.reason == "unsafe_path" and "location is unknown" in err.message

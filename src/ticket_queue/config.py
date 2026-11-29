@@ -115,11 +115,6 @@ def _check_owner_and_mode(st: os.stat_result, what: str) -> None:
         )
 
 
-# The descriptor-path resolution and the refused-location check are shared with the input file
-# reader (``inputfile.fd_path``, ``inputfile.is_refused_location``); the tests patch this name.
-_descriptor_path = inputfile.fd_path
-
-
 def _read_text(path: str, what: str, *, dir_fd: int | None = None) -> str:
     """Open ``path`` as interface.md's file-reader rules say and return its strict UTF-8 text.
 
@@ -140,7 +135,7 @@ def _read_text(path: str, what: str, *, dir_fd: int | None = None) -> str:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise _unsafe(f"{what} is not a regular file")
-        resolved = _descriptor_path(fd)
+        resolved = inputfile.fd_path(fd)
         if resolved is None:
             raise _unsafe(f"{what} cannot be checked (its location is unknown)")
         if inputfile.is_refused_location(resolved):
