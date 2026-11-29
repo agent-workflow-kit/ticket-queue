@@ -1006,15 +1006,13 @@ def test_a_stream_is_closed_after_a_closed_stdout_and_after_an_error(
     assert (code, out) == (1, "a\n") and "internal error" in err
 
 
-def test_export_memory_stays_flat_on_a_large_log(tmp_path: Path) -> None:
-    home = tmp_path
+def _export_peak_kib(home: Path, lines: int) -> int:
     state = home / "state" / "ticket-queue"
     state.mkdir(parents=True, mode=0o700)
     one = line(1)
-    count = (32 * 1024 * 1024) // len(one)
     with open(state / "log.jsonl", "wb") as f:
         os.fchmod(f.fileno(), 0o600)
-        for i in range(1, count + 1):
+        for i in range(1, lines + 1):
             f.write(one.replace(b'"seq":1,', b'"seq":%d,' % i, 1))
     script = (
         "import resource, sys\n"
@@ -1034,7 +1032,15 @@ def test_export_memory_stays_flat_on_a_large_log(tmp_path: Path) -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    assert int(proc.stderr.strip()) < 90 * 1024  # KiB; a joined 32 MiB output would add ~70 MiB
+    return int(proc.stderr.strip())
+
+
+def test_export_memory_stays_flat_on_a_large_log(tmp_path: Path) -> None:
+    # Compare against a one-line log so the interpreter and import baseline
+    # (which grows as the package grows) does not count against the export.
+    baseline = _export_peak_kib(tmp_path / "small", 1)
+    peak = _export_peak_kib(tmp_path / "large", (32 * 1024 * 1024) // len(line(1)))
+    assert peak - baseline < 40 * 1024  # KiB; a joined 32 MiB output would add ~70 MiB
 
 
 def test_export_to_a_closed_pipe_exits_zero_quietly(tmp_path: Path) -> None:
