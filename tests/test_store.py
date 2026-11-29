@@ -10,6 +10,7 @@ import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -89,10 +90,17 @@ def test_state_directory_follows_xdg_state_home() -> None:
     assert statedir.state_directory({"HOME": "/h"}) == Path("/h/.local/state/ticket-queue")
 
 
-def test_the_log_uses_the_same_state_directory(tmp_path: Path) -> None:
+def test_the_log_uses_the_same_state_directory() -> None:
     assert logs.default_directory() == statedir.state_directory()
-    # the autouse isolation points the state directory into the test's own home
-    assert str(statedir.state_directory()).startswith(os.environ["HOME"])
+
+
+def test_the_default_state_directory_is_inside_the_isolated_home() -> None:
+    # the autouse isolation points HOME and XDG_STATE_HOME at the test's own directory
+    home = Path(os.environ["HOME"])
+    xdg = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg) if xdg else home / ".local" / "state"
+    assert statedir.state_directory() == base / "ticket-queue"
+    assert statedir.state_directory().is_relative_to(home)
 
 
 # --- creation and modes ---------------------------------------------------------------------------
@@ -249,14 +257,17 @@ def test_a_symlinked_sidecar_is_refused(tmp_path: Path, suffix: str) -> None:
     assert target.read_text() == "keep"
 
 
+@pytest.mark.parametrize("bad", [0o644, 0o700, 0o400])
 @pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
-def test_a_loose_sidecar_is_refused(tmp_path: Path, suffix: str) -> None:
+def test_a_sidecar_that_is_not_exactly_0600_is_refused(
+    tmp_path: Path, suffix: str, bad: int
+) -> None:
     d = state(tmp_path)
     with Store.open(d, now=NOW):
         pass
     side = d / f"state.db{suffix}"
     side.write_bytes(b"")
-    os.chmod(side, 0o644)
+    os.chmod(side, bad)
     with pytest.raises(TqError) as e:
         Store.open(d, now=NOW)
     assert e.value.reason == "unsafe_path"
@@ -309,6 +320,71 @@ def test_a_foreign_sqlite_database_is_unreadable_and_not_modified(tmp_path: Path
     assert p.read_bytes() == before
 
 
+def foreign_db(tmp_path: Path, *, app: int, version: int, ddl: tuple[str, ...] = ()) -> Path:
+    d = state(tmp_path)
+    d.mkdir(parents=True)
+    os.chmod(d, 0o700)
+    p = d / "state.db"
+    db = sqlite3.connect(p, isolation_level=None)
+    try:
+        for statement in ddl:
+            db.execute(statement)
+        db.execute(f"PRAGMA application_id = {app}")
+        db.execute(f"PRAGMA user_version = {version}")
+    finally:
+        db.close()
+    os.chmod(p, 0o600)
+    return d
+
+
+@pytest.mark.parametrize(
+    ("app", "version", "ddl"),
+    [
+        (0, 1, ("CREATE TABLE other (x)",)),
+        (0, 1, ()),
+        (store.APPLICATION_ID, 1, ()),
+        (store.APPLICATION_ID, 1, ("CREATE TABLE other (x)",)),
+        (0x1234, 5, ("CREATE TABLE other (x)",)),
+        (0x1234, 99, ("CREATE TABLE other (x)",)),
+        (0, 99, ("CREATE TABLE other (x)",)),
+        (0x1234, 0, ()),
+    ],
+)
+def test_a_file_that_is_not_our_store_is_unavailable_never_schema_newer(
+    tmp_path: Path, app: int, version: int, ddl: tuple[str, ...]
+) -> None:
+    d = foreign_db(tmp_path, app=app, version=version, ddl=ddl)
+    p = d / "state.db"
+    before = p.read_bytes()
+    with pytest.raises(TqError) as e:
+        Store.open(d, now=NOW)
+    assert (e.value.code, e.value.exit_code) == ("unavailable", 12)
+    assert "hint" in e.value.message.lower()
+    assert p.read_bytes() == before  # never migrated or written
+
+
+def test_our_store_with_a_table_missing_is_unreadable(tmp_path: Path) -> None:
+    d = state(tmp_path)
+    with Store.open(d, now=NOW):
+        pass
+    with sqlite3.connect(d / "state.db", isolation_level=None) as db:
+        db.execute("DROP TABLE events")
+    with pytest.raises(TqError) as e:
+        Store.open(d, now=NOW)
+    assert (e.value.code, e.value.exit_code) == ("unavailable", 12)
+
+
+def test_our_store_without_its_seq_row_is_unreadable(tmp_path: Path) -> None:
+    d = state(tmp_path)
+    with Store.open(d, now=NOW):
+        pass
+    with sqlite3.connect(d / "state.db", isolation_level=None) as db:
+        db.execute("DELETE FROM meta WHERE key = 'seq'")
+    with pytest.raises(TqError) as e:
+        Store.open(d, now=NOW)
+    assert e.value.code == "unavailable"
+
+
 def test_a_zeroed_database_page_is_unreadable(tmp_path: Path) -> None:
     d = state(tmp_path)
     with Store.open(d, now=NOW):
@@ -332,11 +408,13 @@ def test_a_newer_schema_is_refused_and_left_alone(tmp_path: Path) -> None:
     with sqlite3.connect(p) as db:
         db.execute(f"PRAGMA user_version = {store.SCHEMA_VERSION + 1}")
     before_version = user_version(p)
+    before = p.read_bytes()
     with pytest.raises(TqError) as e:
         Store.open(d, now=NOW)
     assert (e.value.code, e.value.exit_code) == ("schema_newer", 12)
     assert str(store.SCHEMA_VERSION + 1) in e.value.message
     assert user_version(p) == before_version
+    assert p.read_bytes() == before
 
 
 def test_migrating_up_keeps_data_and_is_additive(
@@ -372,11 +450,11 @@ def test_a_failing_migration_rolls_back_every_step(
         store.SCHEMA_VERSION + 1,
         ("CREATE TABLE half_done (x)", "ALTER TABLE no_such_table ADD COLUMN y"),
     )
-    monkeypatch.setattr(store, "MIGRATIONS", (*store.MIGRATIONS, bad))
-    monkeypatch.setattr(store, "SCHEMA_VERSION", store.SCHEMA_VERSION + 1)
-    with pytest.raises(sqlite3.Error):
-        Store.open(d, now=NOW)
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(store, "MIGRATIONS", (*store.MIGRATIONS, bad))
+        m.setattr(store, "SCHEMA_VERSION", store.SCHEMA_VERSION + 1)
+        with pytest.raises(sqlite3.Error):
+            Store.open(d, now=NOW)
     assert "half_done" not in tables(d / "state.db")
     assert user_version(d / "state.db") == store.SCHEMA_VERSION
 
@@ -384,6 +462,7 @@ def test_a_failing_migration_rolls_back_every_step(
 KILLED_MIGRATION = """
 import sys, time
 from pathlib import Path
+from typing import Any
 from ticket_queue import store
 d, marker = Path(sys.argv[1]), Path(sys.argv[2])
 def slow(conn):
@@ -498,6 +577,7 @@ def test_a_naive_now_is_refused(tmp_path: Path) -> None:
 WRITER = """
 import sys
 from pathlib import Path
+from typing import Any
 from ticket_queue.store import Store
 with Store.open(Path(sys.argv[1])) as s, s.write() as tx:
     tx.set_meta("k", sys.argv[2])
@@ -523,6 +603,7 @@ def test_a_read_command_sees_one_snapshot_while_a_writer_commits(tmp_path: Path)
 HOLDER = """
 import sys, time
 from pathlib import Path
+from typing import Any
 from ticket_queue.store import Store
 d, marker = Path(sys.argv[1]), Path(sys.argv[2])
 with Store.open(d) as s, s.write() as tx:
@@ -566,6 +647,7 @@ def test_a_second_writer_gets_contended_and_readers_never_wait(tmp_path: Path) -
 STRESS = """
 import sys, time
 from pathlib import Path
+from typing import Any
 from ticket_queue.store import Store
 from ticket_queue.logs import LogFile
 d, n, go = Path(sys.argv[1]), int(sys.argv[2]), Path(sys.argv[3])
@@ -703,3 +785,419 @@ def test_meta_values_are_text_and_replaced(tmp_path: Path) -> None:
             with pytest.raises(TypeError):
                 tx.set_meta("k", 5)  # type: ignore[arg-type]
         assert store.META_HIDDEN_HASH == "hidden.hash"
+
+
+# --- the file that was checked is the file that is opened -----------------------------------------
+
+
+def _victim(tmp_path: Path) -> Path:
+    victim = state(tmp_path) / "victim"
+    victim.write_bytes(b"")
+    os.chmod(victim, 0o600)
+    return victim
+
+
+def _assert_untouched(victim: Path) -> None:
+    assert victim.stat().st_size == 0
+    for suffix in store.SIDECARS:
+        assert not Path(f"{victim}{suffix}").exists()
+
+
+@pytest.mark.parametrize("how", ["rename", "unlink"])
+def test_a_path_swapped_for_a_link_during_open_is_refused_and_nothing_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    d = state(tmp_path)
+    with Store.open(d, now=NOW):
+        pass
+    victim = _victim(tmp_path)
+    real_connect = sqlite3.connect
+
+    def swapping(database: object, *args: object, **kwargs: object) -> sqlite3.Connection:
+        db = d / "state.db"
+        if how == "rename":
+            os.rename(db, d / "moved.db")
+        else:
+            os.unlink(db)  # the freed inode must not be recyclable while the checked fd is open
+        os.symlink(victim, db)
+        return real_connect(database, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sqlite3, "connect", swapping)
+    with pytest.raises(TqError) as e:
+        Store.open(d, now=NOW)
+    assert e.value.reason == "unsafe_path"
+    _assert_untouched(victim)
+
+
+def test_a_path_swapped_for_another_regular_file_during_open_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = state(tmp_path)
+    with Store.open(d, now=NOW):
+        pass
+    victim = _victim(tmp_path)
+    real_connect = sqlite3.connect
+
+    def swapping(database: object, *args: object, **kwargs: object) -> sqlite3.Connection:
+        os.rename(victim, d / "state.db")  # replaces the checked file with another regular one
+        return real_connect(database, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sqlite3, "connect", swapping)
+    with pytest.raises(TqError) as e:
+        Store.open(d, now=NOW)
+    assert e.value.reason == "unsafe_path"
+    assert (d / "state.db").stat().st_size == 0 and not (d / "state.db-wal").exists()
+
+
+# --- the shared counter never reuses an orphan line's number --------------------------------------
+
+
+def test_next_seq_is_past_an_orphan_log_line_and_the_next_append_is_past_that(
+    tmp_path: Path,
+) -> None:
+    d = state(tmp_path)
+    log = LogFile(d, 10**6, 3)
+    with Store.open(d, now=NOW) as s:
+        with pytest.raises(KeyError), s.write() as tx:
+            assert tx.append_log(log, rec())["seq"] == 1
+            raise KeyError("rolled back")  # leaves an orphan line with seq 1
+        with s.write() as tx:
+            event_seq = tx.next_seq()
+            assert event_seq == 2
+            assert tx.append_log(log, rec())["seq"] == 3
+        with s.write() as tx:
+            assert tx.next_seq() == 4
+    seqs = [r["seq"] for r in log.records()]
+    assert seqs == [1, 3] and event_seq not in seqs
+
+
+# --- the connection wait is bounded by one budget -------------------------------------------------
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class _Result:
+    def __init__(self, row: tuple[object, ...]) -> None:
+        self._row = row
+
+    def fetchone(self) -> tuple[object, ...]:
+        return self._row
+
+
+class ConnProxy:
+    """Delegates to a real connection; ``rules`` may intercept a statement."""
+
+    def __init__(self, conn: sqlite3.Connection, rules: dict[str, object]) -> None:
+        self._conn = conn
+        self._rules = rules
+        self.busy: list[int] = []
+
+    def execute(self, sql: str, *args: Any) -> Any:
+        if sql.startswith("PRAGMA busy_timeout ="):
+            self.busy.append(int(sql.split("=")[1]))
+        rule = self._rules.get(sql)
+        if isinstance(rule, BaseException):
+            raise rule
+        if rule is not None:
+            return _Result((rule,))
+        return self._conn.execute(sql, *args)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._conn, name)
+
+
+def _busy_error() -> sqlite3.OperationalError:
+    exc = sqlite3.OperationalError("database is locked")
+    exc.sqlite_errorcode = 5  # type: ignore[attr-defined]
+    return exc
+
+
+def test_the_busy_wait_per_attempt_never_exceeds_the_time_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = FakeClock()
+    monkeypatch.setattr(store, "_monotonic", clock.monotonic)
+    monkeypatch.setattr(store, "_sleep", clock.sleep)
+    conn = sqlite3.connect(tmp_path / "x.db", isolation_level=None)
+    proxy = ConnProxy(conn, {"PRAGMA application_id": _busy_error()})
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            store._prepare_retrying(proxy, tmp_path, 5.0)  # type: ignore[arg-type]
+    finally:
+        conn.close()
+    waits = proxy.busy
+    assert waits and waits[0] <= 5000
+    assert waits == sorted(waits, reverse=True)  # each attempt waits at most what is left
+    assert waits[-1] < 50
+    assert clock.now - 1000.0 <= 5.0 + 0.1  # the whole wait stays inside the budget
+
+
+def test_a_journal_mode_that_stays_put_is_unavailable_not_contended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = FakeClock()
+    monkeypatch.setattr(store, "_monotonic", clock.monotonic)
+    monkeypatch.setattr(store, "_sleep", clock.sleep)
+    conn = sqlite3.connect(tmp_path / "x.db", isolation_level=None)
+    proxy = ConnProxy(
+        conn, {"PRAGMA journal_mode": "delete", "PRAGMA journal_mode = WAL": "delete"}
+    )
+    try:
+        with pytest.raises(TqError) as e:
+            store._enable_wal(proxy, clock.now + 1.0)  # type: ignore[arg-type]
+    finally:
+        conn.close()
+    assert (e.value.code, e.value.reason, e.value.exit_code) == ("unavailable", None, 12)
+    assert "contended" not in e.value.message and "busy" not in e.value.message
+
+
+# --- the v1 schema is pinned ----------------------------------------------------------------------
+
+V1_SCHEMA: dict[str, dict[str, object]] = {
+    "accounts": {
+        "columns": [
+            ("site", "TEXT", 1, None, 1),
+            ("account_id", "TEXT", 1, None, 2),
+            ("display_name", "TEXT", 0, None, 0),
+            ("fetched_at", "TEXT", 1, None, 0),
+        ],
+        "indexes": {
+            "sqlite_autoindex_accounts_1": ((1, "pk", 0), [(0, "site"), (1, "account_id")])
+        },
+        "foreign_keys": [],
+    },
+    "aliases": {
+        "columns": [
+            ("site", "TEXT", 1, None, 1),
+            ("alias_key", "TEXT", 1, None, 2),
+            ("key", "TEXT", 1, None, 0),
+        ],
+        "indexes": {
+            "aliases_key": ((0, "c", 0), [(0, "site"), (2, "key")]),
+            "sqlite_autoindex_aliases_1": ((1, "pk", 0), [(0, "site"), (1, "alias_key")]),
+        },
+        "foreign_keys": [],
+    },
+    "board_members": {
+        "columns": [
+            ("site", "TEXT", 1, None, 1),
+            ("key", "TEXT", 1, None, 2),
+            ("board", "TEXT", 1, None, 3),
+            ("first_seen", "TEXT", 1, None, 0),
+            ("last_seen", "TEXT", 1, None, 0),
+        ],
+        "indexes": {
+            "board_members_board": ((0, "c", 0), [(2, "board")]),
+            "sqlite_autoindex_board_members_1": (
+                (1, "pk", 0),
+                [(0, "site"), (1, "key"), (2, "board")],
+            ),
+        },
+        "foreign_keys": [],
+    },
+    "boards": {
+        "columns": [
+            ("name", "TEXT", 0, None, 1),
+            ("source_hash", "TEXT", 0, None, 0),
+            ("last_refresh_at", "TEXT", 0, None, 0),
+            ("last_full_at", "TEXT", 0, None, 0),
+            ("last_notified_at", "TEXT", 0, None, 0),
+            ("watermark", "TEXT", 0, None, 0),
+            ("status", "TEXT", 0, None, 0),
+            ("status_since", "TEXT", 0, None, 0),
+            ("error_json", "TEXT", 0, None, 0),
+            ("retry_after", "TEXT", 0, None, 0),
+            ("truncated", "INTEGER", 1, "0", 0),
+        ],
+        "indexes": {"sqlite_autoindex_boards_1": ((1, "pk", 0), [(0, "name")])},
+        "foreign_keys": [],
+    },
+    "claims": {
+        "columns": [
+            ("site", "TEXT", 1, None, 1),
+            ("key", "TEXT", 1, None, 2),
+            ("claimed_key", "TEXT", 0, None, 0),
+            ("holder", "TEXT", 0, None, 0),
+            ("labels_json", "TEXT", 1, "'[]'", 0),
+            ("claimed_at", "TEXT", 1, None, 0),
+            ("renewed_at", "TEXT", 1, None, 0),
+            ("expires_at", "TEXT", 1, None, 0),
+            ("ttl_s", "INTEGER", 1, None, 0),
+            ("last_state", "TEXT", 0, None, 0),
+        ],
+        "indexes": {"sqlite_autoindex_claims_1": ((1, "pk", 0), [(0, "site"), (1, "key")])},
+        "foreign_keys": [],
+    },
+    "events": {
+        "columns": [
+            ("event_id", "TEXT", 1, None, 1),
+            ("seq", "INTEGER", 1, None, 0),
+            ("hook", "TEXT", 1, None, 0),
+            ("entry_cmd_sha256", "TEXT", 1, None, 2),
+            ("payload_json", "TEXT", 1, None, 0),
+            ("created_at", "TEXT", 1, None, 0),
+            ("attempts", "INTEGER", 1, "0", 0),
+            ("next_attempt_at", "TEXT", 0, None, 0),
+            ("lease_until", "TEXT", 0, None, 0),
+            ("delivered_at", "TEXT", 0, None, 0),
+        ],
+        "indexes": {
+            "events_undelivered": ((0, "c", 1), [(1, "seq")]),
+            "events_seq": ((0, "c", 0), [(1, "seq")]),
+            "sqlite_autoindex_events_1": ((1, "pk", 0), [(0, "event_id"), (3, "entry_cmd_sha256")]),
+        },
+        "foreign_keys": [],
+    },
+    "leases": {
+        "columns": [
+            ("object", "TEXT", 0, None, 1),
+            ("holder_pid", "INTEGER", 1, None, 0),
+            ("holder_start", "TEXT", 1, None, 0),
+            ("expires_at", "TEXT", 1, None, 0),
+        ],
+        "indexes": {"sqlite_autoindex_leases_1": ((1, "pk", 0), [(0, "object")])},
+        "foreign_keys": [],
+    },
+    "meta": {
+        "columns": [("key", "TEXT", 0, None, 1), ("value", "TEXT", 1, None, 0)],
+        "indexes": {"sqlite_autoindex_meta_1": ((1, "pk", 0), [(0, "key")])},
+        "foreign_keys": [],
+    },
+    "pins": {
+        "columns": [
+            ("site", "TEXT", 1, None, 1),
+            ("key", "TEXT", 1, None, 2),
+            ("pin_position", "INTEGER", 1, None, 0),
+            ("created_at", "TEXT", 1, None, 0),
+            ("expires_at", "TEXT", 0, None, 0),
+        ],
+        "indexes": {"sqlite_autoindex_pins_1": ((1, "pk", 0), [(0, "site"), (1, "key")])},
+        "foreign_keys": [],
+    },
+    "rerank_results": {
+        "columns": [
+            ("board", "TEXT", 1, None, 1),
+            ("input_hash", "TEXT", 1, None, 2),
+            ("run_id", "TEXT", 0, None, 0),
+            ("result_json", "TEXT", 1, None, 0),
+            ("validated_at", "TEXT", 0, None, 0),
+            ("sandbox_active", "INTEGER", 0, None, 0),
+            ("duration_ms", "INTEGER", 0, None, 0),
+            ("cost_usd", "REAL", 0, None, 0),
+            ("expires_at", "TEXT", 0, None, 0),
+        ],
+        "indexes": {
+            "sqlite_autoindex_rerank_results_1": ((1, "pk", 0), [(0, "board"), (1, "input_hash")])
+        },
+        "foreign_keys": [],
+    },
+    "rerank_runs": {
+        "columns": [("day", "TEXT", 0, None, 1), ("started", "INTEGER", 1, "0", 0)],
+        "indexes": {"sqlite_autoindex_rerank_runs_1": ((1, "pk", 0), [(0, "day")])},
+        "foreign_keys": [],
+    },
+    "skips": {
+        "columns": [
+            ("site", "TEXT", 1, None, 1),
+            ("key", "TEXT", 1, None, 2),
+            ("source", "TEXT", 1, None, 0),
+            ("reason", "TEXT", 0, None, 0),
+            ("until", "TEXT", 0, None, 0),
+            ("created_at", "TEXT", 1, None, 0),
+            ("actor", "TEXT", 0, None, 0),
+        ],
+        "indexes": {"sqlite_autoindex_skips_1": ((1, "pk", 0), [(0, "site"), (1, "key")])},
+        "foreign_keys": [],
+    },
+    "ticket_state": {
+        "columns": [
+            ("site", "TEXT", 1, None, 1),
+            ("key", "TEXT", 1, None, 2),
+            ("consecutive_failures", "INTEGER", 1, "0", 0),
+            ("last_failure_at", "TEXT", 0, None, 0),
+        ],
+        "indexes": {"sqlite_autoindex_ticket_state_1": ((1, "pk", 0), [(0, "site"), (1, "key")])},
+        "foreign_keys": [],
+    },
+    "tickets": {
+        "columns": [
+            ("site", "TEXT", 1, None, 1),
+            ("key", "TEXT", 1, None, 2),
+            ("ticket_json", "TEXT", 1, None, 0),
+            ("description", "TEXT", 0, None, 0),
+            ("description_read_at", "TEXT", 0, None, 0),
+            ("degraded", "INTEGER", 1, "0", 0),
+            ("read_at", "TEXT", 1, None, 0),
+            ("gone_at", "TEXT", 0, None, 0),
+            ("hidden_at", "TEXT", 0, None, 0),
+            ("state_since", "TEXT", 0, None, 0),
+            ("first_seen", "TEXT", 1, None, 0),
+            ("last_seen", "TEXT", 1, None, 0),
+            ("updated_remote", "TEXT", 0, None, 0),
+        ],
+        "indexes": {"sqlite_autoindex_tickets_1": ((1, "pk", 0), [(0, "site"), (1, "key")])},
+        "foreign_keys": [],
+    },
+}
+
+
+def schema_snapshot(path: Path) -> dict[str, dict[str, object]]:
+    out: dict[str, dict[str, object]] = {}
+    with sqlite3.connect(path) as db:
+        names = [
+            r[0]
+            for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        ]
+        for name in names:
+            columns = [tuple(r[1:]) for r in db.execute(f'PRAGMA table_info("{name}")')]
+            indexes = {}
+            for row in db.execute(f'PRAGMA index_list("{name}")'):
+                cols = [tuple(c[1:3]) for c in db.execute(f'PRAGMA index_info("{row[1]}")')]
+                indexes[row[1]] = (tuple(row[2:]), cols)
+            fks = [tuple(r[1:]) for r in db.execute(f'PRAGMA foreign_key_list("{name}")')]
+            out[name] = {"columns": columns, "indexes": indexes, "foreign_keys": fks}
+        objects = [
+            r[0]
+            for r in db.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('view', 'trigger') ORDER BY name"
+            )
+        ]
+    assert objects == []
+    return out
+
+
+def test_the_v1_schema_is_pinned(tmp_path: Path) -> None:
+    d = state(tmp_path)
+    with Store.open(d, now=NOW):
+        pass
+    assert schema_snapshot(d / "state.db") == V1_SCHEMA
+
+
+# --- the outbox key -------------------------------------------------------------------------------
+
+
+def test_several_entries_of_one_event_share_event_id_and_seq(tmp_path: Path) -> None:
+    with Store.open(state(tmp_path), now=NOW) as s, s.write() as tx:
+        seq = tx.next_seq()
+        for sha in ("a" * 64, "b" * 64):
+            tx.conn.execute(
+                "INSERT INTO events(event_id, seq, hook, entry_cmd_sha256, payload_json, "
+                "created_at) VALUES ('e1', ?, 'post-pin', ?, '{}', 't')",
+                (seq, sha),
+            )
+        assert tx.conn.execute("SELECT count(*) FROM events").fetchone()[0] == 2
+        with pytest.raises(sqlite3.IntegrityError):  # the same entry of the same event twice
+            tx.conn.execute(
+                "INSERT INTO events(event_id, seq, hook, entry_cmd_sha256, payload_json, "
+                "created_at) VALUES ('e1', ?, 'post-pin', ?, '{}', 't')",
+                (seq, "a" * 64),
+            )

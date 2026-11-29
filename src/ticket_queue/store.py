@@ -26,6 +26,7 @@ append. ``log.lock`` is never held while waiting for the store, so the two canno
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import stat
 import time
@@ -44,6 +45,9 @@ APPLICATION_ID = 0x54514442  # "TQDB"
 DEFAULT_BUSY_TIMEOUT_MS = 5000
 META_SEQ = "seq"
 META_HIDDEN_HASH = "hidden.hash"  # hash of the normalized hidden.* lists (housekeeping sweep)
+
+_monotonic = time.monotonic  # the clock and the sleep of the connection wait (tests replace them)
+_sleep = time.sleep
 
 Step = str | Callable[[sqlite3.Connection], None]
 
@@ -99,10 +103,12 @@ _V1: tuple[str, ...] = (
     """CREATE TABLE rerank_runs (
         day TEXT PRIMARY KEY, started INTEGER NOT NULL DEFAULT 0)""",
     """CREATE TABLE events (
-        event_id TEXT PRIMARY KEY, seq INTEGER NOT NULL UNIQUE, hook TEXT NOT NULL,
+        event_id TEXT NOT NULL, seq INTEGER NOT NULL, hook TEXT NOT NULL,
         entry_cmd_sha256 TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT, lease_until TEXT,
-        delivered_at TEXT)""",
+        delivered_at TEXT,
+        PRIMARY KEY (event_id, entry_cmd_sha256))""",
+    "CREATE INDEX events_seq ON events (seq)",
     "CREATE INDEX events_undelivered ON events (seq) WHERE delivered_at IS NULL",
     """CREATE TABLE leases (
         object TEXT PRIMARY KEY, holder_pid INTEGER NOT NULL, holder_start TEXT NOT NULL,
@@ -169,10 +175,29 @@ def _check_sidecars(dir_fd: int) -> None:
             raise _unsafe(f"{name} is not a regular file")
         if st.st_uid != os.geteuid():
             raise _unsafe(f"{name} is owned by another user")
-        if stat.S_IMODE(st.st_mode) & 0o077:
+        if stat.S_IMODE(st.st_mode) != 0o600:
             raise _unsafe(f"{name} is not private (mode {stat.S_IMODE(st.st_mode):04o})")
         if st.st_nlink != 1:
             raise _unsafe(f"{name} has more than one hard link")
+
+
+def _recheck(directory: Path, dir_fd: int, file_fd: int) -> None:
+    """The path still names the descriptors that were checked (no swap, no link, no extra name)."""
+    try:
+        now = os.stat(DB_NAME, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        raise _unsafe(f"{DB_NAME} changed while it was being opened") from None
+    held = os.fstat(file_fd)
+    if (
+        stat.S_ISLNK(now.st_mode)
+        or (now.st_dev, now.st_ino) != (held.st_dev, held.st_ino)
+        or now.st_nlink != 1
+    ):
+        raise _unsafe(f"{DB_NAME} changed while it was being opened")
+    top = os.stat(directory, follow_symlinks=False)
+    held_dir = os.fstat(dir_fd)
+    if stat.S_ISLNK(top.st_mode) or (top.st_dev, top.st_ino) != (held_dir.st_dev, held_dir.st_ino):
+        raise _unsafe("the state directory changed while it was being opened")
 
 
 class Tx:
@@ -198,8 +223,14 @@ class Tx:
         return int(self.get_meta(META_SEQ) or 0)
 
     def next_seq(self) -> int:
-        """Allocate the next number of the counter shared by the log and the outbox events."""
-        value = self._counter() + 1
+        """Allocate the next number of the counter shared by the log and the outbox events.
+
+        It is above the counter and above the log's tail (one short ``log.lock`` hold, taken inside
+        the store lock like ``append_log``), so an orphan log line's number is never reused.
+        """
+        # never at or below the log's tail: an orphan line (a rolled-back append) keeps its number
+        tail = logs.LogFile(self.store.directory, 0, 0).tail_seq()
+        value = max(self._counter(), tail) + 1
         self.set_meta(META_SEQ, str(value))
         return value
 
@@ -245,15 +276,13 @@ class Store:
         directory = Path(os.path.abspath(directory or statedir.state_directory()))
         dir_fd = logs._open_directory(directory, create=True, what="the state directory")
         assert dir_fd is not None
+        file_fd = -1
         conn: sqlite3.Connection | None = None
         try:
             _check_sidecars(dir_fd)
-            file_fd = logs._open_file(dir_fd, DB_NAME, os.O_RDWR, create=True)
-            assert file_fd is not None
-            try:
-                checked = os.fstat(file_fd)
-            finally:
-                os.close(file_fd)
+            file_fd = logs._open_file(dir_fd, DB_NAME, os.O_RDWR, create=True) or -1
+            assert file_fd >= 0
+            # both descriptors stay open until the end: the checked inode cannot be recycled
             try:
                 conn = sqlite3.connect(
                     directory / DB_NAME,
@@ -261,15 +290,11 @@ class Store:
                     isolation_level=None,
                     check_same_thread=True,
                 )
-                _prepare_retrying(conn, directory, busy_timeout_ms / 1000)
-                # SQLite opens by path: the file it opened must be the one just checked
-                again = os.stat(DB_NAME, dir_fd=dir_fd, follow_symlinks=False)
-                if (again.st_dev, again.st_ino) != (checked.st_dev, checked.st_ino):
-                    raise _unsafe(f"{DB_NAME} changed while it was being opened")
-                top = os.stat(directory)
-                held = os.fstat(dir_fd)
-                if (top.st_dev, top.st_ino) != (held.st_dev, held.st_ino):
-                    raise _unsafe("the state directory changed while it was being opened")
+                # SQLite opens by path: before it writes anything, the file it opened must be
+                # the one just checked
+                _recheck(directory, dir_fd, file_fd)
+                _prepare_retrying(conn, directory, busy_timeout_ms)
+                _recheck(directory, dir_fd, file_fd)
                 _check_sidecars(dir_fd)
             except sqlite3.Error as exc:
                 translated = _translate(exc, directory)
@@ -281,6 +306,8 @@ class Store:
                 conn.close()
             raise
         finally:
+            if file_fd >= 0:
+                os.close(file_fd)
             os.close(dir_fd)
         return cls(directory, conn, now)
 
@@ -357,46 +384,99 @@ def _newer(version: int) -> TqError:
     )
 
 
-def _prepare(conn: sqlite3.Connection, directory: Path) -> None:
-    """Check the file is ours, set the connection up, migrate."""
-    app, version = _version(conn)  # raises for a file that is not a database
-    if version > SCHEMA_VERSION:
-        raise _newer(version)
-    if app not in (0, APPLICATION_ID):
+def _probe_failure(exc: sqlite3.Error, directory: Path) -> TqError:
+    """A failed header or table probe: busy stays busy, anything else is an unreadable store
+    (the message never carries file text)."""
+    if (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF in _BUSY:
+        raise exc
+    return _unreadable(directory)
+
+
+def _expected_tables(version: int) -> list[str]:
+    names: list[str] = []
+    for number, steps in MIGRATIONS:
+        if number <= version:
+            for step in steps:
+                if isinstance(step, str):
+                    names += re.findall(r"CREATE TABLE (\w+)", step)
+    return names
+
+
+def _check_ours(conn: sqlite3.Connection, version: int, directory: Path) -> None:
+    """A store at ``version >= 1`` has its tables and the seq row."""
+    have = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if not set(_expected_tables(min(version, SCHEMA_VERSION))) <= have:
         raise _unreadable(directory)
-    if version == 0 and app == 0:
-        count = conn.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]
-        if count:  # somebody else's database
-            raise _unreadable(directory)
+    if get_meta(conn, META_SEQ) is None:
+        raise _unreadable(directory)
+
+
+def _classify(conn: sqlite3.Connection, directory: Path) -> int:
+    """Check the file is ours or fresh; return its version (0 for a fresh file)."""
+    try:
+        app, version = _version(conn)  # raises for a file that is not a database
+        if app != APPLICATION_ID:
+            # not ours, whatever its user_version: never migrated, never called "newer"
+            if app != 0 or version != 0:
+                raise _unreadable(directory)
+            if conn.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]:
+                raise _unreadable(directory)
+            return 0
+        if version > SCHEMA_VERSION:
+            raise _newer(version)
+        if version == 0:
+            if conn.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]:
+                raise _unreadable(directory)
+            return 0
+        _check_ours(conn, version, directory)
+        return version
+    except sqlite3.Error as exc:
+        raise _probe_failure(exc, directory) from None
+
+
+def _set_wait(conn: sqlite3.Connection, deadline: float) -> None:
+    """The busy handler waits at most the time that is left of the one budget."""
+    left_ms = max(5, int((deadline - _monotonic()) * 1000))
+    conn.execute(f"PRAGMA busy_timeout = {left_ms}")
+
+
+def _prepare(conn: sqlite3.Connection, directory: Path, deadline: float) -> None:
+    """Check the file is ours, set the connection up, migrate."""
+    version = _classify(conn, directory)
     conn.execute("PRAGMA secure_delete = ON")  # deleted ticket text is overwritten
     conn.execute("PRAGMA trusted_schema = OFF")
     conn.execute("PRAGMA synchronous = FULL")
-    _enable_wal(conn)
+    _enable_wal(conn, deadline)
     if version < SCHEMA_VERSION:
         _migrate(conn)
 
 
-def _prepare_retrying(conn: sqlite3.Connection, directory: Path, wait: float) -> None:
+def _prepare_retrying(conn: sqlite3.Connection, directory: Path, budget_ms: int) -> None:
     """``_prepare`` again while another process holds a lock SQLite's busy handler skips (WAL
-    recovery, the first journal-mode switch); it is idempotent and a failed attempt rolled back."""
-    deadline = time.monotonic() + wait
+    recovery, the first journal-mode switch); it is idempotent and a failed attempt rolled back.
+    The whole wait, busy handler included, stays inside ``budget_ms``."""
+    deadline = _monotonic() + budget_ms / 1000
     while True:
+        _set_wait(conn, deadline)
         try:
-            return _prepare(conn, directory)
+            _prepare(conn, directory, deadline)
+            break
         except sqlite3.OperationalError as exc:
             if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) not in _BUSY:
                 raise
-            if time.monotonic() >= deadline:
+            if _monotonic() >= deadline:
                 raise
-        time.sleep(0.01)
+        _sleep(0.01)
+    conn.execute(f"PRAGMA busy_timeout = {budget_ms}")  # the transactions' own wait
 
 
-def _enable_wal(conn: sqlite3.Connection) -> None:
+def _enable_wal(conn: sqlite3.Connection, deadline: float) -> None:
     """Switch to WAL (persistent). SQLite does not always run the busy handler for this switch
-    when another process is opening the same new file, so retry within the busy timeout."""
-    wait = float(conn.execute("PRAGMA busy_timeout").fetchone()[0]) / 1000
-    deadline = time.monotonic() + wait
+    when another process is opening the same new file, and may answer with the old mode instead
+    of an error, so retry until the deadline; then say what was seen."""
+    busy = False
     while True:
+        _set_wait(conn, deadline)
         try:
             if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal":
                 return
@@ -405,13 +485,20 @@ def _enable_wal(conn: sqlite3.Connection) -> None:
         except sqlite3.OperationalError as exc:
             if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) not in _BUSY:
                 raise
-        if time.monotonic() >= deadline:
+            busy = True
+        if _monotonic() >= deadline:
+            if busy:
+                raise TqError(
+                    "unavailable",
+                    "the store is busy: another ticket-queue process is opening it; retry",
+                    reason="contended",
+                )
             raise TqError(
                 "unavailable",
-                "the store is busy: another ticket-queue process is opening it; retry",
-                reason="contended",
+                "the store cannot use write-ahead logging here (the journal mode stays as it is); "
+                "the state directory may be on a file system that does not support it",
             )
-        time.sleep(0.01)
+        _sleep(0.01)
 
 
 def _migrate(conn: sqlite3.Connection) -> None:

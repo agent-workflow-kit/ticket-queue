@@ -724,6 +724,16 @@ class LogFile:
                 os.close(fd)
         return rec
 
+    def tail_seq(self) -> int:
+        """The last valid ``seq`` in the log files (0 for none), read under ``log.lock``."""
+        dir_fd = _open_directory(self.directory, create=True)
+        assert dir_fd is not None
+        try:
+            with _flock(dir_fd, shared=True, create=True):
+                return self._tail_seq(dir_fd)
+        finally:
+            os.close(dir_fd)
+
     def _tail_seq(self, dir_fd: int) -> int:
         """The last valid ``seq`` in the newest file that has one (unsafe rotated files skipped)."""
         names = [LOG_NAME, *(_rotated_name(i) for i in _rotated_indices(dir_fd))]
