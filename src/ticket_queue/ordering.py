@@ -33,15 +33,16 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from .model import StoredTicket
 from .query import Query, TicketFields, ident_key, sort_tickets
 from .rules import Eligibility, RuleInputs, StoreFacts
 from .rules import evaluate as evaluate_rules
-from .scoring import Score, ScoreSettings, parse_ts, score_ticket
+from .scoring import FieldsView, Score, ScoreSettings, parse_ts, score_ticket
 
 _LAST = (1, "")
+_CENT = Decimal("0.01")
 
 
 @dataclass(frozen=True)
@@ -53,13 +54,15 @@ class Candidate:
     eligibility: Eligibility
     score: Score  # the deterministic score under the owner board's weights
     pin_index: int | None = None  # place in the pin list (0 first) of a live pin, else None
-    # TODO(#33): the effective score of an applied re-rank result and its result index.
+    # TODO(#34): the effective score of an applied re-rank result and its result index.
     effective_score: Decimal | None = None  # None: the deterministic score is the effective one
     rerank_index: int | None = None
 
     @property
     def effective(self) -> Decimal:
-        return self.score.total if self.effective_score is None else self.effective_score
+        if self.effective_score is None:
+            return self.score.total
+        return self.effective_score.quantize(_CENT, rounding=ROUND_HALF_UP)
 
     @property
     def positioned(self) -> bool:
@@ -76,9 +79,9 @@ class Ranked:
 
 def _created(ticket: StoredTicket) -> tuple[int, str]:
     """(0, timestamp) for a readable ``created`` (the strict form sorts as text), else last."""
-    fields = ticket.fields if isinstance(ticket.fields, dict) else {}
-    raw = fields.get("created")
-    if ticket.tombstone or ticket.degraded or parse_ts(raw) is None:
+    view = FieldsView(ticket)
+    raw = view.get("created")
+    if not view.known("created") or parse_ts(raw) is None:
         return _LAST
     return (0, str(raw))
 

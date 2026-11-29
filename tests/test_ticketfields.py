@@ -141,10 +141,15 @@ def test_sets_and_sprints() -> None:
     assert get("sprint", t) == frozenset({"S1", "S2"})
 
 
-def test_project_of_a_key_without_a_number_is_known_absent() -> None:
+def test_project_of_a_key_without_a_number_is_the_whole_key() -> None:
     assert get("project", stored("AB-1")) == "AB"
     assert get("project", stored("A_B-2")) == "A_B"
-    assert get("project", dataclasses.replace(stored("AB-1"), key="weird")) is None
+    assert get("project", dataclasses.replace(stored("AB-1"), key="weird")) == "weird"
+
+
+def test_project_splits_at_the_last_dash_for_every_key() -> None:
+    assert get("project", dataclasses.replace(stored("AB-1"), key="A-B-3")) == "A-B"
+    assert get("project", dataclasses.replace(stored("AB-1"), key="ABC")) == "ABC"
 
 
 def test_fields_named_in_incomplete_or_never_read_are_unknown() -> None:

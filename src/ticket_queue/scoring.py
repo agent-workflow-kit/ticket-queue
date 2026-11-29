@@ -62,6 +62,7 @@ AGE_FULL_DAYS = 90
 DUE_FULL_DAYS = 3  # at or under: 1
 DUE_ZERO_DAYS = 30  # at or over: 0
 SIZE_SCALE = 13
+MAX_ITEMS = 10_000  # a stored list is read up to this many elements (labels, sprints, fields)
 _RAW_READ = 256  # characters of a ticket text read into a display value
 _RAW_SHOWN = 200  # characters shown (markers count one)
 _MAP_ENTRIES = 1024  # a config map is read up to this many entries (config caps it lower)
@@ -198,7 +199,14 @@ class FieldsView:
 
 
 def _display(value: object) -> str:
-    text = value if isinstance(value, str) else repr(value)
+    if isinstance(value, str):
+        text = value
+    elif value is None or isinstance(value, bool | float):
+        text = repr(value)
+    elif isinstance(value, int):
+        text = repr(value) if value.bit_length() <= 64 else "<int>"
+    else:
+        text = f"<{type(value).__name__}>"
     return render.sanitize_line(text[:_RAW_READ], max_chars=_RAW_SHOWN)
 
 
@@ -247,10 +255,14 @@ def _sprint(f: FieldsView, st: ScoreSettings) -> Term:
         return _unknown("sprint", st)
     if not sprints:
         return _none("sprint", st)
-    states = {s.get("state") for s in sprints if isinstance(s, dict)}
-    if "active" in states:
+    states = [
+        s["state"] for s in islice(sprints, MAX_ITEMS) if isinstance(s, dict) and "state" in s
+    ]
+    if not any(isinstance(x, str) for x in states):
+        return _unknown("sprint", st)
+    if any(x == "active" for x in states):
         return _value("sprint", st, st.sprint_active, "active")
-    if "future" in states:
+    if any(x == "future" for x in states):
         return _value("sprint", st, st.sprint_future, "future")
     return _value("sprint", st, _ZERO, None)
 
@@ -347,7 +359,7 @@ def _labels(f: FieldsView, st: ScoreSettings) -> Term:
     total = _ZERO
     hits: list[str] = []
     if isinstance(labels, list) and st.label_bonus:
-        for label in sorted({x for x in labels if isinstance(x, str)}):
+        for label in sorted({x for x in islice(labels, MAX_ITEMS) if isinstance(x, str)}):
             bonus = st.label_bonus.get(label)
             if bonus is not None:
                 total += bonus

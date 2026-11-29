@@ -23,6 +23,8 @@ MODULES = [
     "model",
     "rules",
     "scoring",
+    "ordering",
+    "ticketfields",
     "query",
     "refresh",
     "claims",

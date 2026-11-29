@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import random
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -206,11 +207,53 @@ def test_rerank_index_orders_equal_effective_scores_uncovered_last() -> None:
     assert keys(out) == ["main:A-3", "main:A-2", "main:A-1"]
 
 
+def test_a_caller_effective_score_compares_rounded_to_two_decimals() -> None:
+    # 50.004 and 50.000 are the same score; created decides
+    a = cand("A-1", effective="50.004", created="2026-11-02T00:00:00Z")
+    b = cand("A-2", effective="50.000", created="2026-11-01T00:00:00Z")
+    assert keys(rank([a, b])) == ["main:A-2", "main:A-1"]
+    c = cand("A-3", effective="50.005", created="2026-12-01T00:00:00Z")
+    assert keys(rank([b, c])) == ["main:A-3", "main:A-2"]
+
+
+def test_created_named_in_incomplete_sorts_last() -> None:
+    a = cand("A-1", created="2026-10-01T00:00:00Z", incomplete=["created"])
+    b = cand("A-2", created="2026-11-01T00:00:00Z")
+    assert keys(rank([a, b])) == ["main:A-2", "main:A-1"]
+
+
+def test_a_duplicated_site_key_pair_orders_the_same_for_every_shuffle() -> None:
+    def seen(c: Candidate, read_at: str, first_seen: str) -> Candidate:
+        t = dataclasses.replace(c.ticket, read_at=read_at, first_seen=first_seen)
+        return dataclasses.replace(c, ticket=t)
+
+    dup = [
+        seen(cand("A-1"), "2026-11-01T00:00:00Z", "2026-10-01T00:00:00Z"),
+        seen(cand("A-1"), "2026-11-02T00:00:00Z", "2026-10-02T00:00:00Z"),
+        cand("A-1", board="c"),
+        cand("A-2", site="alt"),
+        cand("A-2"),
+    ]
+    rng = random.Random(7)
+
+    def view(items: list[Candidate]) -> list[tuple[str, str, str | None, str, str]]:
+        return [
+            (c.ticket.site, c.ticket.key, c.board, c.ticket.read_at, c.ticket.first_seen)
+            for c in (r.candidate for r in rank(items))
+        ]
+
+    want = view(dup)
+    for _ in range(25):
+        shuffled = dup[:]
+        rng.shuffle(shuffled)
+        assert view(shuffled) == want
+
+
 def test_order_never_depends_on_the_input_order() -> None:
     rng = random.Random(22)
     base = [
         cand(
-            f"{rng.choice('AB')}-{i}",
+            f"{rng.choice('AB')}-{rng.randrange(8)}",
             str(rng.choice((10, 20, 20, 30))),
             site=rng.choice(("main", "alt")),
             created=rng.choice((None, "2026-10-01T00:00:00Z", "2026-11-01T00:00:00Z")),
@@ -232,7 +275,7 @@ def test_order_never_depends_on_the_input_order() -> None:
         return [(r.candidate.ticket.site, r.candidate.ticket.key, r.position) for r in rank(items)]
 
     want = view(base)
-    assert len({(s, k) for s, k, _ in want}) == len(base)
+    assert len({k for _, k, _ in want}) < len(base)  # keys repeat across sites
     for _ in range(25):
         shuffled = base[:]
         rng.shuffle(shuffled)

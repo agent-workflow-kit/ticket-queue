@@ -180,9 +180,39 @@ def test_sprint_unknown_cases() -> None:
     assert norm(stored(incomplete=["sprints"], sprints=[ACTIVE]), "sprint") == ("unknown", None)
     assert norm(stored(raw={"sprints": "active"}), "sprint") == ("unknown", None)
     assert norm(stored(raw={"sprints": ["active", 3, {"state": 7}]}), "sprint") == (
-        "value",
-        Fraction(0),
+        "unknown",
+        None,
     )
+
+
+def test_sprint_unhashable_or_stateless_entries_never_raise_and_read_unknown() -> None:
+    for bad in ([{"state": ["x"]}], [{"state": {"a": 1}}], [1, "x"], [{}], [{"state": None}]):
+        assert norm(stored(raw={"sprints": bad}), "sprint") == ("unknown", None)
+    # a mixed list keeps the readable entries' answer
+    assert norm(stored(raw={"sprints": [{"state": ["x"]}, ACTIVE]}), "sprint") == (
+        "value",
+        Fraction(1),
+    )
+    assert norm(stored(raw={"sprints": [1, CLOSED]}), "sprint") == ("value", Fraction(0))
+
+
+def test_display_of_hostile_values_is_bounded_and_never_raises() -> None:
+    assert norm(stored(raw={"estimate": 10**5000}), "size")[0] in ("value", "unknown")
+    big = list(range(200_000))
+    t = terms(stored(raw={"due_date": big}))["due"]
+    assert t.state == "unknown"
+    assert t.raw is not None and len(t.raw) <= 200
+    t = terms(stored(raw={"due_date": {str(i): i for i in range(50_000)}}))["due"]
+    assert t.raw is not None and len(t.raw) <= 200
+    assert terms(stored(raw={"created": 10**5000}))["age"].state == "unknown"
+
+
+def test_labels_and_sprints_reads_are_capped() -> None:
+    st = settings(signals={"label_bonus": {"hit": 1}})
+    labels = ["x"] * 10_000 + ["hit"]
+    assert norm(stored(raw={"labels": labels}), "labels", st) == ("value", Fraction(0))
+    closed = [CLOSED] * 10_000 + [ACTIVE]
+    assert norm(stored(raw={"sprints": closed}), "sprint") == ("value", Fraction(0))
 
 
 # -- epic -------------------------------------------------------------------------------------

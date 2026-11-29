@@ -47,9 +47,8 @@ from typing import Any
 from .model import StoredTicket
 from .ordering import Ranked
 from .query import FIELDS, UNKNOWN, Unknown
+from .scoring import MAX_ITEMS as _MAX_ITEMS
 from .scoring import FieldsView, estimate_of, parse_date, parse_ts
-
-_MAX_ITEMS = 10_000  # a stored list is read up to this many elements; a longer one is unknown
 
 
 @dataclass(frozen=True)
@@ -148,8 +147,7 @@ class StoredTicketFields:
     # -- content -----------------------------------------------------------------------------
 
     def _project(self) -> str | None:
-        project, sep, number = self.ticket.key.rpartition("-")
-        return project if sep and project and number.isascii() and number.isdigit() else None
+        return self.ticket.key.rsplit("-", 1)[0]
 
     def _text(self, name: str) -> Value:
         if not self.f.known(name):
