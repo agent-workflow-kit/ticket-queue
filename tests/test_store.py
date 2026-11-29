@@ -1445,8 +1445,10 @@ def schema_snapshot(path: Path) -> dict[str, dict[str, object]]:
     return out
 
 
-def test_the_v1_schema_is_pinned(tmp_path: Path) -> None:
+def test_the_v1_schema_is_pinned(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     d = state(tmp_path)
+    monkeypatch.setattr(store, "MIGRATIONS", store.MIGRATIONS[:1])
+    monkeypatch.setattr(store, "SCHEMA_VERSION", 1)
     with Store.open(d, now=NOW):
         pass
     assert schema_snapshot(d / "state.db") == V1_SCHEMA

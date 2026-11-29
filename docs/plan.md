@@ -21,7 +21,8 @@ Implements [interface.md](interface.md) (the single normative source) and [desig
 | `gateway.py` | 0 | the only process boundary; builds the ticketctl and claude-session child environments |
 | `config.py` | 0 | YAML, drop-ins, Pydantic validation, precedence, env overrides, file reader rules |
 | `logs.py` | 0 | `log.jsonl` with rotation, `export` |
-| `store.py`, `model.py` | 1 | SQLite access, migrations, the single writer, leases, transactions, normalized objects |
+| `store.py`, `model.py` | 1 | SQLite access, migrations, the single writer, transactions, normalized objects |
+| `leases.py` | 1 | per-board leases: identity, heartbeat, takeover, release |
 | `query/` | 1 | grammar, parser, evaluator, sort keys, the field table (UI-free) |
 | `rules.py` | 2 | eligibility rules and verdicts |
 | `refresh.py` | 2 | fetch and commit phases, membership, watermark, departures, failure mapping |

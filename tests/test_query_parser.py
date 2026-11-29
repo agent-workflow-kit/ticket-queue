@@ -238,11 +238,6 @@ def test_unknown_words_and_fields() -> None:
     bad("nul")
 
 
-def test_leading_order_by_is_refused_until_15() -> None:
-    err = bad("ORDER BY nosuch", "bad_query")
-    assert "ORDER BY" in err.message
-
-
 def test_syntax_errors_carry_position() -> None:
     err = bad("status = 'x' AND")
     assert err.details["position"] == 16
@@ -401,12 +396,6 @@ def test_quoted_doubled_quote_run_at_cap() -> None:
     node = parse("title = '" + "''" * 98 + "'").where
     assert isinstance(node, Cmp)
     assert node.value == "'" * 98
-
-
-def test_order_by_is_parsed_by_issue_15() -> None:
-    err = bad("blocked ORDER BY score")
-    assert "ORDER BY" in err.message
-    assert err.details["position"] == 8
 
 
 def test_digit_runs_are_capped() -> None:
