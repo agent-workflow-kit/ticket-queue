@@ -818,7 +818,7 @@ def test_a_failed_open_leaves_another_open_store_and_the_registry_alone(
             assert tx.next_seq() == 3
 
 
-def test_close_on_another_thread_still_releases_the_reference(tmp_path: Path) -> None:
+def test_close_on_another_thread_keeps_the_connection_and_the_descriptor(tmp_path: Path) -> None:
     import threading
 
     d = state(tmp_path)
@@ -835,8 +835,92 @@ def test_close_on_another_thread_still_releases_the_reference(tmp_path: Path) ->
     t.start()
     t.join(timeout=30)
     assert len(errors) == 1 and isinstance(errors[0], sqlite3.ProgrammingError)
-    assert _held_for(d) == []
+    # the connection is kept in the entry and the descriptor is NOT closed under it
+    (entry,) = _held_for(d)
+    assert entry.refs == 0 and len(entry.conns) == 1
+    os.fstat(entry.fd)
     s.close()  # idempotent
+    # closed on its own thread: nothing is left inconsistent once the next last reference goes
+    fd = entry.fd
+    entry.conns[0].close()
+    Store.open(d, now=NOW).close()
+    assert _held_for(d) == []
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+DEADLOCK = """
+import gc, os, sys
+from pathlib import Path
+from ticket_queue import store
+from ticket_queue.store import Store
+
+d = Path(sys.argv[1])
+cyc = Store.open(d)
+cyc.me = cyc  # a cycle: only the cyclic collector finalises it
+del cyc
+real_stat = os.stat
+armed = [True]
+
+def stat_then_collect(*args, **kwargs):
+    if armed[0] and store._HELD_LOCK.locked():
+        armed[0] = False
+        gc.collect()  # finalises the cyclic Store while this thread holds the registry lock
+    return real_stat(*args, **kwargs)
+
+os.stat = stat_then_collect
+s = Store.open(d)
+os.stat = real_stat
+print(len(store._PENDING_RELEASE))
+s.close()
+print(len(store._PENDING_RELEASE), len(store._HELD))
+"""
+
+
+def test_gc_finalising_a_store_under_the_registry_lock_does_not_deadlock(tmp_path: Path) -> None:
+    d = state(tmp_path)
+    child = run_child(DEADLOCK, str(d), home=tmp_path)
+    try:
+        out, err = child.communicate(timeout=60)  # a deadlock fails here instead of hanging
+    except subprocess.TimeoutExpired:
+        child.kill()  # exactly the process this test started
+        child.wait(timeout=30)
+        pytest.fail("Store.open deadlocked on the registry lock")
+    assert child.returncode == 0, err
+    assert out.split() == ["1", "0", "0"]  # deferred, then drained by the next operation
+
+
+FORK = """
+import os, signal, sys
+from pathlib import Path
+from ticket_queue import store
+from ticket_queue.store import Store
+
+d = Path(sys.argv[1])
+store._HELD_LOCK.acquire()  # as if another thread held it at fork time
+pid = os.fork()
+if pid == 0:
+    signal.alarm(30)
+    try:
+        Store.open(d).close()
+    except BaseException:
+        os._exit(1)
+    os._exit(0)
+_, status = os.waitpid(pid, 0)
+print(os.waitstatus_to_exitcode(status))
+"""
+
+
+def test_a_forked_child_does_not_inherit_a_held_registry_lock(tmp_path: Path) -> None:
+    child = run_child(FORK, str(state(tmp_path)), home=tmp_path)
+    try:
+        out, err = child.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        child.kill()  # exactly the process this test started
+        child.wait(timeout=30)
+        pytest.fail("the forked child hung")
+    assert child.returncode == 0, err
+    assert out.split() == ["0"]
 
 
 # --- the seq counter and the log ------------------------------------------------------------------
