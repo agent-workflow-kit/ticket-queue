@@ -421,7 +421,7 @@ Files read from user-supplied paths (`--query-file`, `--reason-file`, `goals_fil
 
 ## Files
 
-State is under `~/.local/state/ticket-queue/` (respecting `XDG_STATE_HOME`).
+State is under `~/.local/state/ticket-queue/` (respecting `XDG_STATE_HOME`). The directory is created with mode 0700 and every file in it with mode 0600. A directory or file that is a link, is owned by another user, has another mode, is a hard-linked or non-regular `state.db`, or whose `-wal`, `-shm` or `-journal` file is not private is refused with exit 2 `invalid_argument` (reason `unsafe_path`); ticket-queue never loosens or repairs a mode.
 
 | File | Public | Content |
 |---|---|---|
@@ -495,7 +495,7 @@ The TUI runs correctly as a foreground child of another TUI, respects the termin
 
 ## Upgrades
 
-The state database is versioned; migrations are additive only, so a newer tool can read an older store, and an older tool reading a newer store exits 12 (`schema_newer`). `--json` outputs and hook payloads gain fields additively. Unimplemented commands in a release exit 12 `not_implemented`.
+The state database is versioned; migrations are additive only, so a newer tool can read an older store, and an older tool reading a newer store exits 12 (`schema_newer`). The version is `PRAGMA user_version`; each migration runs in one transaction with its version bump, so a crash leaves the old version. A `state.db` that SQLite cannot read, or that is not a ticket-queue store, exits 12 (`unavailable`, no reason) with a hint to move it aside and run `refresh`; the message never contains file content. `--json` outputs and hook payloads gain fields additively. Unimplemented commands in a release exit 12 `not_implemented`.
 
 ## Residual risks
 

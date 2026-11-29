@@ -153,11 +153,13 @@ Tables (private; the shapes are an implementation detail, only the rules in the 
 - `events(event_id, seq, hook, entry_cmd_sha256, payload_json, created_at, attempts, next_attempt_at, lease_until, delivered_at)`.
 - `leases(object, holder_pid, holder_start, expires_at)`.
 
-Migrations are additive only.
+Migrations are additive only. The schema version is `PRAGMA user_version` (with a fixed `application_id` marking the file as ours); a migration is a numbered list of steps run with its version bump in one `BEGIN IMMEDIATE` transaction, and a released migration is never edited. `meta` holds the `seq` counter (shared by `log.jsonl` records and outbox events) and the `hidden.hash` row. Timestamps are stored as RFC 3339 UTC text.
 
 ## Concurrency
 
 Per-board leases for `refresh` and `rerank`; one `BEGIN IMMEDIATE` transaction per claim, with every check re-run inside it and the claim row unique per ticket; read commands never wait ([Concurrency](interface.md#concurrency)). The store uses WAL and a 5-second busy timeout. A lease expires 120 seconds after its last heartbeat (sent every 30 seconds), and a holder is dead when its PID is gone or its start time differs, so a long refresh (several pages and batches of `get`) is not taken over. A refresh holds its write transaction only for the commit, after the fetch is complete; no ticketctl or claude-session call is made inside a write transaction; an outbox event has its own lease so two processes never run one delivery at once. The re-rank run holds its board's lease for its whole duration, including the `exec` guard; the process-group runner kills the exact child group on expiry. `refresh`, `rerank`, `claim` and `next --claim` handle SIGINT and SIGTERM by stopping tracked children, cleaning up and releasing the lease.
+
+**Lock order.** The store's write lock (`BEGIN IMMEDIATE`) comes first; `log.lock` is taken inside it, only for the span of one `LogFile.append` (`Tx.append_log`, which passes the store's `seq` counter as `floor_seq`). Nothing waits for the store while holding `log.lock`, and `export` takes `log.lock` only, so the two cannot deadlock.
 
 ## Error handling
 
