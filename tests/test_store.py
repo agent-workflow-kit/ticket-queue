@@ -426,9 +426,9 @@ def test_a_migration_killed_midway_leaves_the_old_version_and_can_rerun(
     monkeypatch.setattr(store, "SCHEMA_VERSION", store.SCHEMA_VERSION + 1)
     with Store.open(d, now=NOW):  # the killed holder's lock is gone: no wait, no corruption
         pass
-    assert "email" in [r[1] for r in sqlite3.connect(d / "state.db").execute(
-        "PRAGMA table_info(accounts)"
-    )]
+    assert "email" in [
+        r[1] for r in sqlite3.connect(d / "state.db").execute("PRAGMA table_info(accounts)")
+    ]
 
 
 # --- transactions ---------------------------------------------------------------------------------

@@ -28,6 +28,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -220,9 +221,7 @@ class Tx:
 class Store:
     """An open store: one connection, one ``now``, read and write transactions."""
 
-    def __init__(
-        self, directory: Path, conn: sqlite3.Connection, now: datetime
-    ) -> None:
+    def __init__(self, directory: Path, conn: sqlite3.Connection, now: datetime) -> None:
         self.directory = directory
         self._conn: sqlite3.Connection | None = conn
         self.now = now
@@ -262,7 +261,7 @@ class Store:
                     isolation_level=None,
                     check_same_thread=True,
                 )
-                _prepare(conn, directory)
+                _prepare_retrying(conn, directory, busy_timeout_ms / 1000)
                 # SQLite opens by path: the file it opened must be the one just checked
                 again = os.stat(DB_NAME, dir_fd=dir_fd, follow_symlinks=False)
                 if (again.st_dev, again.st_ino) != (checked.st_dev, checked.st_ino):
@@ -333,7 +332,7 @@ class Store:
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:
-        """One read transaction: every query inside sees one snapshot, whatever commits meanwhile."""
+        """One read transaction: every query inside sees one snapshot."""
         with self._transaction("BEGIN", write=False) as conn:
             yield conn
 
@@ -372,10 +371,47 @@ def _prepare(conn: sqlite3.Connection, directory: Path) -> None:
     conn.execute("PRAGMA secure_delete = ON")  # deleted ticket text is overwritten
     conn.execute("PRAGMA trusted_schema = OFF")
     conn.execute("PRAGMA synchronous = FULL")
-    if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
-        conn.execute("PRAGMA journal_mode = WAL")
+    _enable_wal(conn)
     if version < SCHEMA_VERSION:
         _migrate(conn)
+
+
+def _prepare_retrying(conn: sqlite3.Connection, directory: Path, wait: float) -> None:
+    """``_prepare`` again while another process holds a lock SQLite's busy handler skips (WAL
+    recovery, the first journal-mode switch); it is idempotent and a failed attempt rolled back."""
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            return _prepare(conn, directory)
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) not in _BUSY:
+                raise
+            if time.monotonic() >= deadline:
+                raise
+        time.sleep(0.01)
+
+
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    """Switch to WAL (persistent). SQLite does not always run the busy handler for this switch
+    when another process is opening the same new file, so retry within the busy timeout."""
+    wait = float(conn.execute("PRAGMA busy_timeout").fetchone()[0]) / 1000
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal":
+                return
+            if str(conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]).lower() == "wal":
+                return
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) not in _BUSY:
+                raise
+        if time.monotonic() >= deadline:
+            raise TqError(
+                "unavailable",
+                "the store is busy: another ticket-queue process is opening it; retry",
+                reason="contended",
+            )
+        time.sleep(0.01)
 
 
 def _migrate(conn: sqlite3.Connection) -> None:

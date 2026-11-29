@@ -402,9 +402,7 @@ def _io_error(what: str, exc: OSError) -> TqError:
     return TqError("internal", f"{what} cannot be opened ({exc.strerror or type(exc).__name__})")
 
 
-def _open_directory(
-    path: Path, *, create: bool, what: str = "the log directory"
-) -> int | None:
+def _open_directory(path: Path, *, create: bool, what: str = "the log directory") -> int | None:
     """A descriptor for the private state directory; ``None`` when absent and not ``create``."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     shown = render.sanitize_line(str(path), max_chars=120)
@@ -446,8 +444,7 @@ def _open_directory(
             raise _unsafe(f"{what} is owned by another user")
         if stat.S_IMODE(st.st_mode) != DIR_MODE:
             raise _unsafe(
-                f"{what} is not private "
-                f"(mode {stat.S_IMODE(st.st_mode):04o}); it must be mode 0700"
+                f"{what} is not private (mode {stat.S_IMODE(st.st_mode):04o}); it must be mode 0700"
             )
     except BaseException:
         os.close(fd)
