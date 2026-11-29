@@ -487,7 +487,11 @@ def test_sprint_parent_priority_and_negated_filters_are_applied(fakebin: FakeBin
     fakebin.scenario("ticketctl", tickets=FILTERED)
     assert keys(jtc("search", "--project", "ABC", "--sprint", "7")[1]) == ["ABC-1"]
     assert keys(jtc("search", "--project", "ABC", "--sprint", "open")[1]) == ["ABC-1"]
-    assert keys(jtc("search", "--project", "ABC", "--sprint", "s7")[1]) == ["ABC-1"]
+    for word in ("s7", "next", "S7", ""):  # only open, future or digits are selectors
+        code, out = jtc("search", "--project", "ABC", "--sprint=" + word)
+        assert code == 2 and out["error"]["code"] == "usage", word
+        assert out["error"]["reason"] == "invalid_argument", word
+    assert keys(jtc("search", "--project", "ABC", "--sprint", "future")[1]) == []
     assert keys(jtc("search", "--project", "ABC", "--parent", "abc-9")[1]) == ["ABC-1"]
     assert keys(jtc("search", "--project", "ABC", "--priority", "high")[1]) == ["ABC-1"]
     assert keys(jtc("search", "--project", "ABC", "--not-status", "Blocked")[1]) == [
@@ -567,6 +571,66 @@ def test_since_timestamps_and_dates_filter(fakebin: FakeBins) -> None:
     ) == ["ABC-2"]
     code, out = jtc("search", "--project", "ABC", "--updated-since", "yesterday")
     assert code == 22 and out["error"]["reason"] == "invalid_value"
+
+
+def test_updated_since_is_floored_to_the_minute(fakebin: FakeBins) -> None:
+    fakebin.scenario(
+        "ticketctl",
+        tickets=[
+            ticket("ABC-1", updated="2026-11-05T10:00:10Z"),
+            ticket("ABC-2", updated="2026-11-05T09:59:59Z"),
+        ],
+    )
+    got = jtc("search", "--project", "ABC", "--updated-since", "2026-11-05T10:00:45Z")
+    assert keys(got[1]) == ["ABC-1"]
+
+
+def test_a_timestamp_needs_the_time_zone_but_a_date_does_not(fakebin: FakeBins) -> None:
+    fakebin.scenario("ticketctl", tickets=[ticket("ABC-1")], time_zone=None)
+    code, out = jtc("search", "--project", "ABC", "--updated-since", "2026-11-05T00:00:00Z")
+    assert code == 22 and out["error"]["reason"] == "invalid_value"
+    code, out = jtc("search", "--project", "ABC", "--updated-since", "2026-11-01")
+    assert code == 0 and keys(out) == ["ABC-1"]
+
+
+def test_named_queries_and_with_the_flags_and_order_is_replaced(fakebin: FakeBins) -> None:
+    fakebin.scenario(
+        "ticketctl",
+        tickets=[
+            ticket("ABC-1", labels=["a"], updated="2026-11-01T00:00:00Z"),
+            ticket("ABC-2", labels=["a", "b"], updated="2026-11-03T00:00:00Z"),
+            ticket("ABC-3", labels=["b"], updated="2026-11-02T00:00:00Z"),
+        ],
+        queries={"q": {"match": {"label": ["a"]}, "order_by": "updated:desc"}},
+    )
+    assert keys(jtc("search", "--query", "q")[1]) == ["ABC-2", "ABC-1"]
+    assert keys(jtc("search", "--query", "q", "--label", "b")[1]) == ["ABC-2"]
+    got = jtc("search", "--query", "q", "--order-by", "updated:asc")
+    assert keys(got[1]) == ["ABC-1", "ABC-2"]
+    code, out = jtc("search", "--query", "nope")
+    assert code == 22 and out["error"]["reason"] == "invalid_value"
+
+
+def test_page_cap_and_expiring_cursors(fakebin: FakeBins) -> None:
+    fakebin.scenario(
+        "ticketctl",
+        tickets=[ticket(f"ABC-{i}") for i in range(1, 6)],
+        page_cap=2,
+    )
+    code, first = jtc("search", "--project", "ABC")
+    assert code == 0 and keys(first) == ["ABC-1", "ABC-2"] and first["truncated"] is True
+    code, second = jtc("search", "--project", "ABC", "--cursor", first["next"])
+    assert keys(second) == ["ABC-3", "ABC-4"]
+    code, third = jtc("search", "--project", "ABC", "--cursor", second["next"])
+    assert keys(third) == ["ABC-5"] and third["truncated"] is False and third["next"] is None
+    fakebin.scenario(
+        "ticketctl", tickets=[ticket(f"ABC-{i}") for i in range(1, 6)], page_cap=2,
+        expire_cursors=True,
+    )  # fmt: skip
+    code, out = jtc("search", "--project", "ABC", "--cursor", first["next"])
+    err = out["error"]
+    assert code == 22 and (err["code"], err["reason"]) == ("invalid_request", "cursor_expired")
+    assert err["retryable"] is False and err["retry_after_s"] is None and err["site"] == "main"
 
 
 @pytest.mark.parametrize(

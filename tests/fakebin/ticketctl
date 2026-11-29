@@ -7,7 +7,7 @@ grammar (the global flags are read from anywhere in argv first, exactly as the r
 no option abbreviations), exit codes, ``--json`` envelope and printing rules (one line, sorted
 keys, ASCII) for ``--version``, ``whoami``, ``get``, ``search`` and ``fields check``; every other
 real command exits 1 with an ``internal`` envelope so a stray write call fails loudly. Flags it
-cannot model faithfully (``--query``, ``--text``, ``--text-file``, ``--jql``, ``--jql-file``, a duration for
+cannot model faithfully (``--query`` unless the scenario has ``queries``, ``--text``, ``--text-file``, ``--jql``, ``--jql-file``, a duration for
 ``--updated-since`` or ``--created-since``) exit 1 ``internal`` ("the fake ticketctl does not
 implement <flag>"), unless a canned ``responses`` rule answers the call first.
 The fake models 0.42.2; the 0.37.0 floor is checked only by live tests.
@@ -20,7 +20,13 @@ per start, written once the SIGINT handler is installed (tests wait for it befor
 
 Scenario keys (all optional): ``version``, ``sites`` (a list of names, or a map of name to
 ``{"projects": [...], "url": "https://host", "allow_http": bool}``), ``default_site``,
-``account``, ``tickets``, ``aliases``, ``key_errors``, ``reject_fields``, ``field_problems`` and
+``account``, ``tickets``, ``aliases``, ``key_errors``, ``reject_fields``, ``field_problems``,
+``time_zone`` (only ``null`` matters: an RFC 3339 ``--*-since`` then exits 22 ``invalid_value``),
+``queries`` (a map of named query to ``{"match": {<flag name>: [values]}, "order_by": "f:asc"}``: the
+query is ANDed with the structured flags and ``--order-by`` replaces its order; an unknown name
+exits 22 ``invalid_value``), ``page_cap`` (most tickets one call returns, whatever ``--limit``
+says; a cursor and ``truncated`` follow), ``expire_cursors`` (a call with ``--cursor`` exits 22
+``invalid_request`` / ``cursor_expired``) and
 ``responses``, a list of canned replies ``{"match": [argv tokens that must all be present],
 "exit", "stdout" (object or text), "stderr", "sleep", "flood_bytes", "ignore_term", "times"}``
 used before any built-in handling.
@@ -676,15 +682,21 @@ def cursor_decode(text):
     return doc["site"], doc["jql_sha256"], int(doc["page_token"])
 
 
-def parse_since(flag, value):
-    """A ``--*-since`` value as an aware datetime, or exit 1 for the forms the fake cannot model."""
+def parse_since(flag, value, sc=None):
+    """A ``--*-since`` value as an aware datetime, or exit 1 for the forms the fake cannot model.
+
+    A timestamp is rounded down to the minute (the real tool compiles it to the JQL minute format)
+    and needs the site user's time zone: the scenario's ``time_zone: null`` is exit 22."""
     if SINCE_TS.fullmatch(value):
+        if sc is not None and "time_zone" in sc and sc["time_zone"] is None:
+            raise invalid("invalid_value", "%s: the site user's time zone is unknown" % flag)
         text = value[:-1] + "+00:00" if value.endswith("Z") else value
         try:
             when = datetime.datetime.fromisoformat(text)
         except ValueError:
             raise invalid("invalid_value", "%s: not a time" % flag) from None
-        return when if when.tzinfo else when.replace(tzinfo=datetime.timezone.utc)
+        when = when if when.tzinfo else when.replace(tzinfo=datetime.timezone.utc)
+        return when.replace(second=0, microsecond=0)
     if SINCE_DATE.fullmatch(value):
         try:
             day = datetime.date.fromisoformat(value)
@@ -746,9 +758,9 @@ def matches(t, a, account, since):
         def in_sprint(want):
             if want == "open":
                 return any(s.get("state") == "active" for s in sprints)
-            if want == "next":
+            if want == "future":
                 return any(s.get("state") == "future" for s in sprints)
-            return any(str(s.get("id")) == want or s.get("name", "").casefold() == want.casefold() for s in sprints)
+            return any(str(s.get("id")) == want for s in sprints)
 
         if not any(in_sprint(w) for w in a.sprint):
             return False
@@ -770,6 +782,21 @@ def sort_value(t, field):
     if isinstance(value, dict):
         value = value.get("rank", value.get("name", value.get("key")))
     return "" if value is None else str(value)
+
+
+SPRINT_ID = re.compile(r"[0-9]{1,18}")
+QUERY_ATTRS = SEQUENCES + ["status_category"]
+
+
+def named_query(sc, name, site):
+    """The scenario's named query: its match flags as a namespace and its order clause."""
+    spec = sc["queries"].get(name)
+    if spec is None:
+        raise invalid("invalid_value", "unknown query %s for site %s" % (shown(name), shown(site)))
+    flags = argparse.Namespace(**dict.fromkeys(QUERY_ATTRS))
+    for flag, values in spec.get("match", {}).items():
+        setattr(flags, flag, values)
+    return flags, spec.get("order_by")
 
 
 def cmd_search(g, a, sc):
@@ -803,14 +830,20 @@ def cmd_search(g, a, sc):
     cursor = cursor_decode(a.cursor) if a.cursor is not None else None
     site, _ = select_site(sc, g.site, refs=a.key or [], projects=a.project or [])
     for flag in ("query", "text", "text_file", "jql", "jql_file"):
-        if getattr(a, flag) is not None:
+        if getattr(a, flag) is not None and not (flag == "query" and "queries" in sc):
             raise not_implemented("--" + flag.replace("_", "-"))
-    order = order_clause(a.order_by) if a.order_by is not None else None
-    since = {f: parse_since("--" + f.replace("_", "-"), getattr(a, f))
+    named, named_order = (None, None) if a.query is None else named_query(sc, a.query, site)
+    for want in a.sprint or []:  # open, future or an id: nothing else is a selector
+        if want not in ("open", "future") and not SPRINT_ID.fullmatch(want):
+            raise usage("invalid sprint selector (open, future or a number)")
+    clause = a.order_by if a.order_by is not None else named_order
+    order = order_clause(clause) if clause is not None else None
+    since = {f: parse_since("--" + f.replace("_", "-"), getattr(a, f), sc)
              for f in ("updated_since", "created_since") if getattr(a, f) is not None}
     sha = hashlib.sha256(json.dumps(
         [site, a.jql, a.jql_file] + [getattr(a, n) for n in SEQUENCES]
-        + [a.updated_since, a.created_since, a.order_by], sort_keys=True).encode()).hexdigest()
+        + [a.updated_since, a.created_since, a.order_by]
+        + ([] if a.query is None else [a.query]), sort_keys=True).encode()).hexdigest()
     offset = 0
     if cursor is not None:
         if cursor[0] != site:
@@ -818,15 +851,20 @@ def cmd_search(g, a, sc):
         if cursor[1] != sha:
             raise cursor_bad("it belongs to another query")
         offset = cursor[2]
+        if sc.get("expire_cursors"):
+            raise Fail(22, "invalid_request", "cursor_expired",
+                       "the provider rejected the cursor; restart without --cursor", site=site)
     account = sc.get("account", {"account_id": "acct-me"})["account_id"]
     pool = [dict(t, site=t.get("site", site)) for t in sc.get("tickets", [])
-            if t.get("site", site) == site and matches(t, a, account, since)]
+            if t.get("site", site) == site and matches(t, a, account, since)
+            and (named is None or matches(t, named, account, {}))]
     if order:
         pool.sort(key=lambda t: sort_value(t, order[0]), reverse=order[1] == "desc")
-    page = pool[offset: offset + limit]
-    more = offset + limit < len(pool)
+    size = limit if sc.get("page_cap") is None else min(limit, sc["page_cap"])
+    page = pool[offset: offset + size]
+    more = offset + size < len(pool)
     out = {"tickets": [project(t, names) for t in page], "truncated": more,
-           "next": cursor_encode(site, sha, str(offset + limit)) if more and limit else None}
+           "next": cursor_encode(site, sha, str(offset + size)) if more and size else None}
     if a.count:
         out["count"] = len(pool)
     return out, 0

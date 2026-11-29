@@ -44,6 +44,7 @@ MAX_TOTAL_BYTES = gateway.MAX_OUTPUT  # output of all calls of one fetch togethe
 DEFAULT_DEADLINE_S = 1800.0  # wall-clock bound of one board's whole fetch
 MAX_RETRY_AFTER_S = 86400
 VALUE_MAX = 256
+TEXT_MAX = 64  # untrusted ticketctl code and reason, as the lower_error schema
 
 _CURSOR = re.compile(r"[A-Za-z0-9_-]+={0,2}")
 _TS = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
@@ -119,7 +120,7 @@ def choose_mode(
     full: bool = False,
     full_every: str,
 ) -> Mode:
-    """Incremental unless a full rebuild is due (the four triggers of the interface)."""
+    """Incremental unless a full rebuild is due (the five triggers of the interface)."""
     changed = (
         state is not None and state.source_hash is not None and state.source_hash != current_hash
     )
@@ -199,10 +200,12 @@ class FetchFailure:
     """Why a fetch failed (the board's status is the failure table's, #19).
 
     ``kind``: ``ticketctl`` (it answered with an error or a bad exit), ``gateway`` (deadline,
-    output cap, spawn failure of one call), ``invalid_response`` (hostile or malformed output;
-    ``reason`` names the check) or ``invalid_config`` (a source value no argv could carry).
-    ``code`` and ``reason`` are ticketctl's own for ``ticketctl`` (and the gateway's for
-    ``gateway``); ``lower_error`` is the interface's ``lower_error`` object when ticketctl ran.
+    output cap of one call or of the whole fetch, spawn failure of one call; one reason, one
+    kind), ``invalid_response`` (hostile or malformed output; ``reason`` names the check) or
+    ``invalid_config`` (a source value no argv could carry). ``code`` and ``reason`` are
+    ticketctl's own for ``ticketctl`` (cut to 64 printable characters, as the output is untrusted)
+    and the gateway's for ``gateway``; ``lower_error`` is the interface's ``lower_error`` object
+    when ticketctl ran.
     """
 
     kind: str
@@ -257,12 +260,14 @@ class FetchResult:
         """The new watermark, or ``None`` to leave it unchanged.
 
         A complete fetch: the time before the first call. A truncated incremental fetch: the largest
-        valid ``updated`` returned. A failed fetch or a truncated full rebuild: unchanged.
+        valid ``updated`` returned, never later than the start of the fetch (an ``updated`` in
+        the future must not move the watermark ahead of the clock). A failed fetch or a truncated
+        full rebuild: unchanged.
         """
         if self.outcome == "complete":
             return self.started_at
         if self.outcome == "truncated" and self.mode == "incremental":
-            return self.max_updated
+            return None if self.max_updated is None else min(self.max_updated, self.started_at)
         return None
 
     @property
@@ -293,11 +298,19 @@ def _retry_after(error: dict[str, Any]) -> int | None:
     value = error.get("retry_after_s")
     if isinstance(value, bool) or not isinstance(value, int):
         return None
-    return value if 0 <= value <= MAX_RETRY_AFTER_S else None
+    return None if value < 0 else min(value, MAX_RETRY_AFTER_S)
 
 
 def _text(value: Any) -> str | None:
-    return value if isinstance(value, str) else None
+    """An untrusted code or reason: printable characters only, at most 64."""
+    if not isinstance(value, str):
+        return None
+    return "".join(c for c in value if c.isprintable())[:TEXT_MAX]
+
+
+def _size(text: str) -> int:
+    """UTF-8 size of a decoded stream (a byte the gateway could not decode counts as one)."""
+    return len(text.encode("utf-8", errors="replace"))
 
 
 def _check_page(
@@ -337,7 +350,8 @@ def _since(state: BoardState | None, overlap: str, now: datetime) -> datetime:
     assert state is not None
     watermark = parse_ts(state.watermark)
     assert watermark is not None
-    return min(watermark, now) - grammars.parse_duration(overlap, "refresh.overlap")
+    since = min(watermark, now) - grammars.parse_duration(overlap, "refresh.overlap")
+    return max(since, _MIN_WATERMARK)
 
 
 def fetch_board(
@@ -442,11 +456,11 @@ def fetch_board(
                         lower_error=res.lower_error(), retry_after_s=_retry_after(error),
                     )
                 )  # fmt: skip
-            total_bytes += len(res.stdout)
+            total_bytes += _size(res.stdout) + _size(res.stderr)
             if total_bytes > MAX_TOTAL_BYTES:
                 raise _Stop(
                     FetchFailure(
-                        "invalid_response", reason="output_too_large",
+                        "gateway", code="lower_failed", reason="output_too_large",
                         message="the pages together exceed the output cap",
                         tq_error=TqError(
                             "lower_failed",

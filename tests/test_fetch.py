@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 import re
-import sqlite3
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -378,6 +378,21 @@ def test_truncated_incremental_watermark_is_the_largest_updated(
     assert res.completes_full_rebuild is False
 
 
+def test_truncated_incremental_watermark_never_exceeds_the_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Script(
+        monkeypatch,
+        page(tickets=[ticket("APP-1", updated=format_ts(NOW + timedelta(days=3)))], next=C1),
+    )
+    res = go(
+        state=state_of(source_hash=fetch.source_hash("main", SRC, HiddenRules())),
+        refresh=Refresh(max_pages=1),
+    )
+    assert (res.mode, res.outcome) == ("incremental", "truncated")
+    assert res.watermark == NOW
+
+
 def test_truncated_incremental_without_a_valid_updated_has_no_watermark(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -418,6 +433,17 @@ def test_a_future_watermark_is_clamped_to_now(monkeypatch: pytest.MonkeyPatch) -
     assert "--updated-since=2026-11-29T11:55:00Z" in script.calls[0]["args"]
 
 
+def test_since_is_never_before_the_minimum_watermark(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = Script(monkeypatch, page([]))
+    st = state_of(
+        source_hash=fetch.source_hash("main", SRC, HiddenRules()),
+        watermark="1970-01-01T00:00:00Z",
+    )
+    res = go(state=st)
+    assert res.mode == "incremental" and res.since == "1970-01-01T00:00:00Z"
+    assert "--updated-since=1970-01-01T00:00:00Z" in script.calls[0]["args"]
+
+
 def test_the_overlap_comes_from_config(monkeypatch: pytest.MonkeyPatch) -> None:
     script = Script(monkeypatch, page([]))
     st = state_of(source_hash=fetch.source_hash("main", SRC, HiddenRules()))
@@ -452,14 +478,34 @@ def test_failure_carries_reason_and_retry_after(monkeypatch: pytest.MonkeyPatch)
     assert (f.code, f.reason, f.retry_after_s) == ("rate_limited", "quota", 30)
 
 
-@pytest.mark.parametrize("retry", [-1, 10**9, 1.5, "30", True, float("inf"), None])
-def test_retry_after_is_bounded(retry: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("retry", "want"),
+    [
+        (0, 0), (30, 30), (86400, 86400), (86401, 86400), (10**9, 86400), (10**30, 86400),
+        (-1, None), (1.5, None), ("30", None), (True, None), (False, None),
+        (float("inf"), None), (None, None),
+    ],
+)  # fmt: skip
+def test_retry_after_is_clamped(
+    retry: Any, want: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     Script(monkeypatch, error("rate_limited", None, 12, retry_after_s=retry))
     f = go().failure
     assert f is not None
-    assert f.retry_after_s is None or (
-        isinstance(f.retry_after_s, int) and 0 <= f.retry_after_s <= 86400
-    )
+    assert f.retry_after_s == want
+
+
+@pytest.mark.parametrize("field", ["code", "reason"])
+def test_untrusted_code_and_reason_are_bounded_and_printable(
+    field: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hostile = "a\x1b[31m\nb" + "c" * 100
+    kw = {"code": "x", "reason": "y", field: hostile}
+    Script(monkeypatch, error(kw["code"], kw["reason"], 12))
+    f = go().failure
+    assert f is not None
+    got = getattr(f, field)
+    assert len(got) <= 64 and got.isprintable() and got.startswith("a[31mbccc")
 
 
 def test_nonzero_exit_without_an_envelope_is_a_failure(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -672,18 +718,49 @@ def test_a_missing_field_in_the_page(monkeypatch: pytest.MonkeyPatch) -> None:
         invalid(go())
 
 
+def _capped_page(stdout: str, *, more: bool) -> ToolResult:
+    data = {"tickets": [], "truncated": more, "next": C1 if more else None}
+    return ToolResult("ticketctl", [], 0, stdout, "", data)
+
+
 def test_the_cumulative_output_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(fetch, "MAX_TOTAL_BYTES", 25)
-    big = ToolResult(
-        "ticketctl", [], 0, "x" * 20, "", {"tickets": [], "truncated": True, "next": C1}
-    )
-    big2 = ToolResult(
-        "ticketctl", [], 0, "x" * 20, "", {"tickets": [], "truncated": False, "next": None}
-    )
-    Script(monkeypatch, big, big2)
+    Script(monkeypatch, _capped_page("x" * 20, more=True), _capped_page("x" * 20, more=False))
     res = go()
     assert res.outcome == "failed" and res.failure is not None
-    assert res.failure.kind == "invalid_response" and res.failure.reason == "output_too_large"
+    assert (res.failure.kind, res.failure.reason) == ("gateway", "output_too_large")
+    assert res.failure.tq_error is not None
+    assert (res.failure.tq_error.code, res.failure.tq_error.reason) == (
+        "lower_failed",
+        "output_too_large",
+    )
+
+
+def test_the_cumulative_output_cap_counts_bytes_not_characters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fetch, "MAX_TOTAL_BYTES", 25)
+    # 10 characters, 20 bytes per page: 20 characters in all would pass, 40 bytes must not
+    Script(
+        monkeypatch,
+        _capped_page("\u00e9" * 10, more=True),
+        _capped_page("\u00e9" * 10, more=False),
+    )
+    res = go()
+    assert res.failure is not None and res.failure.reason == "output_too_large"
+
+
+def test_undecodable_output_is_counted_without_crashing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fetch, "MAX_TOTAL_BYTES", 25)
+    raw = "\udcff" * 10  # ten bytes the gateway decoded with surrogateescape
+    Script(monkeypatch, _capped_page(raw, more=True), _capped_page(raw, more=False))
+    assert go().outcome == "complete"
+
+
+def test_output_below_the_cumulative_cap_passes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fetch, "MAX_TOTAL_BYTES", 40)
+    Script(monkeypatch, _capped_page("x" * 20, more=True), _capped_page("x" * 20, more=False))
+    assert go().outcome == "complete"
 
 
 def test_the_deadline_stops_paging(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -781,6 +858,127 @@ def test_fake_incremental_orders_and_filters(fakebin: FakeBins) -> None:
     assert [t.key for t in res.tickets] == ["APP-2"]
 
 
+def _sprinted() -> list[dict[str, Any]]:
+    def sp(state: str) -> list[dict[str, Any]]:
+        return [{"id": 7, "name": "S7", "state": state, "start": None, "end": None}]
+
+    return [
+        ticket("APP-1", sprints=sp("active")),
+        ticket("APP-2", sprints=sp("future")),
+        ticket("APP-3", sprints=[]),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("sprint", "want"),
+    [
+        (["open"], ["APP-1"]),
+        (["future"], ["APP-2"]),
+        (["open", "future"], ["APP-1", "APP-2"]),
+    ],
+)
+def test_fake_sprint_selectors_through_fetch(
+    sprint: list[str], want: list[str], fakebin: FakeBins
+) -> None:
+    fakebin.scenario("ticketctl", tickets=_sprinted())
+    res = go(source=BoardSource.model_construct(projects=["APP"], sprint=sprint))
+    assert res.outcome == "complete"
+    assert sorted(t.key for t in res.tickets) == want
+    assert all(f"--sprint={w}" in fakebin.argvs("ticketctl")[0] for w in sprint)
+
+
+@pytest.mark.parametrize("word", ["next", "s7", "S7", "7x", "", "1" * 19])
+def test_fake_refuses_a_sprint_selector_the_real_one_refuses(word: str, fakebin: FakeBins) -> None:
+    fakebin.scenario("ticketctl", tickets=_sprinted())
+    res = go(source=BoardSource.model_construct(projects=["APP"], sprint=[word]))
+    assert res.outcome == "failed" and res.failure is not None
+    assert (res.failure.kind, res.failure.code, res.failure.reason) == (
+        "ticketctl",
+        "usage",
+        "invalid_argument",
+    )
+
+
+def test_fake_updated_since_is_floored_to_the_minute(fakebin: FakeBins) -> None:
+    inside = ticket("APP-1", updated="2026-11-29T11:50:10Z")  # before 11:50:45, after 11:50:00
+    outside = ticket("APP-2", updated="2026-11-29T11:49:59Z")
+    fakebin.scenario("ticketctl", tickets=[inside, outside])
+    st = state_of(
+        source_hash=fetch.source_hash("main", SRC, HiddenRules()),
+        watermark="2026-11-29T11:55:45Z",
+    )
+    res = go(state=st, refresh=Refresh(overlap="5m"))  # since 11:50:45
+    assert res.since == "2026-11-29T11:50:45Z"
+    assert [t.key for t in res.tickets] == ["APP-1"]
+
+
+def test_fake_named_query_through_fetch(fakebin: FakeBins) -> None:
+    fakebin.scenario(
+        "ticketctl",
+        tickets=[
+            ticket("APP-1", labels=["backend"]),
+            ticket("APP-2", labels=["web"]),
+            ticket("ZZZ-3", labels=["backend"], status={"name": "Done", "category": "done"}),
+        ],
+        queries={"daily": {"match": {"label": ["backend"]}}},
+    )
+    res = go(source=BoardSource(query="daily"))
+    assert res.outcome == "complete"
+    assert sorted(t.key for t in res.tickets) == ["APP-1", "ZZZ-3"]  # no status-category flags
+    (argv,) = fakebin.argvs("ticketctl")
+    assert "--query=daily" in argv and "--status-category" not in argv
+
+
+def test_fake_unknown_named_query_fails_the_fetch(fakebin: FakeBins) -> None:
+    fakebin.scenario("ticketctl", tickets=fake_tickets(1), queries={"daily": {"match": {}}})
+    res = go(source=BoardSource(query="nope"))
+    assert res.failure is not None
+    assert (res.failure.kind, res.failure.code, res.failure.reason) == (
+        "ticketctl",
+        "invalid_request",
+        "invalid_value",
+    )
+
+
+def test_fake_named_query_pages_and_cursors_survive(fakebin: FakeBins) -> None:
+    fakebin.scenario(
+        "ticketctl", tickets=fake_tickets(501), queries={"all": {"match": {"project": ["APP"]}}}
+    )
+    res = go(source=BoardSource(query="all"))
+    assert res.outcome == "complete" and res.pages == 2 and len(res.tickets) == 501
+
+
+def test_fake_page_cap_gives_short_pages(fakebin: FakeBins) -> None:
+    fakebin.scenario("ticketctl", tickets=fake_tickets(250), page_cap=100)
+    res = go()
+    assert res.outcome == "complete" and res.pages == 3 and len(res.tickets) == 250
+    assert len({t.key for t in res.tickets}) == 250
+
+
+def test_fake_page_cap_counts_against_max_pages(fakebin: FakeBins) -> None:
+    fakebin.scenario("ticketctl", tickets=fake_tickets(250), page_cap=100)
+    res = go(refresh=Refresh(max_pages=2))
+    assert res.outcome == "truncated" and res.pages == 2 and len(res.tickets) == 200
+
+
+def test_fake_expired_cursor_restarts_once_then_fails(fakebin: FakeBins) -> None:
+    fakebin.scenario("ticketctl", tickets=fake_tickets(150), page_cap=100, expire_cursors=True)
+    res = go()
+    assert res.outcome == "failed" and res.restarts == 1 and res.pages == 4
+    assert res.failure is not None
+    assert (res.failure.code, res.failure.reason) == ("invalid_request", "cursor_expired")
+    assert res.failure.lower_error is not None and res.failure.lower_error["exit"] == 22
+    assert res.failure.retry_after_s is None
+    argvs = fakebin.argvs("ticketctl")
+    assert [any(a.startswith("--cursor=") for a in v) for v in argvs] == [False, True, False, True]
+
+
+def test_fake_expired_cursors_do_not_touch_a_single_page(fakebin: FakeBins) -> None:
+    fakebin.scenario("ticketctl", tickets=fake_tickets(5), page_cap=100, expire_cursors=True)
+    res = go()
+    assert res.outcome == "complete" and res.restarts == 0 and len(res.tickets) == 5
+
+
 def test_fake_cursor_env_and_cwd_are_clean(fakebin: FakeBins) -> None:
     fakebin.scenario("ticketctl", tickets=fake_tickets(501))
     go()
@@ -820,46 +1018,63 @@ def test_load_board_state(tmp_path: Path) -> None:
     assert got == fetch.BoardState("h", "2026-11-29T11:00:00Z", "2026-11-29T01:00:00Z")
 
 
-def test_a_failed_fetch_changes_nothing_in_the_store(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    d = tmp_path / "s"
-    with Store.open(d, now=NOW) as s, s.write() as tx:
-        tx.conn.execute(
-            "INSERT INTO boards (name, source_hash, last_full_at, watermark) VALUES (?,?,?,?)",
-            ("main", "h", "2026-11-29T01:00:00Z", "2026-11-29T11:00:00Z"),
-        )
-
-    def dump() -> list[str]:
-        with sqlite3.connect(d / "state.db") as db:
-            return list(db.iterdump())
-
-    before = dump()
-    Script(monkeypatch, page(["APP-1"], next=C1), error("unavailable", exit_=12))
-    with Store.open(d, now=NOW) as s, s.read() as conn:
-        st = fetch.load_board_state(conn, "main")
-    res = go(state=st)
-    assert res.outcome == "failed"
-    assert dump() == before
+# The unchanged-state criterion of a failed fetch is the commit phase's (#18): ``fetch_board`` has
+# no store parameter, which this section checks structurally.
 
 
-# --- structure ----------------------------------------------------------------------------------
+def import_targets(source: str) -> set[str]:
+    """Every dotted name an import statement binds or names; the relative level is dropped."""
+    found: set[str] = set()
+    for n in ast.walk(ast.parse(source)):
+        if isinstance(n, ast.Import):
+            found |= {a.name for a in n.names}
+        elif isinstance(n, ast.ImportFrom):
+            module = n.module or ""
+            found.add(module)
+            found |= {f"{module}.{a.name}" if module else a.name for a in n.names}
+    return found - {""}
+
+
+def forbidden_imports(source: str) -> list[str]:
+    """Imports of a store, a process module or anything but the ``gateway`` module itself."""
+    bad = []
+    for target in import_targets(source):
+        parts = target.split(".")
+        if parts[-1] in {"store", "ticketstore", "subprocess", "run"} or "gateway" in parts[:-1]:
+            bad.append(target)
+    return sorted(bad)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from . import store",
+        "from . import ticketstore as ts",
+        "from .store import Store",
+        "from .ticketstore import write_ticket",
+        "from ticket_queue.store import Store",
+        "import subprocess",
+        "from subprocess import run",
+        "from .gateway import run",
+        "from . import run",
+        "from ticket_queue.gateway import ticketctl",
+    ],
+)
+def test_the_structure_check_can_fail(source: str) -> None:
+    assert forbidden_imports(source)
+
+
+def test_the_structure_check_accepts_the_gateway_module() -> None:
+    assert (
+        forbidden_imports("from . import gateway, grammars\nfrom .exitcodes import TqError") == []
+    )
 
 
 def test_fetch_module_has_no_store_or_process_access() -> None:
-    tree = ast.parse(Path(fetch.__file__).read_text(encoding="utf-8"))
-    imported = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-    for n in ast.walk(tree):
-        if isinstance(n, ast.ImportFrom):
-            imported.add(n.module or "")
-            imported |= {f"{n.module}.{a.name}" for a in n.names}
-    assert "subprocess" not in imported
-    assert not {m for m in imported if "ticketstore" in m or m.endswith("store")}
-    assert not any(
-        isinstance(n, ast.ImportFrom) and (n.module or "").endswith("gateway")
-        for n in ast.walk(tree)
-    )
-    assert "ticket_queue.gateway.run" not in imported
+    source = Path(fetch.__file__).read_text(encoding="utf-8")
+    assert forbidden_imports(source) == []
+    params = inspect.signature(fetch.fetch_board).parameters
+    assert not {"store", "conn", "tx", "connection"} & set(params)
 
 
 def test_json_roundtrip_of_failure_is_plain() -> None:
