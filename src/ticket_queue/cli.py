@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sys
 import traceback
@@ -116,7 +117,8 @@ def _nonempty(what: str) -> Callable[[str], str]:
 def _add_globals(p: argparse.ArgumentParser, suffix: str) -> None:
     """The global flags. ``suffix`` keeps a flag given before and after the command apart.
 
-    Sub-parser values land under ``<dest>_sub`` and are merged by ``_merge_globals``.
+    Each parser level has its own suffix (``""``, ``_cron``, ``_sub``) so a default of an inner
+    parser never overwrites a value given at an outer one; ``_merge_globals`` merges the levels.
     """
     s = suffix
     p.add_argument("--json", dest=f"json{s}", action="store_true", help="machine-readable JSON")
@@ -267,6 +269,7 @@ class CommandSpec:
     summary: str
     add_args: Callable[[argparse.ArgumentParser], None]
     owner: int  # the issue that implements it (the not-implemented seam)
+    claim_owner: int | None = None  # the owner when --claim is given (``next --claim``)
 
 
 # The command surface of docs/interface.md (Commands). A test compares these keys with that table.
@@ -275,7 +278,9 @@ SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("list", "print candidates in order", _args_list, 23),
     CommandSpec("show", "print one stored ticket", _key, 23),
     CommandSpec("why", "explain a ticket's score and verdicts", _key, 24),
-    CommandSpec("next", "print the top eligible ticket, optionally claiming it", _args_next, 24),
+    CommandSpec(
+        "next", "print the top eligible ticket, optionally claiming it", _args_next, 24, 27
+    ),
     CommandSpec("claim", "reserve a ticket or renew a claim", _args_claim, 25),
     CommandSpec("release", "end a claim", _args_release, 26),
     CommandSpec("claims", "list live claims", _args_claims, 29),
@@ -315,11 +320,14 @@ DRY_RUN_COMMANDS = frozenset(
 
 def _not_implemented(spec: CommandSpec) -> Handler:
     def handler(ctx: Context) -> Outcome:
-        # TODO(#<owner>): replace this handler in HANDLERS with the real command.
+        # The owner issue replaces this handler in HANDLERS with the real command.
+        owner = spec.owner
+        if spec.claim_owner is not None and getattr(ctx.args, "claim", False):
+            owner = spec.claim_owner
         raise TqError(
             "not_implemented",
-            f"{PROG} {spec.key} is not implemented yet (tracked by issue #{spec.owner})",
-            details={"command": spec.key, "issue": spec.owner},
+            f"{PROG} {spec.key} is not implemented yet (tracked by issue #{owner})",
+            details={"command": spec.key, "issue": owner},
         )
 
     return handler
@@ -339,7 +347,7 @@ def build_parser() -> argparse.ArgumentParser:
         if action:
             if cron is None:
                 cron_parser = sub.add_parser("cron", help="manage the crontab block")
-                _add_globals(cron_parser, "_sub")
+                _add_globals(cron_parser, "_cron")
                 cron = cron_parser.add_subparsers(
                     dest="cron_action", metavar="install|uninstall", required=True
                 )
@@ -362,28 +370,44 @@ def _split_ticket(arg: str) -> tuple[str | None, str]:
     return (site, key.upper()) if sep else (None, arg.upper())
 
 
-def _same_ticket(a: str, b: str) -> bool:
+def _same_ticket(a: str, b: str, site: str | None = None) -> bool:
+    """True when both arguments name one ticket.
+
+    A side resolves to its ``<site>:`` prefix, else to ``--site``. Sites are compared only when
+    they are known to be equal: both unspecified compare by key; a specified site against an
+    unspecified one, or two different sites, are not the same ticket here (the command decides).
+    """
     (site_a, key_a), (site_b, key_b) = _split_ticket(a), _split_ticket(b)
-    return key_a == key_b and (site_a is None or site_b is None or site_a == site_b)
+    return key_a == key_b and (site_a or site) == (site_b or site)
+
+
+_LEVELS = ("", "_cron", "_sub")  # the parser levels of _add_globals: top, cron, command
 
 
 def _merge_globals(args: argparse.Namespace) -> dict[str, Any]:
+    """Merge the flags of every parser level: booleans OR, strings last wins, decision ids join."""
     g = vars(args)
 
+    def flag(name: str) -> bool:
+        return any(bool(g.get(f"{name}{lv}")) for lv in _LEVELS)
+
     def last(name: str) -> Any:
-        sub = g.get(f"{name}_sub")
-        return sub if sub is not None else g.get(name)
+        value = None
+        for lv in _LEVELS:
+            if g.get(f"{name}{lv}") is not None:
+                value = g[f"{name}{lv}"]
+        return value
 
     return {
-        "json": bool(g["json"] or g["json_sub"]),
+        "json": flag("json"),
         "config": last("config"),
         "site": last("site"),
-        "verbose": bool(g["verbose"] or g["verbose_sub"]),
-        "quiet": bool(g["quiet"] or g["quiet_sub"]),
-        "yes": bool(g["yes"] or g["yes_sub"]),
-        "dry_run": bool(g["dry_run"] or g["dry_run_sub"]),
+        "verbose": flag("verbose"),
+        "quiet": flag("quiet"),
+        "yes": flag("yes"),
+        "dry_run": flag("dry_run"),
         "actor": last("actor"),
-        "decision_ids": [*g["decision_id"], *g["decision_id_sub"]],
+        "decision_ids": [i for lv in _LEVELS for i in g.get(f"decision_id{lv}") or []],
     }
 
 
@@ -408,7 +432,7 @@ def _check_flags(key: str, flags: dict[str, Any], args: argparse.Namespace) -> N
                 raise _usage(f"{opt} needs --claim", "claim_required")
     if key == "move":
         for anchor in (args.before, args.after):
-            if anchor is not None and _same_ticket(args.key, anchor):
+            if anchor is not None and _same_ticket(args.key, anchor, flags["site"]):
                 raise _usage("the anchor of move must be a different ticket")
 
 
@@ -416,7 +440,7 @@ def _context(argv: Sequence[str]) -> Context:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command is None:
-        raise TqError("invalid_argument", f"a command is required\n{parser.format_usage()}")
+        raise TqError("invalid_argument", "a command is required (see --help)")
     key = _command_key(args)
     flags = _merge_globals(args)
     _check_flags(key, flags, args)
@@ -441,18 +465,32 @@ class _Signalled(BaseException):
 
 @contextmanager
 def _signal_exits() -> Iterator[None]:
-    """Turn SIGINT and SIGTERM into ``_Signalled`` (exit 130 and 143) for the main thread."""
+    """Turn SIGINT and SIGTERM into ``_Signalled`` (exit 130 and 143) for the main thread.
+
+    After the first signal both are ignored, so a second one cannot interrupt the exit path. A
+    SIGINT that was ignored on entry (a background job) stays ignored.
+    """
 
     def raiser(code: int, name: str) -> Callable[[int, Any], None]:
         def handle(signum: int, frame: Any) -> None:
+            for other in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    signal.signal(other, signal.SIG_IGN)
+                except ValueError:  # pragma: no cover - handlers only run on the main thread
+                    pass
             raise _Signalled(code, name)
 
         return handle
 
     previous: dict[int, Any] = {}
     try:
-        previous[signal.SIGINT] = signal.signal(signal.SIGINT, raiser(EXIT_SIGINT, "SIGINT"))
-        previous[signal.SIGTERM] = signal.signal(signal.SIGTERM, raiser(EXIT_SIGTERM, "SIGTERM"))
+        for signum, code, name in (
+            (signal.SIGINT, EXIT_SIGINT, "SIGINT"),
+            (signal.SIGTERM, EXIT_SIGTERM, "SIGTERM"),
+        ):
+            if signum == signal.SIGINT and signal.getsignal(signum) == signal.SIG_IGN:
+                continue
+            previous[signum] = signal.signal(signum, raiser(code, name))
     except ValueError:  # not the main thread: keep the default behavior
         pass
     try:
@@ -462,68 +500,135 @@ def _signal_exits() -> Iterator[None]:
             signal.signal(signum, old)
 
 
-def _wants_json(argv: Sequence[str]) -> bool:
-    """``--json`` anywhere before a bare ``--``: parse errors must still use the envelope."""
+def _before_double_dash(argv: Sequence[str]) -> Iterator[str]:
     for arg in argv:
         if arg == "--":
-            return False
-        if arg == "--json":
-            return True
-    return False
+            return
+        yield arg
 
 
-def _write(stream: Any, text: str) -> None:
+def _wants_json(argv: Sequence[str]) -> bool:
+    """``--json`` anywhere before a bare ``--``: parse errors must still use the envelope."""
+    return any(a == "--json" or a.startswith("--json=") for a in _before_double_dash(argv))
+
+
+def _wants_verbose(argv: Sequence[str]) -> bool:
+    """``--verbose`` before a bare ``--``: used when a failure happens before the context exists."""
+    return any(a == "--verbose" for a in _before_double_dash(argv))
+
+
+def _silence(stream: Any) -> None:
+    """Point the stream's descriptor at /dev/null so the exit-time flush cannot fail again."""
     try:
-        stream.write(text)
-        stream.flush()
-    except (BrokenPipeError, ValueError):
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, stream.fileno())
+        finally:
+            os.close(devnull)
+    except (OSError, ValueError):
         pass
 
 
-def _print_error(err: TqError, *, as_json: bool) -> None:
-    # TODO(#7): the stderr line goes through the shared sanitizer.
-    _write(sys.stderr, f"{PROG}: error: {safe_message(err.message)}\n")
-    if as_json:
-        _write(sys.stdout, json.dumps(envelope(err), ensure_ascii=True) + "\n")
-
-
-def _print_outcome(ctx: Context, outcome: Outcome) -> None:
-    if ctx.quiet:
+def _write(stream: Any, text: str, *, retry: bool = True) -> None:
+    """Write and flush; a closed, broken or unencodable stream never changes the exit code."""
+    if stream is None:  # the descriptor was closed before the process started
         return
-    if ctx.json and outcome.data is not None:
-        _write(sys.stdout, json.dumps(outcome.data, ensure_ascii=True) + "\n")
-    elif not ctx.json and outcome.text:
-        _write(sys.stdout, outcome.text)  # TODO(#7): text carrying ticket text is sanitized
-    for note in outcome.notes:
-        _write(sys.stderr, f"{mark_unsafe(note)}\n")
+    try:
+        stream.write(text)
+        stream.flush()
+    except UnicodeEncodeError:
+        if retry:
+            enc = getattr(stream, "encoding", None) or "ascii"
+            _write(stream, text.encode(enc, "backslashreplace").decode(enc), retry=False)
+    except OSError:  # BrokenPipeError and friends
+        _silence(stream)
+    except ValueError:  # I/O on a closed file
+        pass
+
+
+_Writes = list[tuple[str, str]]  # (stream name, text): "out" is stdout, "err" is stderr
+
+
+def _dumps(data: Any) -> str:
+    return json.dumps(data, ensure_ascii=True, allow_nan=False) + "\n"
+
+
+def _marked_lines(text: str) -> str:
+    """``mark_unsafe`` per line, so the newlines of a multi-line text survive."""
+    return "\n".join(mark_unsafe(line) for line in text.split("\n"))
+
+
+def _error_writes(err: TqError, *, as_json: bool) -> _Writes:
+    # TODO(#7): the stderr line goes through the shared sanitizer.
+    writes: _Writes = [("err", f"{PROG}: error: {safe_message(err.message)}\n")]
+    if as_json:
+        writes.append(("out", _dumps(envelope(err))))
+    return writes
+
+
+def _outcome_writes(ctx: Context, outcome: Outcome) -> _Writes:
+    """``--quiet`` hides the output of a success (exit 0) and every note; 12 and 22 still print."""
+    writes: _Writes = []
+    if not (ctx.quiet and outcome.exit_code == EXIT_OK):
+        if ctx.json and outcome.data is not None:
+            writes.append(("out", _dumps(outcome.data)))
+        elif not ctx.json and outcome.text:
+            writes.append(("out", outcome.text))  # TODO(#7): text carrying ticket text is sanitized
+    if not ctx.quiet:
+        writes.extend(("err", f"{mark_unsafe(note)}\n") for note in outcome.notes)
+    return writes
+
+
+def _internal(exc: BaseException, *, as_json: bool, verbose: bool) -> tuple[int, _Writes]:
+    """Exit 1; the traceback (marked, line by line) only with ``--verbose``."""
+    err = TqError("internal", f"internal error ({type(exc).__name__})")
+    writes = _error_writes(err, as_json=as_json)
+    if verbose:
+        writes.append(("err", _marked_lines("".join(traceback.format_exception(exc)))))
+    return err.exit_code, writes
+
+
+def _call_handler(ctx: Context) -> Outcome:
+    try:
+        outcome = HANDLERS[ctx.command](ctx)
+    except SystemExit as exc:
+        raise RuntimeError("a command handler called sys.exit") from exc
+    if not isinstance(outcome, Outcome):
+        raise TypeError(f"a command handler returned {type(outcome).__name__}, not an Outcome")
+    return outcome
+
+
+def _produce(argv: Sequence[str]) -> tuple[int, _Writes]:
+    """Run the command and build everything to print; nothing is written here."""
+    as_json, verbose = _wants_json(argv), _wants_verbose(argv)
+    try:
+        ctx = _context(argv)
+        as_json, verbose = ctx.json, ctx.verbose
+        if ctx.command == "release" and ctx.args.force:
+            identity.require_human(ctx.actor)
+        outcome = _call_handler(ctx)
+        return outcome.exit_code, _outcome_writes(ctx, outcome)
+    except TqError as err:
+        try:
+            return err.exit_code, _error_writes(err, as_json=as_json)
+        except Exception as exc:  # e.g. details that are not JSON
+            return _internal(exc, as_json=as_json, verbose=verbose)
+    except Exception as exc:  # the last resort: exit 1, no traceback unless --verbose
+        return _internal(exc, as_json=as_json, verbose=verbose)
 
 
 def _run(argv: Sequence[str]) -> int:
-    as_json = _wants_json(argv)
-    ctx: Context | None = None
     try:
-        ctx = _context(argv)
-        as_json = ctx.json
-        if ctx.command == "release" and ctx.args.force:
-            identity.require_human(ctx.actor)
-        outcome = HANDLERS[ctx.command](ctx)
-    except TqError as err:
-        _print_error(err, as_json=as_json)
-        return err.exit_code
-    except KeyboardInterrupt:
+        code, writes = _produce(argv)
+        for name, text in writes:
+            _write(sys.stdout if name == "out" else sys.stderr, text)
+        return code
+    except KeyboardInterrupt:  # only when the SIGINT handler could not be installed (a thread)
         _write(sys.stderr, f"{PROG}: interrupted\n")
         return EXIT_SIGINT
     except _Signalled as sig:
         _write(sys.stderr, f"{PROG}: terminated by {sig.name}\n")
         return sig.exit_code
-    except Exception as exc:  # the last resort: exit 1, no traceback unless --verbose
-        internal = TqError("internal", f"internal error ({type(exc).__name__})")
-        _print_error(internal, as_json=as_json)
-        if ctx is not None and ctx.verbose:
-            _write(sys.stderr, traceback.format_exc())
-        return internal.exit_code
-    _print_outcome(ctx, outcome)
-    return outcome.exit_code
 
 
 def main(argv: Sequence[str] | None = None) -> int:

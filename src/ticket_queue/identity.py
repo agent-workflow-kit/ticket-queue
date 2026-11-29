@@ -17,6 +17,7 @@ from .exitcodes import TqError
 
 ACTOR_NAME_MAX = 64
 _NAME_BAD = re.compile(r"[^A-Za-z0-9._@-]")
+_ACTOR = re.compile(r"(human|auto):[A-Za-z0-9._@-]{1,64}")  # interface.md identifier grammars
 
 
 def normalize_me_name(raw: str) -> str:
@@ -64,6 +65,12 @@ def default_actor(*, stdin_is_tty: bool, me_name: str) -> str:
 def resolve_actor(flag: str | None, *, stdin_is_tty: bool, me_name: str) -> tuple[str, str]:
     """Return ``(actor, actor_source)``; the source is ``flag`` or ``default`` (here)."""
     if flag is not None:
+        if _ACTOR.fullmatch(flag) is None:
+            raise TqError(
+                "invalid_argument",
+                f"--actor must match human:<name> or auto:<name> (name: 1 to {ACTOR_NAME_MAX} "
+                f"characters from A-Z a-z 0-9 . _ @ -), got {flag!r}",
+            )
         return flag, "flag"
     return default_actor(stdin_is_tty=stdin_is_tty, me_name=me_name), "default"
 

@@ -112,7 +112,9 @@ Still to verify (conservative defaults in place):
 
 | Module | Responsibility |
 |---|---|
-| `cli.py` | argparse commands, global flags, exit codes, output by exit code |
+| `cli.py` | argparse commands, global flags, flag-combination rules, output by exit code, signals |
+| `exitcodes.py` | the exit-code table, `TqError`, the error envelope and the unsafe-character marker |
+| `identity.py` | the default actor, the `--actor` grammar and the `--force` human-only test |
 | `gateway.py` | the only process boundary: ticketctl and claude-session calls; builds both child environments; output caps; fakes substitute here |
 | `config.py` | YAML and drop-ins, Pydantic validation, precedence, env overrides |
 | `store.py` | SQLite access, migrations, transactions, leases, the hook outbox, the single ticket writer (newest read wins, hidden tombstone, alias merge) |

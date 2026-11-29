@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -95,7 +98,7 @@ def test_not_implemented_without_json_prints_only_stderr(
 def test_no_command_is_a_usage_error(capsys: pytest.CaptureFixture[str]) -> None:
     code, _, err = run_main([], capsys)
     assert code == 2
-    assert "usage:" in err
+    assert "a command is required" in err and "<U+" not in err
 
 
 def test_no_command_with_json_prints_envelope(capsys: pytest.CaptureFixture[str]) -> None:
@@ -567,8 +570,8 @@ def test_internal_error_in_a_real_process(tmp_path: Path) -> None:
     assert "Traceback" not in proc.stderr
 
 
-# Exit codes 0, 2 and 12 from a real command line; 1, 10, 20, 21, 22 need a handler, so they are
-# produced above through ``main`` (no command implements them yet).
+# Exit codes 0, 2 and 12 come from the real command line as is; 1, 10, 20, 21, 22 and the signal
+# exits through a patched handler in a real process (no command implements them yet).
 
 
 def test_real_process_exit_0_version(tmp_path: Path) -> None:
@@ -637,3 +640,327 @@ def test_main_restores_signal_handlers(monkeypatch: pytest.MonkeyPatch) -> None:
     seen_context(monkeypatch)
     assert main(["list"]) == 0
     assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == before
+
+
+# --- review round 1 ----------------------------------------------------------------------------
+
+
+def run_code(
+    tmp_path: Path,
+    body: str,
+    argv: str,
+    *,
+    shell_suffix: str = "",
+    stdout: int | None = subprocess.PIPE,
+    preexec: Any = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``main(argv)`` in a real process after ``body`` (which may patch ``cli.HANDLERS``)."""
+    head = "import sys, os, signal\nfrom ticket_queue import cli\n"
+    code = f"{head}{body}\nsys.exit(cli.main({argv}))\n"
+    if shell_suffix:
+        cmd = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)} {shell_suffix}"
+        return subprocess.run(
+            ["sh", "-c", cmd],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            env=clean_env(tmp_path),
+            start_new_session=True,
+            timeout=60,
+            check=False,
+        )
+    return subprocess.run(
+        [sys.executable, "-c", code],
+        stdout=stdout,
+        stderr=subprocess.PIPE,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        env=clean_env(tmp_path),
+        start_new_session=True,
+        preexec_fn=preexec,
+        timeout=60,
+        check=False,
+    )
+
+
+def test_cron_level_json_flag_prints_the_envelope(capsys: pytest.CaptureFixture[str]) -> None:
+    code, out, _ = run_main(["cron", "--json", "install"], capsys)
+    assert code == 12
+    assert json.loads(out)["error"]["code"] == "not_implemented"
+
+
+@pytest.mark.parametrize("action", ["install", "uninstall"])
+def test_cron_level_dry_run_is_refused(action: str, capsys: pytest.CaptureFixture[str]) -> None:
+    code, out, _ = run_main(["cron", "--dry-run", action, "--json"], capsys)
+    assert code == 2
+    assert json.loads(out)["error"]["code"] == "invalid_argument"
+
+
+def test_cron_level_flags_reach_the_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = seen_context(monkeypatch, "cron install")
+    assert (
+        main(["cron", "--actor", "human:x", "--site", "s", "--decision-id", "d1", "install"]) == 0
+    )
+    assert (seen[0].actor, seen[0].actor_source, seen[0].site) == ("human:x", "flag", "s")
+    assert seen[0].decision_ids == ["d1"]
+
+
+def test_cron_level_quiet_suppresses_success(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setitem(cli.HANDLERS, "cron install", lambda ctx: Outcome(data={"a": 1}))
+    assert run_main(["cron", "--quiet", "install", "--json"], capsys)[:2] == (0, "")
+
+
+def test_cron_level_and_leaf_strings_last_wins(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = seen_context(monkeypatch, "cron install")
+    assert main(["--site", "a", "cron", "--site", "b", "install", "--site", "c"]) == 0
+    assert seen[0].site == "c"
+
+
+def test_non_json_serializable_output_is_an_internal_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setitem(cli.HANDLERS, "boards", lambda ctx: Outcome(data={"s": {1, 2}}))
+    code, out, err = run_main(["boards", "--json"], capsys)
+    assert code == 1
+    assert json.loads(out)["error"]["code"] == "internal"
+    assert "Traceback" not in err
+
+
+def test_nan_output_is_an_internal_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setitem(cli.HANDLERS, "boards", lambda ctx: Outcome(data={"n": float("nan")}))
+    code, out, _ = run_main(["boards", "--json"], capsys)
+    assert code == 1
+    assert json.loads(out)["error"]["code"] == "internal"
+
+
+def test_error_details_that_are_not_json_are_an_internal_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    err = TqError("not_found", "x", details={"s": {1}})
+    monkeypatch.setitem(cli.HANDLERS, "boards", raising(err))
+    code, out, _ = run_main(["boards", "--json"], capsys)
+    assert code == 1
+    assert json.loads(out)["error"]["code"] == "internal"
+
+
+def test_handler_returning_a_non_outcome_is_an_internal_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setitem(cli.HANDLERS, "boards", lambda ctx: {"a": 1})  # type: ignore[arg-type,return-value]
+    code, out, _ = run_main(["boards", "--json"], capsys)
+    assert code == 1
+    assert json.loads(out)["error"]["code"] == "internal"
+
+
+def test_handler_system_exit_is_an_internal_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def handler(ctx: Context) -> Outcome:
+        raise SystemExit(0)
+
+    monkeypatch.setitem(cli.HANDLERS, "boards", handler)
+    code, out, _ = run_main(["boards", "--json"], capsys)
+    assert code == 1
+    assert json.loads(out)["error"]["code"] == "internal"
+
+
+def test_signal_during_output_exits_143_and_a_second_signal_is_ignored(tmp_path: Path) -> None:
+    body = (
+        "class Out:\n"
+        "    encoding = 'utf-8'\n"
+        "    def write(self, t):\n"
+        "        os.kill(os.getpid(), signal.SIGTERM)\n"
+        "        os.kill(os.getpid(), signal.SIGTERM)\n"
+        "    def flush(self): pass\n"
+        "cli.HANDLERS['boards'] = lambda ctx: cli.Outcome(data={'a': 1})\n"
+        "sys.stdout = Out()\n"
+    )
+    proc = run_code(tmp_path, body, "['boards', '--json']")
+    assert proc.returncode == 143
+    assert "Traceback" not in proc.stderr
+    assert "terminated by SIGTERM" in proc.stderr
+
+
+def test_closed_stdout_pipe_keeps_the_exit_code(tmp_path: Path) -> None:
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    try:
+        proc = run_code(tmp_path, "", "['boards', '--json']", stdout=write_fd)
+    finally:
+        os.close(write_fd)
+    assert proc.returncode == 12
+    assert "Exception ignored" not in proc.stderr and "Traceback" not in proc.stderr
+
+
+@pytest.mark.parametrize("closed", ["1", "2"])
+def test_closed_standard_stream_keeps_the_exit_code(tmp_path: Path, closed: str) -> None:
+    proc = run_code(tmp_path, "", "['boards', '--json']", shell_suffix=f"{closed}>&-")
+    assert proc.returncode == 12
+    assert "Traceback" not in proc.stderr
+
+
+def test_unencodable_output_is_escaped_not_dropped(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    body = (
+        "sys.stderr.reconfigure(encoding='ascii', errors='strict')\n"
+        "cli.HANDLERS['boards'] = lambda ctx: cli.Outcome(notes=['caf\\u00e9'])\n"
+    )
+    proc = run_code(tmp_path, body, "['boards']")
+    assert proc.returncode == 0
+    assert "caf\\xe9" in proc.stderr
+
+
+def test_quiet_prints_exit_12_and_22_objects_but_not_notes(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for exit_code in (12, 22):
+        monkeypatch.setitem(
+            cli.HANDLERS,
+            "next",
+            lambda ctx, c=exit_code: Outcome(exit_code=c, data={"e": c}, notes=["note"]),
+        )
+        code, out, err = run_main(["next", "--quiet", "--json"], capsys)
+        assert (code, json.loads(out), err) == (exit_code, {"e": exit_code}, "")
+
+
+def test_quiet_suppresses_notes_on_success(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setitem(cli.HANDLERS, "boards", lambda ctx: Outcome(text="t\n", notes=["n"]))
+    assert run_main(["boards", "--quiet"], capsys) == (0, "", "")
+    assert run_main(["boards"], capsys) == (0, "t\n", "n\n")
+
+
+def test_bare_command_message_is_one_clean_line(capsys: pytest.CaptureFixture[str]) -> None:
+    code, out, err = run_main(["--json"], capsys)
+    assert code == 2
+    assert "<U+" not in err and "<U+" not in out
+    assert json.loads(out)["error"]["message"] == "a command is required (see --help)"
+
+
+def test_json_with_a_value_still_selects_the_envelope(capsys: pytest.CaptureFixture[str]) -> None:
+    code, out, _ = run_main(["boards", "--json=x"], capsys)
+    assert code == 2
+    assert json.loads(out)["error"]["code"] == "invalid_argument"
+
+
+def test_verbose_traceback_is_marked_but_keeps_newlines(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def boom(ctx: Context) -> Outcome:
+        raise RuntimeError("a\x1b[31mb")
+
+    monkeypatch.setitem(cli.HANDLERS, "boards", boom)
+    _, _, err = run_main(["boards", "--verbose"], capsys)
+    assert "\x1b" not in err
+    assert "<U+001B>" in err
+    assert "<U+000A>" not in err
+    assert err.count("\n") > 3
+
+
+def test_verbose_applies_to_a_failure_before_the_context_exists(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def boom(argv: list[str]) -> Context:
+        raise RuntimeError("early")
+
+    monkeypatch.setattr(cli, "_context", boom)
+    code, _, err = run_main(["boards", "--verbose"], capsys)
+    assert code == 1
+    assert "Traceback" in err
+    _, _, err = run_main(["boards"], capsys)
+    assert "Traceback" not in err
+    _, _, err = run_main(["boards", "--", "--verbose"], capsys)
+    assert "Traceback" not in err
+
+
+def test_sigint_ignored_on_entry_stays_ignored(tmp_path: Path) -> None:
+    body = (
+        "def h(ctx):\n"
+        "    os.kill(os.getpid(), signal.SIGINT)\n"
+        "    return cli.Outcome(text='survived\\n')\n"
+        "cli.HANDLERS['boards'] = h\n"
+    )
+    proc = run_code(
+        tmp_path, body, "['boards']", preexec=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN)
+    )
+    assert (proc.returncode, proc.stdout) == (0, "survived\n")
+
+
+@pytest.mark.parametrize("actor", ["", "human:", "human:a\nb", "robot:x", "human:a b", "x" * 80])
+def test_invalid_actor_exits_2(actor: str, capsys: pytest.CaptureFixture[str]) -> None:
+    code, out, _ = run_main(["boards", "--actor", actor, "--json"], capsys)
+    assert code == 2
+    body = json.loads(out)
+    validate_against("cli/error.json", body)
+    assert body["error"]["code"] == "invalid_argument"
+
+
+def test_empty_human_actor_does_not_pass_the_force_guard(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code, out, _ = run_main(["release", "A-1", "--force", "--actor", "human:", "--json"], capsys)
+    assert code == 2
+    assert json.loads(out)["error"]["reason"] != "human_only"
+
+
+@pytest.mark.parametrize("actor", ["human:jane.doe", "auto:ci-1", "human:a@b_c"])
+def test_valid_actor_is_accepted(actor: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = seen_context(monkeypatch, "boards")
+    assert main(["boards", "--actor", actor]) == 0
+    assert seen[0].actor == actor
+
+
+def test_next_not_implemented_names_the_owner_by_claim(capsys: pytest.CaptureFixture[str]) -> None:
+    _, out, err = run_main(["next", "--json"], capsys)
+    assert json.loads(out)["error"]["details"]["issue"] == 24 and "#24" in err
+    _, out, err = run_main(["next", "--claim", "--json"], capsys)
+    assert json.loads(out)["error"]["details"]["issue"] == 27 and "#27" in err
+
+
+def test_move_anchor_same_ticket_rules(capsys: pytest.CaptureFixture[str]) -> None:
+    assert run_main(["move", "A-1", "--before", "A-1"], capsys)[0] == 2
+    assert run_main(["move", "s1:A-1", "--after", "s1:a-1"], capsys)[0] == 2
+    assert run_main(["move", "A-1", "--site", "s1", "--before", "s1:A-1"], capsys)[0] == 2
+    # different sites: different tickets, so the parser lets them through to the handler
+    assert run_main(["move", "A-1", "--site", "s1", "--before", "s2:A-1"], capsys)[0] == 12
+    assert run_main(["move", "s1:A-1", "--before", "s2:A-1"], capsys)[0] == 12
+    assert run_main(["move", "A-1", "--before", "s2:A-1"], capsys)[0] == 12
+
+
+@pytest.mark.parametrize(
+    ("body", "exit_code"),
+    [
+        ("raise cli.TqError('not_found', 'no board')", 10),
+        ("raise cli.TqError('refused', 'held', reason='claimed')", 20),
+        ("raise cli.TqError('ambiguous_key', 'two', details={'candidates': []})", 21),
+        ("return cli.Outcome(exit_code=22, data={'empty': True})", 22),
+    ],
+)
+def test_exit_codes_from_a_real_command_line(tmp_path: Path, body: str, exit_code: int) -> None:
+    code = f"def h(ctx):\n    {body}\ncli.HANDLERS['boards'] = h\n"
+    proc = run_code(tmp_path, code, "['boards', '--json']")
+    assert proc.returncode == exit_code
+    parsed = json.loads(proc.stdout)
+    if exit_code == 22:
+        assert parsed == {"empty": True}
+    else:
+        validate_against("cli/error.json", parsed)
+
+
+def test_sigint_exits_130_in_a_real_process(tmp_path: Path) -> None:
+    body = (
+        "def h(ctx):\n"
+        "    os.kill(os.getpid(), signal.SIGINT)\n"
+        "    raise SystemExit('signal handler did not raise')\n"
+        "cli.HANDLERS['boards'] = h\n"
+    )
+    proc = run_code(tmp_path, body, "['boards']")
+    assert proc.returncode == 130
+    assert proc.stdout == ""
+    assert "Traceback" not in proc.stderr
