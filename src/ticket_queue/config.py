@@ -10,11 +10,9 @@ mode, link or file-type checks) and names the offending key or file, never its c
 from __future__ import annotations
 
 import errno
-import fcntl
 import os
 import re
 import stat
-import sys
 import types
 from collections.abc import Mapping
 from pathlib import Path
@@ -22,7 +20,7 @@ from typing import Any, Union, get_args, get_origin
 
 from pydantic import BaseModel, PrivateAttr, ValidationError
 
-from . import identity
+from . import identity, inputfile
 from .config_model import ConfigModel
 from .exitcodes import TqError
 from .yamlsafe import YamlRefused, load_yaml
@@ -34,7 +32,6 @@ ENV_PREFIX = "TICKET_QUEUE_"
 # Set by ticket-queue itself for hook children; never config keys.
 ENV_RESERVED = frozenset({"TICKET_QUEUE_HOOK", "TICKET_QUEUE_ID", "TICKET_QUEUE_OBJECT_TYPE"})
 _ENV_SUFFIX = re.compile(r"[A-Z0-9_]+")  # ASCII only: no Unicode name may alias a key
-_FORBIDDEN_ROOTS = ("/proc/", "/sys/", "/dev/")
 
 # Keys where a board's own value sits above the environment and the global config, as a path in
 # the board (``Board`` field names). ``rerank.enabled`` is not here: it is a gate (rerank_enabled).
@@ -118,23 +115,6 @@ def _check_owner_and_mode(st: os.stat_result, what: str) -> None:
         )
 
 
-# dedupe with inputfile.read_text_file: follow-up
-def _descriptor_path(fd: int) -> str | None:
-    """The descriptor's resolved path; ``None`` when Linux or macOS cannot say (refused)."""
-    if sys.platform == "linux":
-        try:
-            return os.readlink(f"/proc/self/fd/{fd}")
-        except OSError:
-            return None
-    if sys.platform == "darwin":
-        try:
-            raw = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024)  # pyright: ignore[reportAttributeAccessIssue]
-        except OSError:
-            return None
-        return os.fsdecode(raw).split("\0", 1)[0]
-    return os.path.realpath(f"/dev/fd/{fd}")
-
-
 def _read_text(path: str, what: str, *, dir_fd: int | None = None) -> str:
     """Open ``path`` as interface.md's file-reader rules say and return its strict UTF-8 text.
 
@@ -155,10 +135,10 @@ def _read_text(path: str, what: str, *, dir_fd: int | None = None) -> str:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise _unsafe(f"{what} is not a regular file")
-        resolved = _descriptor_path(fd)
+        resolved = inputfile.fd_path(fd)
         if resolved is None:
             raise _unsafe(f"{what} cannot be checked (its location is unknown)")
-        if resolved.startswith(_FORBIDDEN_ROOTS):
+        if inputfile.is_refused_location(resolved):
             raise _unsafe(f"{what} is under /proc, /sys or /dev")
         _check_owner_and_mode(st, what)
         os.set_blocking(fd, True)

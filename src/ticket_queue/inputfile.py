@@ -43,12 +43,13 @@ def is_refused_location(resolved: str) -> bool:
     return any(resolved == root or resolved.startswith(root + "/") for root in _REFUSED_ROOTS)
 
 
-def _fd_path(fd: int, path: str) -> str | None:
+def fd_path(fd: int, path: str | None = None) -> str | None:
     """The descriptor's resolved path, or ``None`` when the platform cannot say.
 
     Linux reads ``/proc/self/fd/N`` and macOS asks ``F_GETPATH``; a failure there is ``None``
     (the caller refuses), never a second resolution of the path, which a swap could redirect.
-    Only on other platforms is ``realpath`` the best available answer.
+    Only on other platforms is ``realpath`` the best available answer (of ``path``, or of
+    ``/dev/fd/N`` when the caller opened relative to a directory descriptor and has no path).
     """
     if sys.platform.startswith("linux"):
         try:
@@ -63,7 +64,7 @@ def _fd_path(fd: int, path: str) -> str | None:
             return os.fsdecode(raw.split(b"\0", 1)[0])
         except (ImportError, AttributeError, OSError):
             return None
-    return os.path.realpath(path)
+    return os.path.realpath(path if path is not None else f"/dev/fd/{fd}")
 
 
 def _shown(path: str) -> str:
@@ -149,7 +150,7 @@ def read_text_file(
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise _error(what, f"{name} is not a regular file", unsafe=True)
-        resolved = _fd_path(fd, raw)
+        resolved = fd_path(fd, raw)
         if resolved is None:
             raise _error(what, f"{name} cannot be checked (its location is unknown)", unsafe=True)
         if is_refused_location(resolved):
