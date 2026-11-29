@@ -1,9 +1,13 @@
-.PHONY: verify test lint fmt fmt-check typecheck mdlint
+.PHONY: verify live test lint fmt fmt-check typecheck mdlint
 
 verify: lint fmt-check typecheck test mdlint
 
 test:
 	uv run pytest
+
+# Needs real models, hosts and credentials; never run in CI.
+live:
+	uv run pytest -m live
 
 lint:
 	uv run ruff check .
