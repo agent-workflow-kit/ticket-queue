@@ -157,7 +157,7 @@ Tables (private; the shapes are an implementation detail, only the rules in the 
 - `pins(site, key, pin_position, created_at, expires_at)`; `skips(site, key, source, reason, until, created_at, actor)`.
 - `rerank_results(board, input_hash, run_id, result_json, validated_at, sandbox_active, duration_ms, cost_usd, expires_at)` and `rerank_runs` (a count of started runs per local day, for `rerank.daily_limit` and the backoff).
 - `events(event_id, seq, hook, entry_cmd_sha256, payload_json, created_at, attempts, next_attempt_at, lease_until, delivered_at)`, primary key `(event_id, entry_cmd_sha256)` (one row per hook entry; the entries of one event share `event_id` and `seq`), with a non-unique index on `seq`.
-- `leases(object, holder_pid, holder_start, expires_at)`.
+- `leases(object, holder_pid, holder_start, expires_at, token, heartbeat_at)`: `holder_start` is the boot id and process start time (`unknown` without `/proc`), `token` 128 random bits that key the takeover compare-and-swap and the renewals (migration 2 added `token` and `heartbeat_at`); no column ever holds caller text.
 
 Migrations are additive only. The schema version is `PRAGMA user_version` (with a fixed `application_id` marking the file as ours); a migration is a numbered list of steps run with its version bump in one `BEGIN IMMEDIATE` transaction, and a released migration is never edited. `meta` holds the `seq` counter (shared by `log.jsonl` records and outbox events) and the `hidden.hash` row. Timestamps are stored as RFC 3339 UTC text.
 
