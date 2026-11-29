@@ -86,10 +86,13 @@ def test_floor_seq_and_tail_both_count(tmp_path: Path) -> None:
 
 def test_a_rolled_back_line_never_reuses_its_seq(tmp_path: Path) -> None:
     log = make(tmp_path)
-    log.append(rec())
-    orphan = log.append(rec())  # its transaction "rolled back": the counter stays at 1
+    log.append(rec(), floor_seq=0)
+    orphan = log.append(rec(), floor_seq=1)  # its transaction "rolled back": the counter stays at 1
+    assert orphan["seq"] == 2
+    # a stored counter that is behind the orphan line must not hand its seq out again
     nxt = LogFile(log.directory, log.max_bytes, log.keep).append(rec(), floor_seq=1)
-    assert nxt["seq"] == orphan["seq"] + 1
+    assert nxt["seq"] == 3
+    assert [r["seq"] for r in lines(log)] == [1, 2, 3]
 
 
 def test_seq_survives_a_log_that_is_gone_after_rotation(tmp_path: Path) -> None:
@@ -106,6 +109,9 @@ def test_callers_cannot_set_assigned_fields(tmp_path: Path, name: str) -> None:
         make(tmp_path).append({**rec(), name: 1})
 
 
+BIG = 16 * 1024
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -114,16 +120,23 @@ def test_callers_cannot_set_assigned_fields(tmp_path: Path, name: str) -> None:
         {k: v for k, v in rec().items() if k != "actor"},
         rec(actor="root"),
         rec(actor_source="x"),
+        rec(actor_source=["system"]),
         rec(level="loud"),
+        rec(level=["info"]),
         rec(decision_ids=["a b"]),
         rec(decision_ids=["x"] * 17),
         rec(event_id="short"),
         rec(key="ABC-1\x1b[31m"),
-        rec(holder="evil‮text"),
+        rec(event="prune", counts={"evil\u202etext": 1}),
+        rec(event="prune", counts={"a\x1b[31m": 1}),
         rec(event="prune", counts={"a": float("nan")}),
-        rec(holder=object()),
-        rec(holder={"a": {"b": {"c": {"d": {"e": {"f": {"g": 1}}}}}}}),
-        rec(holder="x" * 20000),
+        rec(event="prune", counts={"a": object()}),
+        rec(event="prune", counts={"a": {"b": 1}}),
+        rec(event="prune", counts={"k" * BIG: 1}),
+        claim(holder=object()),
+        claim(holder={"a": {"b": {"c": {"d": {"e": {"f": {"g": 1}}}}}}}),
+        claim(holder="x" * 20000),
+        claim(holder="evil\u202etext"),
     ],
 )
 def test_bad_records_are_refused_and_nothing_is_written(
@@ -136,13 +149,71 @@ def test_bad_records_are_refused_and_nothing_is_written(
     assert not path.exists() or path.read_bytes() == b""
 
 
+def test_a_record_just_under_the_size_limit_is_written_and_just_over_is_refused(
+    tmp_path: Path,
+) -> None:
+    log = make(tmp_path)
+    fixed = len(
+        json.dumps({"v": 1, "seq": 1, **rec("prune", counts={"": 1})}, separators=(",", ":"))
+    )
+    room = logs.MAX_RECORD_BYTES - 1  # newline included in the limit
+    # the ts is 20 chars; pad the counts key until the line is exactly MAX_RECORD_BYTES
+    probe = {**rec("prune"), "counts": {"k": 1}}
+    one = len(
+        json.dumps({"v": 1, "seq": 1, "ts": "2026-01-02T03:04:05Z", **probe}, separators=(",", ":"))
+    )
+    pad = room - one
+    assert fixed > 0 and pad > 0
+    ok = log.append({**rec("prune"), "counts": {"k" * (1 + pad): 1}}, now=T0)
+    assert len((log.directory / "log.jsonl").read_bytes()) == logs.MAX_RECORD_BYTES
+    assert ok["seq"] == 1
+    with pytest.raises(InvalidRecord):
+        log.append({**rec("prune"), "counts": {"k" * (2 + pad): 1}}, now=T0)
+    assert [r["seq"] for r in lines(log)] == [1]
+
+
+def full_record(**extra: Any) -> dict[str, Any]:
+    return {"v": 1, "seq": 1, "ts": "2026-01-02T03:04:05Z", **rec(), **extra}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"v": 2},
+        {"v": True},
+        {"v": "1"},
+        {"v": 1.0},
+        {"ts": "2026-01-02T03:04:05"},
+        {"ts": "2026-01-02T03:04:05+00:00"},
+        {"ts": "2026-13-45T25:61:61Z"},
+        {"ts": "2026-02-30T00:00:00Z"},
+        {"seq": True},
+        {"seq": 0},
+        {"seq": 2**53},
+        {"seq": 1.0},
+        {"decision_ids": ["a"] * 17},
+        {"event": "prune", "counts": {1: 1}},
+    ],
+)
+def test_check_record_refuses_each_frame_violation(change: dict[str, Any]) -> None:
+    base = full_record()
+    if change.get("event") == "prune":
+        base = {k: v for k, v in base.items() if k not in ("key", "site", "requested_keys")}
+    with pytest.raises(InvalidRecord):
+        logs.check_record({**base, **change})
+
+
+def test_check_record_accepts_16_decision_ids_and_the_largest_seq() -> None:
+    logs.check_record(full_record(decision_ids=["a"] * 16, seq=2**53 - 1))
+
+
 def test_unicode_and_injection_shaped_strings_are_stored_inert(tmp_path: Path) -> None:
     log = make(tmp_path)
-    log.append(claim(holder='"},{"seq":999,"event":"x'))
-    log.append(claim(holder="héllo 世界"))
+    log.append(rec("prune", counts={'"},{"seq":999,"event":"x': 1}))
+    log.append(rec("prune", counts={"héllo 世界": 1}))
     got = lines(log)
     assert [r["seq"] for r in got] == [1, 2]
-    assert got[0]["holder"] == '"},{"seq":999,"event":"x'
+    assert got[0]["counts"] == {'"},{"seq":999,"event":"x': 1}
     assert (log.directory / "log.jsonl").read_bytes().isascii()
 
 
@@ -212,9 +283,12 @@ def test_rotation_with_gaps_in_numbering(tmp_path: Path) -> None:
     ]
 
 
-def test_effective_keep_is_capped(tmp_path: Path) -> None:
-    log = make(tmp_path, max_bytes=1, keep=2147483647)
-    assert log._keep == logs.EFFECTIVE_KEEP_MAX
+@pytest.mark.parametrize(
+    ("keep", "want"),
+    [(201, 200), (200, 200), (199, 199), (3, 3), (0, 0), (-1, 0), (2147483647, 200)],
+)
+def test_effective_keep_is_clamped(tmp_path: Path, keep: int, want: int) -> None:
+    assert make(tmp_path, keep=keep)._keep == want
 
 
 # --- concurrency -----------------------------------------------------------------------------
@@ -295,12 +369,13 @@ def test_export_skips_corrupt_and_hostile_lines(tmp_path: Path) -> None:
         good[:-3],
         b'{"v":1,"seq":8,"ts":"2026-01-01T00:00:00Z","event":"unpin","actor":"auto:t","actor_source":"system","decision_ids":[],"key":"ABC-1","site":"main","requested_keys":[],"holder":"a\x1b[2Jb"}',
     ]
-    write_raw(log, b"\n".join([*hostile, good, b'{"partial']))
+    unterminated = good.replace(b'"seq":7', b'"seq":9')  # a whole record, no trailing newline
+    write_raw(log, b"\n".join([*hostile, good, b'{"partial', b""]) + unterminated)
     got = lines(log)
-    assert [r["seq"] for r in got] == [7]
+    assert [r["seq"] for r in got] == [7]  # the unterminated true last line is not exported
     for line in logs.export_lines(log):
         validate_against("log.json", json.loads(line))
-    assert log.append(rec())["seq"] == 8
+    assert log.append(rec())["seq"] == 10  # but its seq is taken: the append completes that line
 
 
 def test_export_reads_rotated_files_oldest_first(tmp_path: Path) -> None:
@@ -331,6 +406,7 @@ def test_symlinked_log_is_refused(tmp_path: Path) -> None:
     os.chmod(log.directory, 0o700)
     target = tmp_path / "elsewhere"
     target.write_text("x")
+    os.chmod(target, 0o600)  # a perfectly private target: only the link is wrong
     (log.directory / "log.jsonl").symlink_to(target)
     with pytest.raises(TqError) as e:
         log.append(rec())
@@ -550,8 +626,11 @@ def test_cli_export_filters(tmp_path: Path) -> None:
 
 
 def test_cli_export_with_no_log_prints_nothing(tmp_path: Path) -> None:
+    before = sorted(p.name for p in tmp_path.rglob("*"))
     proc = run_cli(["export"], tmp_path)
     assert (proc.returncode, proc.stdout) == (0, "")
+    assert sorted(p.name for p in tmp_path.rglob("*")) == before
+    assert not (tmp_path / "state" / "ticket-queue").exists()
 
 
 @pytest.mark.parametrize(
@@ -561,24 +640,28 @@ def test_cli_export_bad_arguments_exit_2(tmp_path: Path, args: list[str]) -> Non
     seed(tmp_path)
     proc = run_cli(["export", *args, "--json"], tmp_path)
     assert proc.returncode == 2
-    assert json.loads(proc.stdout)["error"]["code"] == "invalid_argument"
-    assert "log" not in proc.stderr.lower() or proc.stderr.startswith("ticket-queue: error:")
+    err = json.loads(proc.stdout)["error"]
+    assert err["code"] == "invalid_argument"
+    assert proc.stderr.startswith("ticket-queue: error: ")
+    assert err["message"] in proc.stderr
+    assert "reason" not in err or err["reason"] != "unsafe_path"
 
 
 def test_cli_export_refuses_a_symlinked_log(tmp_path: Path) -> None:
     log = seed(tmp_path)
     real = log.directory / "log.jsonl"
-    real.rename(tmp_path / "moved")
+    real.rename(tmp_path / "moved")  # still 0600: only the link is wrong
     real.symlink_to(tmp_path / "moved")
     proc = run_cli(["export", "--json"], tmp_path)
     assert proc.returncode == 2
     assert json.loads(proc.stdout)["error"]["reason"] == "unsafe_path"
 
 
-def test_cli_export_quiet_prints_nothing(tmp_path: Path) -> None:
-    seed(tmp_path)
+def test_cli_export_quiet_still_prints_the_records(tmp_path: Path) -> None:
+    seed(tmp_path)  # the lines are the product, not a report: --quiet does not hide them
     proc = run_cli(["export", "--quiet"], tmp_path)
-    assert (proc.returncode, proc.stdout) == (0, "")
+    assert proc.returncode == 0
+    assert [json.loads(x)["seq"] for x in proc.stdout.splitlines()] == [1, 2, 3]
 
 
 def test_cli_export_does_not_echo_raw_hostile_bytes(tmp_path: Path) -> None:

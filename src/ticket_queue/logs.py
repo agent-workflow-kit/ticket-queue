@@ -6,16 +6,21 @@ One JSON object per line (``schemas/log.json``). Rules (docs/interface.md, Audit
   every ``append`` (never kept open), with ``O_NOFOLLOW`` and the opened inode compared with the
   path's, so a rotation by another process is seen and a swapped path is refused.
 - ``seq`` is one more than the larger of the caller's stored counter (``floor_seq``) and the last
-  valid ``seq`` in the tail of the log, read under the same lock as the append. A line whose change
-  was rolled back therefore keeps its ``seq`` unique and file order equals ``seq`` order.
+  valid ``seq`` of the log, read under the same lock as the append: the scan starts at the end of
+  the newest non-empty file and extends backward in bounded 64 KiB chunks until a valid record is
+  found or the file starts, and only then falls through to the next older file. A complete record
+  whose newline is missing counts. A line whose change was rolled back therefore keeps its ``seq``
+  unique and file order equals ``seq`` order.
 - Rotation (by ``log.max_bytes``, keeping ``log.keep`` files named ``log.jsonl.1`` newest to
   ``log.jsonl.<keep>`` oldest) happens inside the same locked call, before the new line is written.
-- The file is mode 0600 in a 0700 directory. Nothing here takes ticket text: a string with an
-  unsafe character is refused, never repaired. Readers skip every line that is not a valid record
-  (a crash can leave a partial last line; the next append starts on a fresh line).
+- The files are exactly mode 0600 in a directory of exactly mode 0700. Nothing here takes ticket
+  text: a string with an unsafe character is refused, never repaired. Readers skip every line that
+  is not a valid record (a crash can leave a partial last line; the next append starts on a fresh
+  line). Both ``append`` and ``check_record`` enforce the per-field types, enums, patterns and
+  limits of ``schemas/log.json``.
 
-The lock is a private ``log.lock`` file next to the log. A caller that already holds the store's
-write lock passes ``lock=False``.
+The lock is a private ``log.lock`` file next to the log; every ``append`` takes it, whatever other
+lock the caller holds, so a reader's shared lock always keeps a rotation out.
 
 TODO(#11): the private state directory and the store's seq counter and write lock belong to the
 store; ``default_directory`` and the ``log.lock`` file are the minimal stand-ins until it lands.
@@ -23,13 +28,14 @@ store; ``default_directory`` and the ``log.lock`` file are the minimal stand-ins
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
 import re
 import stat
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -47,9 +53,10 @@ MAX_RECORD_BYTES = 16 * 1024  # one line, newline included
 MAX_DEPTH = 6
 MAX_SEQ = 2**53 - 1  # the largest integer every JSON reader keeps exactly
 EFFECTIVE_KEEP_MAX = 200  # config allows more; rotated files beyond this many are never kept
-TAIL_BYTES = 64 * 1024  # how far from the end of a file the last seq is looked for
+TAIL_BYTES = 64 * 1024  # the chunk the last seq is looked for in, scanning backward
+CHUNK_BYTES = TAIL_BYTES
 LOCK_WAIT_S = 10.0
-_CHUNK = 64 * 1024
+_CHUNK = CHUNK_BYTES
 
 _TS = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 _ACTOR = re.compile(r"(?:human|auto):[A-Za-z0-9._@-]{1,64}")
@@ -155,11 +162,180 @@ def _check_value(value: Any, depth: int) -> None:
     raise InvalidRecord(f"record holds a {type(value).__name__}, which is not JSON")
 
 
-def check_record(rec: Any) -> dict[str, Any]:
-    """The frame of ``schemas/log.json``: event, key set, common fields and unsafe text.
+_Check = Callable[[Any], bool]
 
-    Per-field shapes of the event bodies are the writer's (and the schema test's) business; this is
-    the gate for what is written and what ``export`` prints.
+
+def _str(pattern: str, max_len: int | None = None) -> _Check:
+    rx = re.compile(pattern)
+    return lambda v: (
+        isinstance(v, str)
+        and (max_len is None or len(v) <= max_len)
+        and rx.fullmatch(v) is not None
+    )
+
+
+def _enum(*values: str) -> _Check:
+    allowed = frozenset(values)
+    return lambda v: isinstance(v, str) and v in allowed
+
+
+def _int(minimum: int | None = None) -> _Check:
+    def ok(v: Any) -> bool:  # JSON Schema "integer": 3.0 counts, true does not
+        if isinstance(v, bool) or not isinstance(v, int | float):
+            return False
+        if isinstance(v, float) and not (v == v and abs(v) != float("inf") and v.is_integer()):
+            return False
+        return minimum is None or v >= minimum
+
+    return ok
+
+
+def _num(minimum: int) -> _Check:
+    return lambda v: (
+        isinstance(v, int | float)
+        and not isinstance(v, bool)
+        and v == v
+        and abs(v) != float("inf")
+        and v >= minimum
+    )
+
+
+def _bool(v: Any) -> bool:
+    return isinstance(v, bool)
+
+
+def _null(check: _Check) -> _Check:
+    return lambda v: v is None or check(v)
+
+
+def _list(item: _Check, max_items: int, *, unique: bool = False) -> _Check:
+    return lambda v: (
+        isinstance(v, list)
+        and len(v) <= max_items
+        and all(item(x) for x in v)
+        and (not unique or len(set(v)) == len(v))
+    )
+
+
+def _counts(v: Any) -> bool:
+    return isinstance(v, dict) and all(_int(0)(x) for x in v.values())
+
+
+_KEY = _str(r"[A-Z][A-Z0-9_]*-[0-9]+", 64)
+_BOARD = _str(r"[a-z][a-z0-9_-]{0,63}")
+_HOLDER = _str(r"[A-Za-z0-9._:/#@+=,-]{1,256}")
+_LABEL = _str(r"[a-z0-9][a-z0-9_.-]{0,63}=[A-Za-z0-9._:/#@+=,-]{0,256}")
+_TS_CHECK = _str(_TS.pattern)
+_POS = _int(1)
+_NONNEG = _int(0)
+
+_TICKET: dict[str, _Check] = {
+    "key": _KEY,
+    "site": _str(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}"),
+    "labels": _list(_LABEL, 64),
+    "requested_keys": _list(_KEY, 20, unique=True),
+}
+_TTY: dict[str, _Check] = {"tty": _bool}
+_ERROR_CODES = (
+    "internal invalid_argument not_found partial_results lower_failed rerank_failed unavailable "
+    "tui_missing tool_missing tool_too_old schema_newer not_implemented refused ambiguous_key"
+).split()
+_RERANK_REASONS = (
+    "tool_missing tool_too_old sandbox_unavailable launch_failed unreported blocked timeout "
+    "session_failed artifact_missing artifact_invalid run_id_mismatch marker_mismatch "
+    "keys_mismatch command_failed output_invalid deadline input_invalid"
+).split()
+
+# event -> field -> check, mirroring the branches of schemas/log.json (a test compares the field
+# names with EVENT_FIELDS and the differential test compares verdicts with the schema's).
+_BODY: dict[str, dict[str, _Check]] = {
+    "refresh": {
+        "board": _BOARD,
+        "status": _enum("ok", "refresh_failed", "truncated", "disabled", "excluded"),
+        "mode": _enum("full", "incremental"),
+        "counts": _counts,
+        "duration_ms": _NONNEG,
+        "error_code": _null(_enum(*_ERROR_CODES)),
+    },
+    "claim": {
+        **_TICKET,
+        "board": _null(_BOARD),
+        "holder": _null(_HOLDER),
+        "renewed": _bool,
+        "expires_at": _TS_CHECK,
+    },
+    "release": {
+        **_TICKET,
+        **_TTY,
+        "board": _null(_BOARD),
+        "holder": _null(_HOLDER),
+        "failed": _bool,
+        "forced": _bool,
+        "reason": _enum("released", "lapsed", "pruned", "forced", "merged"),
+        "consecutive_failures": _NONNEG,
+    },
+    "auto_skip": {**_TICKET, "failures": _POS},
+    "pin": {**_TICKET, **_TTY, "pin_position": _POS, "expires_at": _null(_TS_CHECK)},
+    "unpin": {**_TICKET, **_TTY},
+    "move": {**_TICKET, **_TTY, "from": _POS, "to": _POS},
+    "skip": {
+        **_TICKET,
+        **_TTY,
+        "source": _enum("human", "auto"),
+        "until": _null(_TS_CHECK),
+        "reason_bytes": _NONNEG,
+    },
+    "unskip": {**_TICKET, **_TTY},
+    "pin_dropped": {**_TICKET, "reason": _enum("done", "gone", "expired", "retention")},
+    "rerank": {
+        "board": _BOARD,
+        "outcome": _enum("ok", "failed"),
+        "reason": _null(_enum(*_RERANK_REASONS)),
+        "run_id": _null(_str(r"[0-9a-f]{32}")),
+        "duration_ms": _null(_NONNEG),
+        "cost_usd": _null(_num(0)),
+        "sandbox_active": _null(_bool),
+        "candidates_dropped": _NONNEG,
+    },
+    "rerank_skipped": {
+        "board": _BOARD,
+        "reason": _enum(
+            "unchanged",
+            "min_interval",
+            "daily_limit",
+            "rerank_disabled",
+            "no_candidates",
+            "backoff",
+        ),
+    },
+    "prune": {"counts": _counts, "dry_run": _bool},
+    "hook_failed": {
+        "hook": _enum(
+            "post-claim", "post-release", "post-auto-skip", "post-refresh", "post-rerank"
+        ),
+        "attempts": _POS,
+        "final": _bool,
+        "exit": _null(_int()),
+        "timed_out": _bool,
+    },
+}
+_COMMON_CHECKS: dict[str, _Check] = {
+    "v": lambda v: type(v) is int and v == SCHEMA_VERSION,
+    "seq": lambda v: type(v) is int and 1 <= v <= MAX_SEQ,
+    "ts": _TS_CHECK,
+    "level": _enum(*sorted(_LEVELS)),
+    "actor": _str(_ACTOR.pattern),
+    "actor_source": _enum(*sorted(_SOURCES)),
+    "decision_ids": _list(_str(_DECISION_ID.pattern), 16),
+    "event_id": _str(_EVENT_ID.pattern),
+}
+
+
+def check_record(rec: Any) -> dict[str, Any]:
+    """A record as ``schemas/log.json`` defines it: event, key set, every field's type, enum,
+    pattern and limit, a real calendar ``ts``, and no unsafe text.
+
+    Used for what is written and for what ``export`` prints. ``seq`` is also at most 2**53-1.
     """
     if not isinstance(rec, dict):
         raise InvalidRecord("a record is a JSON object")
@@ -174,31 +350,23 @@ def check_record(rec: Any) -> dict[str, Any]:
     extra = [k for k in rec if k not in allowed]
     if extra:
         raise InvalidRecord("unknown field")
-    seq = rec["seq"]
-    if not isinstance(seq, int) or isinstance(seq, bool) or not 1 <= seq <= MAX_SEQ:
-        raise InvalidRecord("seq is not an integer from 1 to 2**53-1")
-    if rec.get("v", SCHEMA_VERSION) != SCHEMA_VERSION or isinstance(rec.get("v"), bool):
-        raise InvalidRecord("unsupported record version")
-    if not isinstance(rec["ts"], str) or _TS.fullmatch(rec["ts"]) is None:
-        raise InvalidRecord("ts is not UTC ISO 8601 to the second")
-    if not isinstance(rec["actor"], str) or _ACTOR.fullmatch(rec["actor"]) is None:
-        raise InvalidRecord("actor does not match the actor grammar")
-    if rec["actor_source"] not in _SOURCES:
-        raise InvalidRecord("unknown actor_source")
-    if "level" in rec and rec["level"] not in _LEVELS:
-        raise InvalidRecord("unknown level")
-    ids = rec["decision_ids"]
-    if not isinstance(ids, list) or len(ids) > 16:
-        raise InvalidRecord("decision_ids is not a list of at most 16")
-    for item in ids:
-        if not isinstance(item, str) or _DECISION_ID.fullmatch(item) is None:
-            raise InvalidRecord("a decision id does not match its grammar")
-    if "event_id" in rec and (
-        not isinstance(rec["event_id"], str) or _EVENT_ID.fullmatch(rec["event_id"]) is None
-    ):
-        raise InvalidRecord("event_id does not match its grammar")
+    body = _BODY[event]
+    for name, value in rec.items():
+        if name == "event":
+            continue
+        check = body.get(name) or _COMMON_CHECKS[name]
+        if not check(value):
+            raise InvalidRecord(f"field {name!r} does not match the log schema")
+    try:
+        _parse_ts(rec["ts"])
+    except ValueError:
+        raise InvalidRecord("ts is not a real UTC time") from None
     _check_value(rec, 0)
     return rec
+
+
+def _parse_ts(raw: str) -> datetime:
+    return datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
 
 
 def _parse_line(line: bytes) -> dict[str, Any] | None:
@@ -229,11 +397,21 @@ def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 # --- files ----------------------------------------------------------------------------------------
 
 _O_COMMON = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK | getattr(os, "O_NOCTTY", 0)
+_UNSAFE_ERRNOS = frozenset({errno.ELOOP, errno.ENXIO, errno.EACCES, errno.EISDIR})
+FILE_MODE = 0o600
+DIR_MODE = 0o700
+
+
+def _io_error(what: str, exc: OSError) -> TqError:
+    """An OSError that says nothing about the path's safety (EMFILE, EIO, ...): not unsafe_path."""
+    return TqError("internal", f"{what} cannot be opened ({exc.strerror or type(exc).__name__})")
 
 
 def _open_directory(path: Path, *, create: bool) -> int | None:
     """A descriptor for the private state directory; ``None`` when absent and not ``create``."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    shown = render.sanitize_line(str(path), max_chars=120)
+    created = False
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
@@ -241,23 +419,34 @@ def _open_directory(path: Path, *, create: bool) -> int | None:
             return None
         os.makedirs(path.parent, exist_ok=True)
         try:
-            os.mkdir(path, 0o700)
+            os.mkdir(path, DIR_MODE)
+            created = True
         except FileExistsError:
             pass
-        fd = _open_directory_checked(path, flags)
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            if exc.errno in _UNSAFE_ERRNOS or exc.errno == errno.ENOTDIR:
+                raise _unsafe(
+                    f"the log directory {shown} cannot be opened; it must be a real directory"
+                ) from None
+            raise _io_error(f"the log directory {shown}", exc) from None
     except OSError as exc:
-        raise _unsafe(
-            f"the log directory {render.sanitize_line(str(path), max_chars=120)} "
-            f"cannot be opened ({exc.strerror or type(exc).__name__}); "
-            "it must be a real directory, not a link"
-        ) from None
+        if exc.errno in _UNSAFE_ERRNOS or exc.errno == errno.ENOTDIR:
+            raise _unsafe(
+                f"the log directory {shown} cannot be opened ({exc.strerror or 'error'}); "
+                "it must be a real directory, not a link"
+            ) from None
+        raise _io_error(f"the log directory {shown}", exc) from None
     try:
+        if created:
+            os.fchmod(fd, DIR_MODE)  # the umask must not make the directory we made unusable
         st = os.fstat(fd)
         if st.st_uid != os.geteuid():
             raise _unsafe("the log directory is owned by another user")
-        if st.st_mode & 0o077:
+        if stat.S_IMODE(st.st_mode) != DIR_MODE:
             raise _unsafe(
-                f"the log directory is accessible to group or others "
+                f"the log directory is not private "
                 f"(mode {stat.S_IMODE(st.st_mode):04o}); it must be mode 0700"
             )
     except BaseException:
@@ -266,11 +455,33 @@ def _open_directory(path: Path, *, create: bool) -> int | None:
     return fd
 
 
-def _open_directory_checked(path: Path, flags: int) -> int:
+def _raw_open(dir_fd: int, name: str, flags: int, *, create: bool) -> int | None:
+    """``open`` by name; with ``create`` a file made here is forced to 0600 despite the umask."""
+    base = flags | _O_COMMON
     try:
-        return os.open(path, flags)
-    except OSError:
-        raise _unsafe("the log directory cannot be opened; it must be a real directory") from None
+        if create:
+            for _ in range(3):  # a rival may create or delete the file between the two opens
+                try:
+                    fd = os.open(name, base | os.O_CREAT | os.O_EXCL, FILE_MODE, dir_fd=dir_fd)
+                except FileExistsError:
+                    try:
+                        return os.open(name, base, dir_fd=dir_fd)
+                    except FileNotFoundError:
+                        continue
+                try:
+                    os.fchmod(fd, FILE_MODE)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                return fd
+            raise _unsafe(f"{name} keeps changing while it is being opened")
+        return os.open(name, base, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:  # ELOOP for a link, ENXIO for a FIFO without a reader, EACCES, ...
+        if exc.errno in _UNSAFE_ERRNOS:
+            raise _unsafe(f"{name} cannot be opened safely ({exc.strerror or 'error'})") from None
+        raise _io_error(name, exc) from None
 
 
 def _open_file(dir_fd: int, name: str, flags: int, *, create: bool = False) -> int | None:
@@ -278,23 +489,18 @@ def _open_file(dir_fd: int, name: str, flags: int, *, create: bool = False) -> i
 
     Returns ``None`` for a missing file when ``create`` is false.
     """
-    mode_flags = flags | _O_COMMON | (os.O_CREAT if create else 0)
-    try:
-        fd = os.open(name, mode_flags, 0o600, dir_fd=dir_fd)
-    except FileNotFoundError:
+    fd = _raw_open(dir_fd, name, flags, create=create)
+    if fd is None:
         return None
-    except OSError as exc:  # ELOOP for a link, ENXIO for a FIFO without a reader, ...
-        raise _unsafe(f"{name} cannot be opened safely ({exc.strerror or 'error'})") from None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise _unsafe(f"{name} is not a regular file")
         if st.st_uid != os.geteuid():
             raise _unsafe(f"{name} is owned by another user")
-        if st.st_mode & 0o077:
+        if stat.S_IMODE(st.st_mode) != FILE_MODE:
             raise _unsafe(
-                f"{name} is accessible to group or others (mode "
-                f"{stat.S_IMODE(st.st_mode):04o}); it must be mode 0600"
+                f"{name} is not private (mode {stat.S_IMODE(st.st_mode):04o}); it must be mode 0600"
             )
         if st.st_nlink != 1:
             raise _unsafe(f"{name} has more than one hard link")
@@ -313,14 +519,28 @@ def _open_log(dir_fd: int) -> int:
     return fd
 
 
+def _open_rotated(dir_fd: int, name: str, skipped: list[str] | None = None) -> int | None:
+    """A rotated file, or ``None`` when it is gone or not a private regular file (skipped, not
+    fatal; an unsafe one is named in ``skipped``). Other errors (EMFILE, EIO) are not skips."""
+    try:
+        return _open_file(dir_fd, name, os.O_RDONLY)
+    except TqError as err:
+        if err.reason != "unsafe_path":
+            raise
+        if skipped is not None:
+            skipped.append(name)
+        return None
+
+
 def _rotated_indices(dir_fd: int) -> list[int]:
-    """Indices ``n`` of the ``log.jsonl.n`` files present, ascending (newest first)."""
+    """Indices ``n`` (1 to ``EFFECTIVE_KEEP_MAX``) of the ``log.jsonl.n`` files present, ascending
+    (newest first); any other name is not ours: never read, rotated or removed."""
     found: list[int] = []
     prefix = LOG_NAME + "."
     for name in os.listdir(dir_fd):
         if name.startswith(prefix):
             suffix = name[len(prefix) :]
-            if re.fullmatch(r"[1-9][0-9]{0,9}", suffix):
+            if re.fullmatch(r"[1-9][0-9]{0,2}", suffix) and int(suffix) <= EFFECTIVE_KEEP_MAX:
                 found.append(int(suffix))
     return sorted(found)
 
@@ -359,20 +579,34 @@ def _iter_lines(fd: int) -> Iterator[bytes]:
 
 
 def _last_seq_in(fd: int) -> int:
-    """The ``seq`` of the last valid record in the last ``TAIL_BYTES`` of ``fd``; 0 for none."""
-    size = os.fstat(fd).st_size
-    if size == 0:
-        return 0
-    start = max(0, size - TAIL_BYTES)
-    data = os.pread(fd, size - start, start)
-    lines = data.split(b"\n")
-    lines.pop()  # the text after the last newline: empty, or a partial write
-    if start > 0 and lines:
-        lines.pop(0)  # it may begin mid-line
-    for line in reversed(lines):
-        rec = _parse_line(line)
-        if rec is not None:
-            return int(rec["seq"])
+    """The ``seq`` of the last valid record of ``fd``; 0 for none.
+
+    Scans backward from the end in ``CHUNK_BYTES`` chunks, carrying the partial line at a chunk's
+    start into the next (earlier) chunk and dropping lines over ``MAX_RECORD_BYTES``, until a valid
+    record is found or the file starts. A complete record with no trailing newline counts.
+    """
+    pos = os.fstat(fd).st_size
+    carry = b""  # the start of the text after this window, up to its first newline
+    overlong = False  # the line that began before the window is too long to be a record
+    while pos > 0:
+        start = max(0, pos - _CHUNK)
+        data = os.pread(fd, pos - start, start)
+        pos = start
+        parts = (data + carry).split(b"\n")
+        carry = b""
+        if overlong:
+            parts.pop()  # the head of the oversized line is not a record
+            if not parts:
+                continue  # the whole window is inside it
+            overlong = False
+        if start > 0:
+            carry = parts.pop(0)  # it may begin before this window
+            if len(carry) > MAX_RECORD_BYTES:
+                carry, overlong = b"", True
+        for line in reversed(parts):
+            rec = _parse_line(line)
+            if rec is not None:
+                return int(rec["seq"])
     return 0
 
 
@@ -433,14 +667,13 @@ class LogFile:
         *,
         floor_seq: int = 0,
         now: datetime | None = None,
-        lock: bool = True,
     ) -> dict[str, Any]:
         """Write one record and return it with its ``v``, ``seq`` and ``ts``.
 
         ``fields`` holds everything else (``event``, ``actor``, ``actor_source``,
         ``decision_ids`` and the event's own fields); ``seq``, ``ts`` and ``v`` are assigned here.
-        ``floor_seq`` is the store's counter: the new ``seq`` is above it and above the log's tail.
-        With ``lock=False`` the caller already holds an exclusive lock around the call.
+        ``floor_seq`` is the store's counter: the new ``seq`` is above it and above the log's last.
+        The call always holds ``log.lock`` exclusively (a store's own lock is a different file).
         """
         if floor_seq < 0 or floor_seq > MAX_SEQ:
             raise ValueError("floor_seq is out of range")
@@ -451,7 +684,7 @@ class LogFile:
         dir_fd = _open_directory(self.directory, create=True)
         assert dir_fd is not None
         try:
-            with _flock(dir_fd, shared=False, create=True) if lock else _no_lock():
+            with _flock(dir_fd, shared=False, create=True):
                 return self._append_locked(dir_fd, dict(fields), floor_seq, stamp)
         finally:
             os.close(dir_fd)
@@ -461,7 +694,7 @@ class LogFile:
     ) -> dict[str, Any]:
         seq = max(floor_seq, self._tail_seq(dir_fd)) + 1
         if seq > MAX_SEQ:
-            raise ValueError("seq overflow")
+            raise TqError("internal", "the log has used up its sequence numbers (2**53-1)")
         rec: dict[str, Any] = {"v": SCHEMA_VERSION, "seq": seq, "ts": stamp, **fields}
         check_record(rec)
         data = (
@@ -480,19 +713,25 @@ class LogFile:
                 size = 0
             if size > 0 and os.pread(fd, 1, size - 1) != b"\n":
                 data = b"\n" + data  # a crash left a partial line: end it, start ours afresh
-            written = os.write(fd, data)
-            if written != len(data):
-                raise OSError("short write to the log")
+            view = memoryview(data)
+            while view:  # a short write is finished, never dropped (it would tear the record)
+                n = os.write(fd, view)
+                if n <= 0:
+                    raise OSError("the log accepts no more bytes")
+                view = view[n:]
         finally:
             if fd >= 0:
                 os.close(fd)
         return rec
 
     def _tail_seq(self, dir_fd: int) -> int:
-        """The last valid ``seq`` in the newest file that has one."""
+        """The last valid ``seq`` in the newest file that has one (unsafe rotated files skipped)."""
         names = [LOG_NAME, *(_rotated_name(i) for i in _rotated_indices(dir_fd))]
         for name in names:
-            fd = _open_file(dir_fd, name, os.O_RDONLY)
+            if name == LOG_NAME:
+                fd = _open_file(dir_fd, name, os.O_RDONLY)
+            else:
+                fd = _open_rotated(dir_fd, name)
             if fd is None:
                 continue
             try:
@@ -504,41 +743,72 @@ class LogFile:
         return 0
 
     def _rotate(self, dir_fd: int) -> None:
+        """Shift the contiguous run ``.1``, ``.2``, ... up by one and move the log to ``.1``.
+
+        A gap stops the shift, so a file beyond it keeps its name and nothing is overwritten. The
+        oldest file of the run is unlinked only when the run already holds ``keep`` files; files
+        numbered above ``keep`` (``log.keep`` was lowered) are unlinked.
+        """
         keep = self._keep
-        for index in reversed(_rotated_indices(dir_fd)):
-            if index + 1 > keep:
+        present = _rotated_indices(dir_fd)
+        for index in present:
+            if index > keep:
                 os.unlink(_rotated_name(index), dir_fd=dir_fd)
-            else:
-                os.rename(
-                    _rotated_name(index),
-                    _rotated_name(index + 1),
-                    src_dir_fd=dir_fd,
-                    dst_dir_fd=dir_fd,
-                )
-        if keep >= 1:
-            os.rename(LOG_NAME, _rotated_name(1), src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        else:
+        have = {i for i in present if i <= keep}
+        top = 0
+        while top + 1 in have:
+            top += 1
+        if keep == 0:
             os.unlink(LOG_NAME, dir_fd=dir_fd)
+            return
+        if top == keep:
+            os.unlink(_rotated_name(top), dir_fd=dir_fd)
+            top -= 1
+        for index in range(top, 0, -1):
+            os.rename(
+                _rotated_name(index),
+                _rotated_name(index + 1),
+                src_dir_fd=dir_fd,
+                dst_dir_fd=dir_fd,
+            )
+        os.rename(LOG_NAME, _rotated_name(1), src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
 
     # --- reading ---
 
     def records(
-        self, *, since: datetime | None = None, after_seq: int | None = None
+        self,
+        *,
+        since: datetime | None = None,
+        after_seq: int | None = None,
+        skipped: list[str] | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Valid records, oldest file first, matching both filters; bad lines are skipped.
 
-        The files are opened together under a shared lock (so a rotation cannot reorder them) and
-        read after it is released. Nothing is created: a missing log is an empty one.
+        The directory, the lock and every file are opened here, before the first record is read:
+        the files together under a shared lock (so a rotation cannot reorder them), read after it
+        is released. A rotated file that is not private is skipped and its name appended to
+        ``skipped``. Only records with a ``seq`` above every earlier one are returned. Nothing is
+        created: a missing log is an empty one. Close the iterator to release the descriptors.
         """
+        return self._open(since, after_seq, skipped, as_lines=False)  # type: ignore[return-value]
+
+    def _open(
+        self,
+        since: datetime | None,
+        after_seq: int | None,
+        skipped: list[str] | None,
+        *,
+        as_lines: bool,
+    ) -> Iterator[Any]:
         dir_fd = _open_directory(self.directory, create=False)
         if dir_fd is None:
-            return
+            return iter(())
         fds: list[int] = []
         try:
             with _flock(dir_fd, shared=True, create=False):
-                indices = [i for i in _rotated_indices(dir_fd) if i <= EFFECTIVE_KEEP_MAX]
+                indices = _rotated_indices(dir_fd)
                 for index in reversed(indices):
-                    fd = _open_rotated(dir_fd, _rotated_name(index))
+                    fd = _open_rotated(dir_fd, _rotated_name(index), skipped)
                     if fd is not None:
                         fds.append(fd)
                 current = _open_file(dir_fd, LOG_NAME, os.O_RDONLY)
@@ -547,40 +817,61 @@ class LogFile:
         except BaseException:
             for fd in fds:
                 os.close(fd)
-            os.close(dir_fd)
             raise
-        os.close(dir_fd)
-        try:
-            for fd in fds:
-                for line in _iter_lines(fd):
-                    rec = _parse_line(line)
-                    if rec is None:
-                        continue
-                    if after_seq is not None and rec["seq"] <= after_seq:
-                        continue
-                    if since is not None and _ts_of(rec) < since:
-                        continue
-                    yield rec
         finally:
-            for fd in fds:
-                os.close(fd)
+            os.close(dir_fd)
+        return _Reader(fds, since, after_seq, as_lines)
 
 
-def _open_rotated(dir_fd: int, name: str) -> int | None:
-    """A rotated file, or ``None`` when it is not a private regular file (skipped, not fatal)."""
-    try:
-        return _open_file(dir_fd, name, os.O_RDONLY)
-    except TqError:
-        return None
+class _Reader:
+    """The records of already opened files; owns the descriptors until exhausted or closed."""
 
+    def __init__(
+        self, fds: list[int], since: datetime | None, after_seq: int | None, as_lines: bool
+    ) -> None:
+        self._fds = fds
+        self._as_lines = as_lines
+        self._gen: Generator[dict[str, Any]] = self._read(since, after_seq)
 
-@contextmanager
-def _no_lock() -> Iterator[None]:
-    yield
+    def __iter__(self) -> _Reader:
+        return self
+
+    def __next__(self) -> Any:
+        try:
+            rec = next(self._gen)
+            if not self._as_lines:
+                return rec
+            return json.dumps(rec, separators=(",", ":"), ensure_ascii=True, allow_nan=False) + "\n"
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        self._gen.close()
+        fds, self._fds = self._fds, []
+        for fd in fds:
+            os.close(fd)
+
+    def __del__(self) -> None:
+        self.close()
+
+    def _read(self, since: datetime | None, after_seq: int | None) -> Generator[dict[str, Any]]:
+        last = 0
+        for fd in list(self._fds):
+            for line in _iter_lines(fd):
+                rec = _parse_line(line)
+                if rec is None or rec["seq"] <= last:
+                    continue
+                last = rec["seq"]
+                if after_seq is not None and rec["seq"] <= after_seq:
+                    continue
+                if since is not None and _ts_of(rec) < since:
+                    continue
+                yield rec
 
 
 def _ts_of(rec: Mapping[str, Any]) -> datetime:
-    return datetime.strptime(rec["ts"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    return _parse_ts(rec["ts"])  # check_record has already proven it parses
 
 
 # --- export ---------------------------------------------------------------------------------------
@@ -590,7 +881,7 @@ _RFC3339 = re.compile(
     r"(?:[Zz]|[+-][0-9]{2}:[0-9]{2})"
 )
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
-_RELATIVE = re.compile(r"[0-9]{1,6}[mhdw]")
+_RELATIVE = re.compile(r"([0-9]+)[mhdw]")
 
 
 def parse_since(raw: str, now: datetime | None = None) -> datetime:
@@ -601,7 +892,14 @@ def parse_since(raw: str, now: datetime | None = None) -> datetime:
     current = (now or datetime.now(UTC)).astimezone(UTC)
     expected = "an RFC 3339 time, a date (YYYY-MM-DD) or a duration like 90m, 12h, 7d or 2w"
     try:
-        if _RELATIVE.fullmatch(raw):
+        rel = _RELATIVE.fullmatch(raw)
+        if rel is not None:
+            if len(rel.group(1)) > 6:  # the same answer as 999999d, not the generic one
+                shown = render.sanitize_line(raw, max_chars=40)
+                raise TqError(
+                    "invalid_argument",
+                    f"--since must be at most 100 years (3153600000s), got '{shown}'",
+                )
             return current - grammars.parse_duration(raw, "--since")
         if _DATE.fullmatch(raw):
             return datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=UTC)
@@ -621,8 +919,17 @@ def parse_since(raw: str, now: datetime | None = None) -> datetime:
 
 
 def export_lines(
-    log: LogFile, *, since: datetime | None = None, after_seq: int | None = None
+    log: LogFile,
+    *,
+    since: datetime | None = None,
+    after_seq: int | None = None,
+    skipped: list[str] | None = None,
 ) -> Iterator[str]:
-    """The records as compact ASCII JSON lines (each re-serialized, so no raw byte is echoed)."""
-    for rec in log.records(since=since, after_seq=after_seq):
-        yield json.dumps(rec, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    """The records as compact ASCII JSON lines, each ending in a newline (re-serialized, so no raw
+    byte is echoed).
+
+    Everything is opened before this returns (so errors come before any output); the lines are
+    produced one at a time and ``close()`` on the result releases the files. Names of rotated files
+    skipped as unsafe are added to ``skipped``.
+    """
+    return log._open(since, after_seq, skipped, as_lines=True)  # type: ignore[return-value]
