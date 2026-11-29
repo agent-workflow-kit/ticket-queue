@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-from ticket_queue import manual
+from ticket_queue import manual, ticketstore
 from ticket_queue.store import Store
 
 from .cmdhelpers import run_json
@@ -640,9 +642,32 @@ def test_skip_after_a_slow_live_read_counts_from_the_end_of_the_read(
     end = datetime.strptime(body["skip"]["until"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
     assert end >= started + timedelta(seconds=12)
     read_at = sql("SELECT read_at FROM tickets")[0][0]
-    assert datetime.strptime(read_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC) >= (
-        started + timedelta(seconds=2)
-    )
+    stored = datetime.strptime(read_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    # read_at is when the read was issued, so it is before the read finished
+    assert started - timedelta(seconds=1) <= stored < started + timedelta(seconds=2)
+
+
+def test_skip_live_read_does_not_overwrite_a_newer_concurrent_read(
+    capsys: pytest.CaptureFixture[str], cfg: Path, fakebin: FakeBins
+) -> None:
+    slow = reply(ticket("NEW-1", title="from skip"))
+    slow["sleep"] = 3
+    fakebin.scenario("ticketctl", sites=["main"], default_site="main", tickets=[], responses=[slow])
+
+    def concurrent_refresh() -> None:
+        time.sleep(1.5)  # between the issue and the end of the skip's read
+        raw = ticket("NEW-1", title="from refresh")
+        with Store.open() as store, store.write() as tx:
+            ticketstore.write_ticket(tx, raw, read_at=datetime.now(UTC), board="zeta")
+
+    worker = threading.Thread(target=concurrent_refresh)
+    worker.start()
+    try:
+        skip(capsys, cfg, "NEW-1")
+    finally:
+        worker.join()
+    assert sql("SELECT ticket_json FROM tickets WHERE key = 'NEW-1'")[0][0].count("from refresh")
+    assert sql("SELECT count(*) FROM skips WHERE key = 'NEW-1'") == [(1,)]
 
 
 def test_skip_live_read_failure_is_lower_failed(

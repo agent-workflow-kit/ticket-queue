@@ -332,12 +332,16 @@ def _locate_for_pin(conn: sqlite3.Connection, ctx: Context, arg: str) -> tuple[S
     return ticket, bool(conn.execute("SELECT 1 FROM pins WHERE site=? AND key=?", found).fetchone())
 
 
+def _rule_fails(eligibility: Eligibility, rule: str) -> bool:
+    return eligibility.verdicts[rule].result == "fail"  # type: ignore[index]
+
+
 def _check_pinnable(
     conn: sqlite3.Connection, ctx: Context, ticket: StoredTicket, now: datetime, pinned: bool
 ) -> None:
     eligibility = _eligibility(conn, ctx, ticket, now, pinned=False)
     for rule in ("hidden", "done", "gone"):
-        if eligibility.verdicts[rule].result == "fail":  # type: ignore[index]
+        if _rule_fails(eligibility, rule):
             raise TqError(
                 "refused",
                 f"{ticket.key} cannot be pinned: it is {rule}",
@@ -623,12 +627,14 @@ def skip(ctx: Context) -> Outcome:
         with store.read() as conn:
             found = _one(key, _find_ticket(conn, site, key))
         fetched: dict[str, Any] | None = None
+        issued = now
         if found is None:
             live_site = _live_site(ctx, site)
+            issued = _now()  # ticketstore's read_at is when the read was issued
             fetched = liveread.get_ticket(ctx.cfg, live_site, key)
             _check_fetched(fetched, live_site, key)
-            # the read can take minutes: --for and read_at count from its end, and the store's
-            # one clock reading moves with them (the writer never stores a read from its future)
+            # the read can take minutes: --for counts from its end, and the store's one clock
+            # reading moves with it (the writer never stores a read from its future)
             now = store.now = _now()
             until = _until(ctx, now)
 
@@ -640,7 +646,7 @@ def skip(ctx: Context) -> Outcome:
                 written = ticketstore.write_ticket(
                     tx,
                     fetched,
-                    read_at=now,
+                    read_at=issued,
                     hidden=_hidden(ctx),
                     requested_key=fetched.get("requested_key"),
                 )
@@ -651,10 +657,7 @@ def skip(ctx: Context) -> Outcome:
             ticket = load_ticket(conn, t_site, t_key)
             if ticket is None or ticket.tombstone:
                 raise TqError("refused", f"{key} is hidden", reason="hidden", details={"key": key})
-            if (
-                _eligibility(conn, ctx, ticket, now, pinned=False).verdicts["hidden"].result
-                == "fail"
-            ):  # type: ignore[index]
+            if _rule_fails(_eligibility(conn, ctx, ticket, now, pinned=False), "hidden"):
                 raise TqError("refused", f"{key} is hidden", reason="hidden", details={"key": key})
             until_ts = None if until is None else _ts(until)
             conn.execute(
