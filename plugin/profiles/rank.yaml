@@ -1,5 +1,10 @@
-# Permission profile for ticket-queue's bundled re-rank run: a copy of claude-session's built-in
-# `readonly` profile with Agent and Task denied instead of allowed (a ranking needs no sub-agents).
+# Permission profile for ticket-queue's bundled re-rank run. It starts from claude-session's
+# built-in `readonly` profile and tightens it: Agent and Task are denied, only the bundled skill
+# is allowed by name, the network is closed in the sandbox too, and the tools that hold
+# credentials or reach the network are denied by name. Read, Write and Edit of the session
+# directory, and `claude-session report`, come from the rules claude-session generates for every
+# run; nothing else is allowed, and an isolated run uses `dontAsk`, so the rest is refused.
+# A deny rule beats an allow rule, so none of these may match `claude-session report` as a whole.
 permissions:
   allow:
     - "Skill(ticket-queue:rank-tickets)"
@@ -8,12 +13,33 @@ permissions:
     - "Task"
     - "WebFetch"
     - "WebSearch"
+    - "NotebookEdit"
     - "mcp__*"
     - "Bash(gh:*)"
     - "Bash(glab:*)"
     - "Bash(agent-spawn:*)"
     - "Bash(memoctl add:*)"
-    - "Bash(claude-session report * --summary-file *)"
-    - "Bash(claude-session report * --reason-file *)"
-    - "Bash(*/claude-session report * --summary-file *)"
-    - "Bash(*/claude-session report * --reason-file *)"
+    - "Bash(curl:*)"
+    - "Bash(wget:*)"
+    - "Bash(ssh:*)"
+    - "Bash(scp:*)"
+    - "Bash(nc:*)"
+    - "Bash(ticketctl:*)"
+    - "Bash(ticket-queue:*)"
+    - "Bash(forgectl:*)"
+    # The file forms of `report` could move a file's content into the report. `*` matches any
+    # text, so every order of the flags and the `--flag=value` form are caught; the leading `*`
+    # catches an absolute path of claude-session.
+    - "Bash(claude-session report*--summary-file*)"
+    - "Bash(claude-session report*--reason-file*)"
+    - "Bash(*claude-session report*--summary-file*)"
+    - "Bash(*claude-session report*--reason-file*)"
+    # ticket-queue's own config and state (the sandbox and `blockReadsOutsideWorkingDirectories`
+    # are the real boundary; claude-session already denies ~/.config and ~/.local/state).
+    - "Read(/${HOME}/.config/ticket-queue/**)"
+    - "Read(/${HOME}/.local/state/ticket-queue/**)"
+    - "Read(/${HOME}/.local/share/ticket-queue/**)"
+    - "Read(/${HOME}/.cache/ticket-queue/**)"
+sandbox:
+  network:
+    allowedDomains: []
