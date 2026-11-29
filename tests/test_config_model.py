@@ -199,7 +199,7 @@ GOOD: list[dict[str, Any]] = [
     {"me": {"name": "a.b_c@d-e"}},
     {"ticketctl": {"config": None, "pass_env": [], "default_site": None}},
     {"claim": {"ttl": "72h", "max_ttl": "30d", "scan_limit": 100}},
-    {"claim": {"ttl": "999999w"}},
+    {"claim": {"ttl": "36500d"}},
     {"rerank": {"top_n": 30, "description_chars": 0, "marker": None, "command": ["x", "y"]}},
     {"rerank": {"description_chars": 1000, "setting_sources": ["user", "project", "local"]}},
     {"browse": {"refresh_interval": 0}},
@@ -428,3 +428,21 @@ def test_example_config_validates_against_the_model(tmp_path: Path) -> None:
     c = load_config(path, env={})
     assert c.me_name == "sam"
     assert "main" in c.boards
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"claim": {"ttl": "999999w"}},
+        {"claim": {"max_ttl": "36501d"}},
+        {"retention": {"tickets": "999999h"}},
+        {"browse": {"refresh_interval": "36501d"}},
+    ],
+)
+def test_duration_over_100_years_refused(raw: dict[str, Any]) -> None:
+    assert "at most 100 years" in invalid(copy.deepcopy(raw)).message
+
+
+def test_duration_of_exactly_100_years_accepted() -> None:
+    config = validate_config({"claim": {"ttl": "36500d"}})
+    assert config.claim.ttl == "36500d"

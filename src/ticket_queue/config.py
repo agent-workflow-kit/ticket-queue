@@ -118,11 +118,20 @@ def _check_owner_and_mode(st: os.stat_result, what: str) -> None:
         )
 
 
-def _descriptor_path(fd: int) -> str:
+# dedupe with inputfile.read_text_file: follow-up
+def _descriptor_path(fd: int) -> str | None:
+    """The descriptor's resolved path; ``None`` when Linux or macOS cannot say (refused)."""
     if sys.platform == "linux":
-        return os.readlink(f"/proc/self/fd/{fd}")
+        try:
+            return os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            return None
     if sys.platform == "darwin":
-        return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024)).split("\0", 1)[0]  # pyright: ignore[reportAttributeAccessIssue]
+        try:
+            raw = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024)  # pyright: ignore[reportAttributeAccessIssue]
+        except OSError:
+            return None
+        return os.fsdecode(raw).split("\0", 1)[0]
     return os.path.realpath(f"/dev/fd/{fd}")
 
 
@@ -146,10 +155,9 @@ def _read_text(path: str, what: str, *, dir_fd: int | None = None) -> str:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise _unsafe(f"{what} is not a regular file")
-        try:
-            resolved = _descriptor_path(fd)
-        except OSError:
-            resolved = os.path.realpath(path)
+        resolved = _descriptor_path(fd)
+        if resolved is None:
+            raise _unsafe(f"{what} cannot be checked (its location is unknown)")
         if resolved.startswith(_FORBIDDEN_ROOTS):
             raise _unsafe(f"{what} is under /proc, /sys or /dev")
         _check_owner_and_mode(st, what)

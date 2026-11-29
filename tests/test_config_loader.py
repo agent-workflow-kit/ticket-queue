@@ -863,3 +863,12 @@ def test_null_elsewhere_is_still_refused(cfg_dir: Path, text: str) -> None:
 def test_null_goals_in_the_main_file_is_a_reset_too(cfg_dir: Path) -> None:
     write(cfg_dir / "config.yaml", BOARD.replace("source:", "goals: null\n    source:"))
     assert load_config(cfg_dir / "config.yaml", env={}).boards["main"].goals == ""
+
+
+def test_unresolvable_descriptor_path_is_refused(
+    monkeypatch: pytest.MonkeyPatch, cfg_dir: Path
+) -> None:
+    path = write(cfg_dir / "config.yaml", "")
+    monkeypatch.setattr(config_module, "_descriptor_path", lambda fd: None)
+    err = refusal(path)
+    assert err.reason == "unsafe_path" and "location is unknown" in err.message

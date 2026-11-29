@@ -805,7 +805,8 @@
     },
     "duration": {
       "type": "string",
-      "pattern": "^[0-9]{1,6}(ms|s|m|h|d|w)$"
+      "pattern": "^[0-9]{1,6}(ms|s|m|h|d|w)$",
+      "description": "At most 100 years (36500d); the loader refuses a longer value, which a pattern cannot express."
     },
     "project_key": {
       "type": "string",

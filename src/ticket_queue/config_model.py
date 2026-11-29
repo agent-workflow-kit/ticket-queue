@@ -21,11 +21,24 @@ from pydantic import (
     model_validator,
 )
 
+from . import grammars
+from .exitcodes import TqError
+
 INT_MAX = 2**31 - 1  # the cap of every otherwise unbounded count
 DURATION_PATTERN = r"^[0-9]{1,6}(ms|s|m|h|d|w)$"
 _DURATION = re.compile(DURATION_PATTERN)
 
-Duration = Annotated[str, StringConstraints(pattern=DURATION_PATTERN)]
+
+def _within_cap(value: str) -> str:
+    """The shared duration grammar's maximum (100 years), so ``now + duration`` stays in range."""
+    try:
+        grammars.parse_duration(value)
+    except TqError:
+        raise ValueError("a duration is at most 100 years (3153600000s)") from None
+    return value
+
+
+Duration = Annotated[str, StringConstraints(pattern=DURATION_PATTERN), AfterValidator(_within_cap)]
 SiteName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")]
 BoardName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_-]{0,63}$")]
 ProjectKey = Annotated[str, StringConstraints(pattern=r"^[A-Z][A-Z0-9_]*$", max_length=64)]
@@ -86,7 +99,7 @@ def _duration_or_zero(value: Any) -> Any:
     if type(value) is int and value == 0:
         return value
     if isinstance(value, str) and _DURATION.fullmatch(value):
-        return value
+        return _within_cap(value)
     raise ValueError("must be 0 or a duration such as 30m, 24h, 7d")
 
 
@@ -94,7 +107,7 @@ def _hook_timeout(value: Any) -> Any:
     if type(value) is int and 1 <= value <= 600:
         return value
     if isinstance(value, str) and _DURATION.fullmatch(value):
-        return value
+        return _within_cap(value)
     raise ValueError("must be 1 to 600 seconds or a duration such as 30s")
 
 
