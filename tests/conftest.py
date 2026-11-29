@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from . import procguard
+from .fakecrontab import FakeCrontab
 from .fakes import FakeBins
 
 TESTS_DIR = Path(__file__).parent
@@ -64,3 +65,13 @@ def fakebin(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Monkey
     fakes = FakeBins(tmp_path_factory.mktemp("fakebin"))
     monkeypatch.setenv("PATH", f"{fakes.path}{os.pathsep}{os.environ['PATH']}")
     return fakes
+
+
+@pytest.fixture
+def fake_crontab(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> FakeCrontab:
+    """A fake ``crontab`` first on ``PATH``; its state file is the whole crontab of the test."""
+    fake = FakeCrontab(tmp_path_factory.mktemp("fakecrontab"))
+    monkeypatch.setenv("PATH", f"{fake.path}{os.pathsep}{os.environ['PATH']}")
+    return fake

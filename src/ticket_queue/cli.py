@@ -24,8 +24,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
-from . import __version__, grammars, identity, render
-from .config import Config, load_config
+from . import __version__, cron, grammars, identity, render
+from .config import Config, load_config, validate_config
 from .exitcodes import (
     EXIT_NO_CANDIDATE,
     EXIT_OK,
@@ -337,6 +337,8 @@ DRY_RUN_COMMANDS = frozenset(
         "rerank",
         "prune",
         "next",
+        "cron install",
+        "cron uninstall",
     }
 )
 
@@ -357,6 +359,20 @@ def _not_implemented(spec: CommandSpec) -> Handler:
 
 
 HANDLERS: dict[str, Handler] = {spec.key: _not_implemented(spec) for spec in SPECS}
+
+
+def _cron_install(ctx: Context) -> Outcome:
+    result = cron.install(ctx.args.interval, ctx.cfg.cron.env_file, dry_run=ctx.dry_run)
+    return Outcome(data=result.data(), text=result.text())
+
+
+def _cron_uninstall(ctx: Context) -> Outcome:
+    result = cron.uninstall(dry_run=ctx.dry_run)
+    return Outcome(data=result.data(), text=result.text())
+
+
+HANDLERS["cron install"] = _cron_install
+HANDLERS["cron uninstall"] = _cron_uninstall
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -472,9 +488,9 @@ def _context(argv: Sequence[str]) -> Context:
     key = _command_key(args)
     flags = _merge_globals(args)
     _check_flags(key, flags, args)
-    # TODO(#31): let cron uninstall run without a valid config (lazy Context.cfg); a broken config
-    # blocks it today. Deferred: owned by the cron issue, outside the loader scope.
-    cfg = load_config(flags["config"])
+    # ``cron uninstall`` needs no configuration, so a broken or missing config never blocks it
+    # (it is how a user removes the cron entry of a tool whose config no longer loads).
+    cfg = validate_config({}) if key == "cron uninstall" else load_config(flags["config"])
     actor, source = identity.resolve_actor(
         flags["actor"], stdin_is_tty=identity.stdin_is_tty(), me_name=cfg.me_name
     )
