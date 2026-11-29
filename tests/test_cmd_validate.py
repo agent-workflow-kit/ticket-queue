@@ -603,3 +603,44 @@ def test_the_shipped_bundled_plugin_passes_the_marker_check(
 ) -> None:
     code, body = run_json(capsys, write_config(tmp_path, ONE_BOARD), "validate")
     assert code == 0 and checks(body)["plugin"]["ok"] is True
+
+
+# --- cron.env_file (#31) ---------------------------------------------------------------------
+
+
+def _env_file(tmp_path: Path, mode: int) -> Path:
+    directory = tmp_path / "envdir"
+    directory.mkdir(exist_ok=True)
+    directory.chmod(0o700)
+    path = directory / "env.sh"
+    path.write_text("export A=1\n", encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def test_validate_checks_the_cron_env_file(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ef = _env_file(tmp_path, 0o600)
+    config = write_config(tmp_path, ONE_BOARD + f"cron:\n  env_file: {ef}\n")
+    code, body = run_json(capsys, config, "validate")
+    validate_against("cli/validate.json", body)
+    assert code == 0 and checks(body)["cron.env_file"]["ok"] is True
+
+
+def test_validate_fails_an_unsafe_cron_env_file(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ef = _env_file(tmp_path, 0o644)
+    config = write_config(tmp_path, ONE_BOARD + f"cron:\n  env_file: {ef}\n")
+    code, body = run_json(capsys, config, "validate")
+    validate_against("cli/validate.json", body)
+    check = checks(body)["cron.env_file"]
+    assert code == 12 and check["ok"] is False and "0600" in check["message"]
+
+
+def test_validate_has_no_cron_check_without_an_env_file(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, body = run_json(capsys, write_config(tmp_path, ONE_BOARD), "validate")
+    assert code == 0 and "cron.env_file" not in checks(body)

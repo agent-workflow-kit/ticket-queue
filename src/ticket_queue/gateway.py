@@ -551,3 +551,21 @@ def claude_session(
         timeout=timeout,
         cwd=cwd,
     )
+
+
+CRONTAB_TIMEOUT = 30.0  # seconds; ``crontab`` reads or writes one small file
+
+
+def crontab(args: Sequence[str], *, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+    """Run ``crontab ARGS...`` (``-l``, ``-`` with the new text on ``stdin``, ``-r``).
+
+    The environment is the base one (``LC_ALL=C``, so the "no crontab for" message is stable). A
+    non-zero exit is the caller's to read; a missing binary is ``tool_missing`` and a deadline
+    ``lower_failed``. The text is decoded and encoded with ``surrogateescape``, so a crontab that
+    is not UTF-8 round-trips byte for byte. Tests substitute a fake binary on ``PATH`` (the process
+    guard refuses the real one) or replace this function.
+    """
+    try:
+        return run(["crontab", *args], stdin=stdin, timeout=CRONTAB_TIMEOUT, env=base_env())
+    except GatewayError as exc:
+        raise to_tq_error(exc, "crontab") from exc

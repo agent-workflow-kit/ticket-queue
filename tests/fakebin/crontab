@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+# TICKET_QUEUE_FAKE_BINARY crontab
+"""Fake crontab for ticket-queue's tests: ``-l``, ``-`` (install from stdin) and ``-r``.
+
+The crontab is a file next to this script (``crontab-state``, raw bytes, absent means "no crontab
+for user"); the real program's table is never touched. The sentinel on line 2 is what lets the
+suite's process guard (``tests/procguard.py``) tell this file from the real ``crontab``.
+
+The invocation log ``crontab-calls.jsonl`` (argv, the stdin bytes as hex, the value of LC_ALL) and
+the scenario ``fake-crontab.json`` live next to the script too (the real child environment is
+scrubbed, so no variable can carry them). Scenario keys (all optional):
+
+- ``list_fail``: ``{"exit": N, "stderr": "..."}``: every ``-l`` fails like that.
+- ``write_fail``: ``{"exit": N, "stderr": "..."}``: ``-`` and ``-r`` fail and change nothing.
+- ``race``: ``{"after_list": N, "set_hex": "<bytes>"}``: after the Nth ``-l`` the file is replaced
+  with those bytes, as a concurrent editor would.
+"""
+
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE = os.path.join(HERE, "crontab-state")
+LOG = os.path.join(HERE, "crontab-calls.jsonl")
+SCENARIO = os.path.join(HERE, "fake-crontab.json")
+
+
+def load() -> dict:
+    try:
+        with open(SCENARIO, encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return {}
+
+
+def log(argv: list, stdin: bytes | None) -> int:
+    n = 0
+    try:
+        with open(LOG, encoding="utf-8") as fh:
+            n = sum(1 for _ in fh)
+    except FileNotFoundError:
+        pass
+    row = {
+        "argv": argv,
+        "stdin_hex": None if stdin is None else stdin.hex(),
+        "lc_all": os.environ.get("LC_ALL"),
+    }
+    with open(LOG, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row) + "\n")
+    return n
+
+
+def fail(spec: dict) -> None:
+    sys.stderr.write(spec.get("stderr", "crontab: failed\n"))
+    sys.exit(int(spec.get("exit", 1)))
+
+
+def no_crontab() -> None:
+    sys.stderr.write("no crontab for user\n")
+    sys.exit(1)
+
+
+def main() -> None:
+    argv = sys.argv[1:]
+    scenario = load()
+    if argv == ["-l"]:
+        log(argv, None)
+        if "list_fail" in scenario:
+            fail(scenario["list_fail"])
+        try:
+            with open(STATE, "rb") as fh:
+                data = fh.read()
+        except FileNotFoundError:
+            no_crontab()
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+        race = scenario.get("race")
+        if race:
+            lists = sum(1 for _ in open(LOG, encoding="utf-8") if '"-l"' in _)
+            if lists == race["after_list"]:
+                with open(STATE, "wb") as fh:
+                    fh.write(bytes.fromhex(race["set_hex"]))
+        return
+    if argv == ["-"]:
+        data = sys.stdin.buffer.read()
+        log(argv, data)
+        if "write_fail" in scenario:
+            fail(scenario["write_fail"])
+        with open(STATE, "wb") as fh:
+            fh.write(data)
+        return
+    if argv == ["-r"]:
+        log(argv, None)
+        if "write_fail" in scenario:
+            fail(scenario["write_fail"])
+        try:
+            os.unlink(STATE)
+        except FileNotFoundError:
+            no_crontab()
+        return
+    log(argv, None)
+    sys.stderr.write("usage: crontab [-l | - | -r]\n")
+    sys.exit(2)
+
+
+main()
