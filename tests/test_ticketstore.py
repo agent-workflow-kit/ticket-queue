@@ -7,6 +7,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -126,8 +127,8 @@ def test_deeply_nested_and_huge_values_are_invalid_or_cut_never_crash(store: Sto
     put(store, ticket("A-1", title=deep, labels=[f"l{i}" for i in range(5000)], sprints=[deep]))
     got = load(store, "A-1")
     assert got is not None and got.degraded
-    assert len(got.fields["labels"]) == 500
-    assert {"title", "sprints"} <= set(got.fields["incomplete"])
+    assert "labels" not in got.fields  # 5000 labels are above ticketctl's limit: invalid, not cut
+    assert {"title", "sprints", "labels"} <= set(got.fields["incomplete"])
 
 
 def test_description_named_incomplete_keeps_the_stored_description(store: Store) -> None:
@@ -638,11 +639,31 @@ def test_delete_members_and_rows_go_through_the_writer(store: Store) -> None:
 
 
 SRC = Path(__file__).parent.parent / "src" / "ticket_queue"
+# Only the tables this module owns are guarded. pins, skips, claims, ticket_state and
+# rerank_results belong to later modules (and are merged here when a key moves), so they are not.
 _MUTATION = re.compile(
     r"\b(INSERT\s+(OR\s+\w+\s+)?INTO|UPDATE|DELETE\s+FROM|REPLACE\s+INTO)\s+"
-    r"(tickets|aliases|board_members)\b",
+    r"""(?:\\?["`\[]?\w+\\?["`\]]?\s*\.\s*)?\\?["`\[]?(tickets|aliases|board_members)\b""",
     re.IGNORECASE,
 )
+
+
+def mutations_in(text: str) -> list[str]:
+    """Mutating statements on the guarded tables in ``text`` (whitespace-normalized, so SQL split
+    across lines or string pieces is seen; a quoted name or a schema prefix does not hide it)."""
+    flat = re.sub(r"\s+", " ", text)
+    flat = re.sub(r"[\"']\s*\\?\s*[\"']", "", flat)  # adjacent string literals "a" "b"
+    return [m.group(0) for m in _MUTATION.finditer(flat)]
+
+
+def test_the_scanner_flags_split_quoted_and_prefixed_mutations() -> None:
+    assert mutations_in('conn.execute("UPDATE\n    tickets SET x=1")')
+    assert mutations_in('conn.execute("""\n  DELETE FROM\n  \\"aliases\\" WHERE 1""")')
+    assert mutations_in('execute("INSERT INTO main.tickets VALUES (1)")')
+    assert mutations_in('execute("INSERT OR REPLACE INTO [board_members] VALUES (1)")')
+    assert mutations_in('execute("UPDATE " "tickets SET x=1")')
+    assert not mutations_in('execute("UPDATE pins SET x=1")')
+    assert not mutations_in('execute("SELECT * FROM tickets")')
 
 
 def test_only_the_writer_module_mutates_the_ticket_tables() -> None:
@@ -650,15 +671,14 @@ def test_only_the_writer_module_mutates_the_ticket_tables() -> None:
     for path in sorted(SRC.rglob("*.py")):
         if path.name == "ticketstore.py":
             continue
-        for number, line in enumerate(path.read_text().splitlines(), 1):
-            if _MUTATION.search(line):
-                offenders.append(f"{path.name}:{number}")
+        if mutations_in(path.read_text()):
+            offenders.append(path.name)
     assert offenders == []
 
 
 def test_the_writer_module_is_where_the_mutations_are() -> None:
     text = (SRC / "ticketstore.py").read_text()
-    assert _MUTATION.search(text)
+    assert mutations_in(text)
 
 
 def test_v1_schema_is_untouched_and_no_migration_was_needed() -> None:
@@ -703,13 +723,238 @@ def test_two_processes_writing_one_ticket_leave_the_newest_read(tmp_path: Path) 
         subprocess.Popen([sys.executable, str(script), str(state), tag, off], env=env)
         for tag, off in (("a", "0"), ("b", "1"))
     ]
-    codes = [p.wait(timeout=120) for p in procs]  # waits on the recorded handles only
+    pids = [p.pid for p in procs]  # the exact children this test started
+    codes: list[int] = []
+    try:
+        codes = [p.wait(timeout=120) for p in procs]  # waits on the recorded handles only
+    finally:
+        for p in procs:
+            if p.poll() is None:  # on a timeout: signal exactly these handles, never a pattern
+                assert p.pid in pids
+                p.terminate()
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=10)
     assert codes == [0, 0]
     with Store.open(state, now=NOW) as s:
-        got = model.load_ticket(sqlite3.connect(state / "state.db"), "main", "A-1")
+        with closing(sqlite3.connect(state / "state.db")) as raw:
+            got = model.load_ticket(raw, "main", "A-1")
         assert got is not None
         # b's last read (offset 1 + 2 * 19) is the newest of all
         assert got.fields["title"] == "b-19"
         with s.read() as conn:
             assert conn.execute("SELECT count(*) FROM tickets").fetchone()[0] == 1
             assert conn.execute("SELECT count(*) FROM board_members").fetchone()[0] == 2
+
+
+# -- round 1 review fixes ---------------------------------------------------------------------
+
+
+def test_hidden_label_sorting_last_among_many_labels_still_tombstones(store: Store) -> None:
+    labels = [f"l{i:03d}" for i in range(600)] + ["secret"]  # "secret" sorts after every l###
+    res = put(store, ticket("A-1", labels=labels), hidden=HIDE_X)
+    assert res.tombstoned
+    got = load(store, "A-1")
+    assert got is not None and got.tombstone and "secret" in got.fields["labels"]
+
+
+def test_up_to_ticketctls_label_limit_is_stored_whole(store: Store) -> None:
+    labels = [f"l{i:04d}" for i in range(1000)]
+    put(store, ticket("A-1", labels=labels))
+    got = load(store, "A-1")
+    assert got is not None and got.fields["labels"] == labels and not got.degraded
+
+
+def test_over_cap_labels_are_invalid_not_cut_but_still_hide(store: Store) -> None:
+    labels = [f"l{i:04d}" for i in range(1000)] + ["secret"]  # 1001: above ticketctl's limit
+    put(store, ticket("A-1", labels=["ok"]), at=T0)
+    res = put(store, ticket("A-1", labels=labels), at=T1)
+    got = load(store, "A-1")
+    assert not res.tombstoned and got is not None
+    assert got.fields["labels"] == ["ok"] and got.degraded and "labels" in got.fields["incomplete"]
+    res = put(store, ticket("A-1", labels=labels), at=NOW, hidden=HIDE_X)
+    assert res.tombstoned
+    got = load(store, "A-1")
+    assert got is not None and got.tombstone and "labels" in got.fields  # kept stored labels
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("blocked", {"value": True, "by": [f"B-{i}" for i in range(1, 502)]}),
+        (
+            "sprints",
+            [
+                {"id": i, "name": "s", "state": "active", "start": None, "end": None}
+                for i in range(201)
+            ],
+        ),
+    ],
+)
+def test_over_cap_lists_are_invalid_and_keep_the_stored_value(
+    store: Store, name: str, value: Any
+) -> None:
+    put(store, ticket("A-1"), at=T0)
+    stored = load(store, "A-1")
+    assert stored is not None
+    put(store, ticket("A-1", **{name: value}), at=T1)
+    got = load(store, "A-1")
+    assert got is not None and got.degraded and name in got.fields["incomplete"]
+    assert got.fields[name] == stored.fields[name]
+
+
+def test_blocked_by_at_ticketctls_limit_is_stored_whole(store: Store) -> None:
+    by = [f"B-{i}" for i in range(1, 501)]
+    put(store, ticket("A-1", blocked={"value": True, "by": by}))
+    got = load(store, "A-1")
+    assert got is not None and not got.degraded and len(got.fields["blocked"]["by"]) == 500
+
+
+def test_a_stub_keeps_gone_at_and_state_since(store: Store) -> None:
+    put(store, ticket("A-1"), at=T0)
+    gone(store, "A-1", T1)
+    before = load(store, "A-1")
+    assert before is not None and before.gone_at is not None
+    put(store, {"key": "A-1", "site": "main", "incomplete": ["ticket"]}, at=NOW, stub=True)
+    got = load(store, "A-1")
+    assert got is not None and got.degraded
+    assert got.gone_at == before.gone_at and got.state_since == before.state_since
+
+
+def test_a_sweep_keeps_gone_at_state_since_and_read_at(store: Store) -> None:
+    put(store, ticket("A-1", labels=["secret"]), at=T0)
+    gone(store, "A-1", T1)
+    before = load(store, "A-1")
+    assert before is not None and before.gone_at is not None
+    with store.write() as tx:
+        assert ticketstore.sweep_hidden(tx, HIDE_X) == [("main", "A-1")]
+    got = load(store, "A-1")
+    assert got is not None and got.tombstone
+    assert got.gone_at == before.gone_at and got.state_since == before.state_since
+    assert got.read_at == before.read_at
+
+
+def test_a_read_that_hides_the_row_still_clears_gone_at(store: Store) -> None:
+    put(store, ticket("A-1", labels=["secret"]), at=T0)
+    gone(store, "A-1", T0 + timedelta(minutes=1))
+    put(store, ticket("A-1", labels=["secret"]), at=T1, hidden=HIDE_X)
+    got = load(store, "A-1")
+    assert got is not None and got.tombstone and got.gone_at is None and got.state_since is None
+
+
+def test_a_stub_over_a_tombstone_leaves_it_untouched(store: Store) -> None:
+    put(store, ticket("A-1", labels=["secret"]), at=T0, hidden=HIDE_X)
+    before = load(store, "A-1")
+    res = put(store, {"key": "A-1", "site": "main"}, at=T1, stub=True)  # config no longer hides it
+    got = load(store, "A-1")
+    assert res.tombstoned and got is not None and got.tombstone
+    assert got.fields == before.fields if before else False
+    assert got.read_at == before.read_at if before else False
+
+
+def test_a_read_naming_ticket_incomplete_is_a_stub_without_the_argument(store: Store) -> None:
+    put(store, ticket("A-1", title="real"), at=T0)
+    put(store, {"key": "A-1", "site": "main", "title": "junk", "incomplete": ["ticket"]}, at=T1)
+    got = load(store, "A-1")
+    assert got is not None and got.degraded and got.fields["title"] == "real"
+    assert got.fields["incomplete"] == ["ticket"] and got.read_at == "2026-11-29T10:00:00Z"
+
+
+def test_a_stale_read_after_a_rekey_leaves_the_new_key_in_the_json(store: Store) -> None:
+    put(store, ticket("OLD-1"), at=T1)
+    put(store, ticket("NEW-1"), at=T0, requested_key="OLD-1")  # older than the stored read
+    got = load(store, "NEW-1")
+    assert got is not None and got.fields["key"] == "NEW-1"
+    assert json.loads(rows(store, "SELECT ticket_json FROM tickets")[0][0])["key"] == "NEW-1"
+
+
+def test_a_stale_read_after_a_rekey_of_a_tombstone_keeps_the_new_key(store: Store) -> None:
+    put(store, ticket("OLD-1", labels=["secret"]), at=T1, hidden=HIDE_X)
+    put(store, ticket("NEW-1", labels=["secret"]), at=T0, requested_key="OLD-1", hidden=HIDE_X)
+    got = load(store, "NEW-1")
+    assert got is not None and got.tombstone and got.fields["key"] == "NEW-1"
+
+
+def test_a_move_merges_the_old_keys_state_with_no_old_ticket_row(store: Store) -> None:
+    put(store, ticket("NEW-1"), at=T0)
+    seed_pin_skip_claim(store, "OLD-1")
+    with store.write() as tx:
+        tx.conn.execute("INSERT INTO ticket_state VALUES ('main','OLD-1',2,'2026-11-20T00:00:00Z')")
+    res = put(store, ticket("NEW-1"), at=T1, requested_key="OLD-1")
+    assert res.rekeyed_from is None
+    assert rows(store, "SELECT key FROM pins") == [("NEW-1",)]
+    assert rows(store, "SELECT key FROM skips") == [("NEW-1",)]
+    assert rows(store, "SELECT key FROM claims") == [("NEW-1",)]
+    assert rows(store, "SELECT key, consecutive_failures FROM ticket_state") == [("NEW-1", 2)]
+
+
+def test_a_move_with_nothing_to_merge_is_a_no_op(store: Store) -> None:
+    put(store, ticket("NEW-1"), requested_key="OLD-1")
+    assert rows(store, "SELECT count(*) FROM pins") == [(0,)]
+
+
+HIDE_ONLY = HiddenRules(projects=(), labels=("secret",))
+
+
+def test_a_second_incomplete_labels_read_stays_tombstoned(store: Store) -> None:
+    for at in (T0, T1):
+        res = put(store, ticket("A-1", labels=[], incomplete=["labels"]), at=at, hidden=HIDE_ONLY)
+        assert res.tombstoned
+    got = load(store, "A-1")
+    assert got is not None and got.tombstone and "labels" not in got.fields
+
+
+def test_the_sweep_tombstones_a_row_without_labels_and_keeps_them_unknown(store: Store) -> None:
+    put(store, ticket("A-1", labels=[], incomplete=["labels"]), at=T0)
+    got = load(store, "A-1")
+    assert got is not None and "labels" not in got.fields and not got.tombstone
+    with store.write() as tx:
+        assert ticketstore.sweep_hidden(tx, HIDE_ONLY) == [("main", "A-1")]
+    got = load(store, "A-1")
+    assert got is not None and got.tombstone and "labels" not in got.fields
+    res = put(store, ticket("A-1", labels=[], incomplete=["labels"]), at=T1, hidden=HIDE_ONLY)
+    assert res.tombstoned
+
+
+def test_a_known_label_list_stays_known_on_a_tombstone(store: Store) -> None:
+    put(store, ticket("A-1", labels=["secret"]), at=T0, hidden=HIDE_ONLY)
+    res = put(store, ticket("A-1", labels=[], incomplete=["labels"]), at=T1, hidden=HIDE_ONLY)
+    got = load(store, "A-1")
+    assert res.tombstoned and got is not None and got.fields["labels"] == ["secret"]
+
+
+def test_a_row_with_no_stored_labels_fails_closed_too(store: Store) -> None:
+    put(store, ticket("A-1", labels=[], incomplete=["labels"]), at=T0)
+    res = put(store, ticket("A-1", labels=[], incomplete=["labels"]), at=T1, hidden=HIDE_ONLY)
+    assert res.tombstoned
+
+
+def test_an_orphan_log_line_survives_a_rollback_and_its_seq_is_not_reused(tmp_path: Path) -> None:
+    from ticket_queue.logs import LogFile
+
+    state = tmp_path / "state"
+    log = LogFile(state, 10**6, 3)
+    record = {
+        "event": "unpin",
+        "actor": "auto:ticket-queue",
+        "actor_source": "system",
+        "decision_ids": [],
+        "key": "A-1",
+        "site": "main",
+        "requested_keys": [],
+    }
+    with Store.open(state, now=NOW) as s:
+        appended: list[dict[str, Any]] = []
+        with pytest.raises(RuntimeError), s.write() as tx:
+            ticketstore.write_ticket(tx, ticket("A-1"), read_at=T0, board="b1")
+            appended.append(tx.append_log(log, record))
+            raise RuntimeError("boom")
+        orphan = appended[0]
+        assert rows(s, "SELECT count(*) FROM tickets") == [(0,)]
+        assert rows(s, "SELECT count(*) FROM board_members") == [(0,)]
+        lines = list(log.records())
+        assert [r["seq"] for r in lines] == [orphan["seq"]]  # the line stays: the log is a file
+        with s.write() as tx:
+            assert tx.next_seq() > orphan["seq"]

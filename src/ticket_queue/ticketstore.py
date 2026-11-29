@@ -19,7 +19,11 @@ Rules, in one place:
 - **Newest read wins.** A read older than the row's ``read_at`` (a stored value after ``now``
   counts as ``now``; a read after ``now`` is stored as ``now``) changes nothing but the member row,
   ``last_seen`` and the alias bookkeeping. An equal time applies.
-- **Hidden.** A read the current ``hidden.*`` lists hide replaces the row with a tombstone.
+- **Hidden.** A read the current ``hidden.*`` lists hide replaces the row with a tombstone; it has
+  ``labels`` only when they were known (unknown stays unknown: the next read fails closed again).
+- **Stubs.** A read with ``stub=True`` or ``incomplete`` naming ``ticket`` changes nothing but
+  ``incomplete`` and ``degraded``; a tombstone is left alone and ``gone_at`` is kept.
+- **Caps.** A list above ticketctl's own limit is an invalid field, never cut.
 - **Moved keys.** A read carrying ``requested_key`` merges the old key's rows into the canonical
   one and records one-hop aliases; a real key beats an alias.
 """
@@ -41,7 +45,11 @@ from .hiddenrules import NO_HIDDEN, HiddenRules
 from .store import META_HIDDEN_HASH, Tx, format_ts
 
 DESCRIPTION_MAX_BYTES = 8192
-MAX_LABELS = 500
+# ticketctl's own limits (v0.42.2 normalize.py: MAX_LABELS, MAX_LINKS, MAX_SPRINTS); a list above
+# one is no read of ticketctl's, so it is an invalid field and is never cut
+MAX_LABELS = 1000
+MAX_BLOCKED_BY = 500
+MAX_SPRINTS = 200
 MAX_LIST = 100
 MAX_JSON_TEXT = 1 << 20  # one ticket as ticketctl prints it
 REQUESTED_KEYS_MAX = 20
@@ -159,10 +167,12 @@ def _list(inner: Check, cap: int, *, as_set: bool = False) -> Check:
     def check(v: Any) -> list[Any]:
         if not isinstance(v, list):
             raise _Bad
+        if len(v) > cap:
+            raise _Bad
         items = [inner(x) for x in v]
         if as_set:
             items = sorted(set(items))
-        return items[:cap]
+        return items
 
     return check
 
@@ -197,7 +207,7 @@ FIELD_CHECKS: dict[str, Check] = {
                 start=_opt(_ts),
                 end=_opt(_ts),
             ),
-            MAX_LIST,
+            MAX_SPRINTS,
         )
     ),
     "parent": _opt(_PARENT),
@@ -206,7 +216,7 @@ FIELD_CHECKS: dict[str, Check] = {
     "due_date": _opt(_date),
     "created": _opt(_ts),
     "updated": _opt(_ts),
-    "blocked": _obj(value=_opt(_bool), by=_list(_key, MAX_LIST, as_set=True)),
+    "blocked": _obj(value=_opt(_bool), by=_list(_key, MAX_BLOCKED_BY, as_set=True)),
 }
 
 
@@ -244,6 +254,9 @@ class CanonicalRead:
     invalid: list[str] = field(default_factory=list)  # fields that had the wrong shape
     has_description: bool = False
     description: str | None = None
+    # every label string the read carried (cut to 256), even when ``labels`` is invalid or over
+    # its cap: ``hidden`` is evaluated on these too, so a long or odd list never hides a label
+    seen_labels: tuple[str, ...] = ()
 
     @property
     def degraded(self) -> bool:
@@ -287,6 +300,9 @@ def canonicalize(raw: Mapping[str, Any]) -> CanonicalRead:
         )[:MAX_LIST]
     elif "incomplete" in raw:
         invalid.append("incomplete")
+    seen_labels: tuple[str, ...] = ()
+    if isinstance(raw.get("labels"), list):
+        seen_labels = tuple(sorted({v[:256] for v in raw["labels"] if isinstance(v, str)}))
     has_description = "description" in raw
     description: str | None = None
     if has_description:
@@ -297,7 +313,14 @@ def canonicalize(raw: Mapping[str, Any]) -> CanonicalRead:
             has_description = False
             invalid.append("description")
     return CanonicalRead(
-        site, key, fields, incomplete, sorted(set(invalid)), has_description, description
+        site,
+        key,
+        fields,
+        incomplete,
+        sorted(set(invalid)),
+        has_description,
+        description,
+        seen_labels,
     )
 
 
@@ -393,7 +416,12 @@ def delete_members(
 
 
 def delete_tickets(tx: Tx, site: str, keys: Iterable[str]) -> int:
-    """Delete ticket rows with their member rows (prune); the caller decided they may go."""
+    """Delete ticket rows with their member rows (prune); the caller decided they may go.
+
+    This checks nothing: the caller (``prune``) must first make sure no claim, pin, live skip or
+    ``ticket_state`` row names the key, and delete the aliases that now point nowhere with
+    ``prune_aliases``.
+    """
     total = 0
     for key in keys:
         tx.conn.execute("DELETE FROM board_members WHERE site = ? AND key = ?", (site, key))
@@ -567,8 +595,16 @@ def _move(tx: Tx, site: str, key: str, requested: str | None, res: WriteResult) 
             "SELECT 1 FROM tickets WHERE site = ? AND key = ?", (site, key)
         ).fetchone()
         if has_new is None:
+            text = c.execute(
+                "SELECT ticket_json FROM tickets WHERE site = ? AND key = ?", (site, requested)
+            ).fetchone()[0]
+            doc = json.loads(text)
+            doc["key"] = (
+                key  # the stored JSON names the canonical key, also if a stale read follows
+            )
             c.execute(
-                "UPDATE tickets SET key = ? WHERE site = ? AND key = ?", (key, site, requested)
+                "UPDATE tickets SET key = ?, ticket_json = ? WHERE site = ? AND key = ?",
+                (key, _dumps(doc), site, requested),
             )
             res.rekeyed_from = requested
         else:
@@ -578,10 +614,11 @@ def _move(tx: Tx, site: str, key: str, requested: str | None, res: WriteResult) 
                 (old_row[0], old_row[1], site, key),
             )
             c.execute("DELETE FROM tickets WHERE site = ? AND key = ?", (site, requested))
-        _merge_claims(tx, site, requested, key, _now_ts(tx), res)
-        _merge_pins(tx, site, requested, key)
-        _merge_skips(tx, site, requested, key)
-        _merge_state_and_members(tx, site, requested, key)
+    # the old key's claim, pin, skip, state and members move even when its ticket row is gone
+    _merge_claims(tx, site, requested, key, _now_ts(tx), res)
+    _merge_pins(tx, site, requested, key)
+    _merge_skips(tx, site, requested, key)
+    _merge_state_and_members(tx, site, requested, key)
     c.execute("UPDATE aliases SET key = ? WHERE site = ? AND key = ?", (key, site, requested))
     c.execute("DELETE FROM aliases WHERE site = ? AND alias_key = ?", (site, requested))
     c.execute("INSERT INTO aliases (site, alias_key, key) VALUES (?, ?, ?)", (site, requested, key))
@@ -591,16 +628,32 @@ def _move(tx: Tx, site: str, key: str, requested: str | None, res: WriteResult) 
 
 
 def _tombstone(
-    tx: Tx, site: str, key: str, labels: list[str], read_at: str, hidden_at: str, existing: bool
+    tx: Tx,
+    site: str,
+    key: str,
+    labels: list[str] | None,
+    read_at: str,
+    hidden_at: str,
+    existing: bool,
+    *,
+    keep_state: bool = False,
 ) -> None:
-    fields = _dumps({"site": site, "key": key, "labels": labels})
+    """Store a tombstone; ``labels`` None (unknown) stores no ``labels`` key, so unknown stays
+    unknown; ``keep_state`` (the sweep, which is not a read) keeps ``gone_at`` and ``state_since``.
+    """
+    doc: dict[str, Any] = {"site": site, "key": key}
+    if labels is not None:
+        doc["labels"] = labels
+    fields = _dumps(doc)
     c = tx.conn
     if existing:
         c.execute(
             "UPDATE tickets SET ticket_json=?, description=NULL, description_read_at=NULL, "
-            "degraded=0, read_at=?, gone_at=NULL, hidden_at=?, state_since=NULL, "
-            "updated_remote=NULL, last_seen=max(last_seen, ?) WHERE site=? AND key=?",
-            (fields, read_at, hidden_at, read_at, site, key),
+            "degraded=0, read_at=?, hidden_at=?, updated_remote=NULL, "
+            "gone_at=CASE WHEN ? THEN gone_at ELSE NULL END, "
+            "state_since=CASE WHEN ? THEN state_since ELSE NULL END, "
+            "last_seen=max(last_seen, ?) WHERE site=? AND key=?",
+            (fields, read_at, hidden_at, int(keep_state), int(keep_state), read_at, site, key),
         )
     else:
         c.execute(
@@ -626,10 +679,13 @@ def write_ticket(
     ``read_at`` is when the read was issued; ``hidden`` the current config's lists; ``board`` the
     board whose member row to upsert; ``requested_key`` the key the read was asked under when
     ``get`` reported a different canonical key; ``stub`` a ticket ticketctl could not parse (it
-    changes nothing but ``incomplete`` and ``degraded``).
+    changes nothing but ``incomplete`` and ``degraded``, and leaves a tombstone alone). A read
+    whose ``incomplete`` names ``ticket`` is a stub as well (ticketctl's own marker); ``stub=True``
+    forces it for a caller that knows better.
     """
     read = canonicalize(raw)
     site, key = read.site, read.key
+    stub = stub or "ticket" in read.incomplete  # ticketctl names a stub's `ticket` in incomplete
     requested: str | None = None
     if requested_key is not None:
         try:
@@ -657,6 +713,13 @@ def write_ticket(
             )
             res.tombstoned = old.tombstone
             return res
+        if stub and old.tombstone:  # nothing to keep on a tombstone: it stays as it is
+            tx.conn.execute(
+                "UPDATE tickets SET last_seen = max(last_seen, ?) WHERE site = ? AND key = ?",
+                (ts, site, key),
+            )
+            res.tombstoned = True
+            return res
     old_fields = old.fields if old is not None else {}
 
     incomplete = sorted(set(read.incomplete) | set(read.invalid))
@@ -674,17 +737,28 @@ def write_ticket(
     # hidden: on the labels this read carries, or, when it did not read them, the stored ones
     labels_unknown = "labels" in kept and "labels" not in fields
     labels: list[str] = list(fields.get("labels", []))
+    # also every label string this read carried, even from a list that is invalid or over its cap
+    evidence = sorted(set(labels) | set(read.seen_labels))
     fail_closed = bool(hidden.labels) and labels_unknown
-    if fail_closed or hidden.hides(key, labels):
+    if fail_closed or hidden.hides(key, evidence):
         res.tombstoned = True
         res.applied = True
         existing_hidden = old.hidden_at if old is not None and old.tombstone else None
-        _tombstone(tx, site, key, labels, ts, existing_hidden or ts, stored is not None)
+        _tombstone(
+            tx,
+            site,
+            key,
+            None if labels_unknown else labels,  # unknown stays unknown on a later read
+            ts,
+            existing_hidden or ts,
+            stored is not None,
+        )
         return res
 
     fields["site"], fields["key"], fields["incomplete"] = site, key, incomplete
     degraded = stub or read.degraded
-    gone_at = None  # a read that returns the ticket clears gone
+    # a read that returns the ticket clears gone; a stub is not such a read
+    gone_at = old.gone_at if stub and old is not None else None
     prior = _state(old_fields, old.gone_at if old else None) if old and not old.tombstone else None
     state = _state(fields, gone_at)
     if prior == state:
@@ -722,7 +796,7 @@ def write_ticket(
     else:
         c.execute(
             "UPDATE tickets SET ticket_json=?, description=?, description_read_at=?, degraded=?, "
-            "read_at=?, gone_at=NULL, hidden_at=NULL, state_since=?, updated_remote=?, "
+            "read_at=?, gone_at=?, hidden_at=NULL, state_since=?, updated_remote=?, "
             "last_seen=max(last_seen, ?) WHERE site=? AND key=?",
             (
                 _dumps(fields),
@@ -730,6 +804,7 @@ def write_ticket(
                 description_at,
                 int(degraded),
                 read_col,
+                gone_at,
                 state_since,
                 updated_remote,
                 ts,
@@ -780,10 +855,12 @@ def sweep_hidden(tx: Tx, hidden: HiddenRules) -> list[tuple[str, str]]:
     ).fetchall()
     for site, key, text, read_at in rows:
         fields = json.loads(text)
-        unknown = bool(hidden.labels) and "labels" not in fields
+        unknown = "labels" not in fields
         labels = list(fields.get("labels", []))
-        if unknown or hidden.hides(key, labels):
-            _tombstone(tx, site, key, labels, read_at, now, True)
+        if (unknown and bool(hidden.labels)) or hidden.hides(key, labels):
+            _tombstone(
+                tx, site, key, None if unknown else labels, read_at, now, True, keep_state=True
+            )
             done.append((site, key))
     tx.set_meta(META_HIDDEN_HASH, digest)
     return done

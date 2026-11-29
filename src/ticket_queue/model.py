@@ -2,9 +2,9 @@
 
 ``StoredTicket`` is the stable interface for readers (the query engine, eligibility, ``show``):
 ``fields`` are the normalized ticket fields as ticketctl returned them (a tombstone has only
-``site``, ``key`` and ``labels``); the other attributes are the row's own columns. Text is stored
-faithfully and is untrusted: it reaches a terminal or a prompt only through ``display()``
-(``render``), never raw.
+``site``, ``key`` and, when they were known, ``labels``); the other attributes are the row's own
+columns. Text is stored faithfully and is untrusted: it reaches a terminal or a prompt only through
+``display()`` (``render``), never raw.
 """
 
 from __future__ import annotations
