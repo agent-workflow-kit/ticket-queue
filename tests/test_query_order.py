@@ -284,6 +284,17 @@ def test_ident_key_sorts_project_then_numeric_suffix() -> None:
     assert [k for _, k in out] == ["A-1", "A-2", "A-10", "B-3", "NOSUFFIX", "TJ-9", "TJ-10", "X-"]
 
 
+def test_ident_key_with_huge_numeric_suffix_does_not_raise() -> None:
+    q = parse("ORDER BY score")
+    huge = "A-" + "9" * 5000
+    keys = [huge, "A-10", "A-2", "A-" + "9" * 4999]
+    items = [("s", k) for k in keys]
+    out = sort_tickets(items, q, fields=lambda _: FakeTicket(score=1), ident=lambda it: it)
+    again = sort_tickets(items[::-1], q, fields=lambda _: FakeTicket(score=1), ident=lambda it: it)
+    assert out == again
+    assert [k for _, k in out if len(k) < 10] == ["A-2", "A-10"]
+
+
 def test_hand_built_query_with_bad_key_is_a_value_error() -> None:
     for name in ("nope", "sprint", "labels"):
         q = Query(None, (OrderKey(name),))

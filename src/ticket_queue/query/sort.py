@@ -104,10 +104,12 @@ def sort_tickets[T](
 
 def _ident_key(ident: tuple[str, str]) -> tuple[str, str, int, str]:
     """(site, project, number, key): the key splits at its last '-' into an ASCII project and a
-    numeric number (A-2 before A-10); a key without a numeric suffix sorts by the whole key."""
+    numeric number (A-2 before A-10); a key without a numeric suffix (or with one over 18 digits)
+    sorts by the whole key."""
     site, key = ident
     project, sep, number = key.rpartition("-")
-    if sep and number.isascii() and number.isdigit():
+    # The length cap keeps int() under Python's int-string digit limit (never raises).
+    if sep and len(number) <= 18 and number.isascii() and number.isdigit():
         return (site, project, int(number), key)
     return (site, key, -1, key)
 
