@@ -48,6 +48,9 @@ class Recorder(importlib.abc.MetaPathFinder):
     def find_spec(self, name, path=None, target=None):
         if name == "textual" or name.startswith("textual."):
             attempts.append(name)
+            # Raise so nothing from textual ever lands in sys.modules (which
+            # would hide later imports from this finder).
+            raise ImportError(name)
         return None
 
 sys.meta_path.insert(0, Recorder())
@@ -68,6 +71,20 @@ def test_importing_everything_never_attempts_to_import_textual() -> None:
         + f"for n in {MODULES!r}:\n"
         + "    __import__('ticket_queue.' + n)\n"
         + "assert not attempts, f'textual import attempted: {attempts}'\n"
+    )
+    result = gateway.run([sys.executable, "-I", "-c", code])
+    assert result.returncode == 0, result.stderr
+
+
+def test_textual_guard_records_a_guarded_import(tmp_path: Path) -> None:
+    (tmp_path / "guarded_mod.py").write_text(
+        "try:\n    import textual\nexcept ImportError:\n    pass\n", encoding="utf-8"
+    )
+    code = (
+        _TEXTUAL_GUARD
+        + f"sys.path.insert(0, {str(tmp_path)!r})\n"
+        + "import guarded_mod\n"
+        + "assert attempts == ['textual'], attempts\n"
     )
     result = gateway.run([sys.executable, "-I", "-c", code])
     assert result.returncode == 0, result.stderr
