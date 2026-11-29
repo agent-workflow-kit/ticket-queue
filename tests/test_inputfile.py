@@ -428,3 +428,19 @@ def test_other_platforms_fall_back_to_realpath(
     monkeypatch.setattr(sys, "platform", "freebsd14")
     monkeypatch.setattr(os, "readlink", lambda p: pytest.fail("readlink is the Linux branch"))
     assert inputfile.read_text_file(f, cap=10, what="x") == "hello"
+
+
+def test_config_reader_shares_the_descriptor_path_resolution() -> None:
+    from ticket_queue import config
+
+    assert config._descriptor_path is inputfile.fd_path
+
+
+def test_fd_path_resolves_a_descriptor_without_a_path(tmp_path: Path) -> None:
+    target = tmp_path / "f.txt"
+    target.write_text("x")
+    fd = os.open(target, os.O_RDONLY)
+    try:
+        assert inputfile.fd_path(fd) == os.path.realpath(target)
+    finally:
+        os.close(fd)
