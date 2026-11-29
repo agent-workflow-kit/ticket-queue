@@ -142,7 +142,10 @@ def _read_text(path: str, what: str, *, dir_fd: int | None = None) -> str:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise _unsafe(f"{what} is not a regular file")
-        resolved = _descriptor_path(fd)
+        try:
+            resolved = _descriptor_path(fd)
+        except OSError:
+            resolved = os.path.realpath(path)
         if resolved.startswith(_FORBIDDEN_ROOTS):
             raise _unsafe(f"{what} is under /proc, /sys or /dev")
         _check_owner_and_mode(st, what)
