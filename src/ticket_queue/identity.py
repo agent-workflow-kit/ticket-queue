@@ -27,7 +27,7 @@ def normalize_me_name(raw: str) -> str:
 
 
 def os_me_name() -> str:
-    """``me.name`` before config exists. TODO(#6): a configured ``me.name`` overrides this."""
+    """The default ``me.name``: the OS user (``Config.me_name`` prefers a configured value)."""
     try:
         return normalize_me_name(getpass.getuser())
     except Exception:  # no passwd entry, no USER: an anonymous actor is still valid

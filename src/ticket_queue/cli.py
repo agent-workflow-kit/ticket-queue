@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
 from . import __version__, identity
+from .config import Config, load_config
 from .exitcodes import (
     EXIT_NO_CANDIDATE,
     EXIT_OK,
@@ -56,6 +57,7 @@ class Context:
     dry_run: bool
     actor: str
     actor_source: str  # flag | default (tui and system are set by the code that causes them)
+    cfg: Config  # the validated configuration (file, drop-ins and environment)
     decision_ids: list[str] = field(default_factory=list)
 
 
@@ -447,11 +449,12 @@ def _context(argv: Sequence[str]) -> Context:
     key = _command_key(args)
     flags = _merge_globals(args)
     _check_flags(key, flags, args)
+    cfg = load_config(flags["config"])
     actor, source = identity.resolve_actor(
-        flags["actor"], stdin_is_tty=identity.stdin_is_tty(), me_name=identity.os_me_name()
+        flags["actor"], stdin_is_tty=identity.stdin_is_tty(), me_name=cfg.me_name
     )
     flags["actor"] = actor
-    return Context(command=key, args=args, actor_source=source, **flags)
+    return Context(command=key, args=args, actor_source=source, cfg=cfg, **flags)
 
 
 # --- running -------------------------------------------------------------------------------------
