@@ -71,3 +71,18 @@ def test_non_ascii_patterns_are_kept_and_not_folded() -> None:
         HiddenRules(projects=(), labels=("Ä",)).digest()
         != HiddenRules(projects=(), labels=("ä",)).digest()
     )
+
+
+def test_hides_agrees_with_glob_match_on_mixed_case_input() -> None:
+    projects = ("SeC*", "ops?", "Ä*")
+    labels = ("Conf*", "x?z", "[a]")
+    rules = HiddenRules(projects=projects, labels=labels)
+    keys = ["SECOPS-1", "secx-2", "OPSX-3", "OPS-4", "Ä1-5", "ä1-6", "A-7"]
+    label_sets = [["CONFidential"], ["XyZ"], ["[A]"], ["other", "xz"], [], ["a" * 300 + "z"]]
+    for key in keys:
+        project = key.rsplit("-", 1)[0]
+        for labs in label_sets:
+            expected = any(glob_match(p, project) for p in projects) or any(
+                glob_match(p, lab) for lab in labs for p in labels
+            )
+            assert rules.hides(key, labs) is expected, (key, labs)
