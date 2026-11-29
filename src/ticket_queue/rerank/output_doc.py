@@ -121,7 +121,7 @@ def parse_output(
     marker: str | None,
     source: Source = "command",
 ) -> Output:
-    """Validate ``data`` (untrusted bytes) and return the checked result, or raise ``DocumentError``.
+    """Validate ``data`` (untrusted bytes): the checked result, or ``DocumentError``.
 
     ``keys`` are the candidate keys actually given (after any drops); ``marker`` is the effective
     marker (None when none is expected, always None for a custom command). ``source`` picks the

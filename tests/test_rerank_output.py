@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import json
 import random
+from collections.abc import Collection
 from typing import Any
 
 import jsonschema
@@ -34,7 +35,9 @@ def raw(d: Any) -> bytes:
     return json.dumps(d).encode()
 
 
-def parse(data: bytes, *, keys: list[str] | None = None, marker: str | None = None, **kw: Any):
+def parse(
+    data: bytes, *, keys: Collection[str] | None = None, marker: str | None = None, **kw: Any
+):
     return parse_output(data, run_id=RUN, keys=KEYS if keys is None else keys, marker=marker, **kw)
 
 
@@ -174,9 +177,7 @@ def test_trailing_whitespace_is_fine() -> None:
 
 
 def test_duplicate_keys_are_rejected_at_every_level() -> None:
-    top = (
-        b'{"schema_version":1,"schema_version":1,"run_id":"' + RUN.encode() + b'","ranking":[]}'
-    )
+    top = b'{"schema_version":1,"schema_version":1,"run_id":"' + RUN.encode() + b'","ranking":[]}'
     fails(top, "output_invalid", keys=[])
     entry = (
         b'{"schema_version":1,"run_id":"'
@@ -227,7 +228,9 @@ def test_schema_version_must_be_the_integer_one(version: Any) -> None:
 
 
 def test_schema_version_true_is_not_one() -> None:
-    fails(b'{"schema_version":true,"run_id":"' + RUN.encode() + b'","ranking":[]}', "output_invalid")
+    fails(
+        b'{"schema_version":true,"run_id":"' + RUN.encode() + b'","ranking":[]}', "output_invalid"
+    )
 
 
 @pytest.mark.parametrize("run_id", [None, 5, True, [], {}, ["a" * 32]])
@@ -349,7 +352,9 @@ def test_a_duplicate_hides_a_missing_key_no_better() -> None:
     ],
 )
 def test_a_key_must_equal_a_given_key_exactly(key: str) -> None:
-    fails(raw(doc(ranking=[{"key": key, "reason": "r"}], excluded=[])), "keys_mismatch", keys=["AB-1"])
+    fails(
+        raw(doc(ranking=[{"key": key, "reason": "r"}], excluded=[])), "keys_mismatch", keys=["AB-1"]
+    )
 
 
 def test_a_lookalike_key_replacing_a_real_one_is_keys_mismatch() -> None:
@@ -500,7 +505,9 @@ def test_a_document_error_message_never_echoes_untrusted_content() -> None:
     err = fails(raw(doc(extra="EVIL\x1b[2J‮")), "output_invalid")
     text = str(err)
     assert "EVIL" not in text and "\x1b" not in text
-    err = fails(raw(doc(ranking=[{"key": "ZZ-\x1b[2J", "reason": "r"}], excluded=[])), "keys_mismatch")
+    err = fails(
+        raw(doc(ranking=[{"key": "ZZ-\x1b[2J", "reason": "r"}], excluded=[])), "keys_mismatch"
+    )
     assert "\x1b" not in str(err) and "ZZ-" not in str(err)
 
 
@@ -544,12 +551,13 @@ def test_the_validator_and_the_schema_agree_on_seeded_mutations() -> None:
     checked_ok = checked_bad = 0
     for _ in range(400):
         d = _mutate(rng, base)
+        structural = False
         try:
             parse(raw(d), marker="mk")
             ours = True
         except DocumentError as err:
             ours = False
-            structural = err.reason in ("output_invalid",)
+            structural = err.reason == "output_invalid"
         try:
             validate_against("rerank-output.json", d)
             schema_ok = True
