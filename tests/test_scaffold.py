@@ -10,6 +10,8 @@ import pytest
 
 from ticket_queue import gateway
 
+from .fakes import FakeBins
+
 ROOT = Path(__file__).parent.parent
 
 # The module map of docs/design.md (Modules); packages end in "/".
@@ -153,8 +155,9 @@ def test_wheel_maps_schemas_and_plugin_as_package_data() -> None:
     assert (ROOT / "plugin" / "skills" / "rank-tickets" / "SKILL.md").is_file()
 
 
-def test_fakebin_directory_exists(fakebin: Path) -> None:
-    assert fakebin.is_dir()
+def test_fakebin_directory_exists(fakebin: FakeBins) -> None:
+    assert fakebin.path.is_dir()
+    assert (fakebin.path / "ticketctl").is_file()
 
 
 @pytest.mark.live

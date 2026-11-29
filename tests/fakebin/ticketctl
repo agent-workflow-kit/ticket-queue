@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+# TICKET_QUEUE_FAKE_BINARY ticketctl
+"""Fake ticketctl for ticket-queue's tests (read commands only).
+
+Pinned to ticketctl v0.42.2 (tests/pinned/MANIFEST.json). It copies the real program's argv
+grammar, exit codes, ``--json`` envelope and printing rules (one line, sorted keys, ASCII) for
+``--version``, ``whoami``, ``get``, ``search`` and ``fields check``; every other real command
+exits 1 with an ``internal`` envelope so a stray write call fails loudly.
+
+State lives next to this script (the real child environment is scrubbed, so no variable can
+carry it): ``fake.json`` is the scenario the test wrote, ``invocations.jsonl`` the call log
+(argv, the whole environment, stdin when an argument is ``-``, cwd). ``tests/fakes.py`` owns both.
+
+Scenario keys (all optional): ``version``, ``sites``, ``account``, ``tickets``, ``aliases``,
+``key_errors``, ``reject_fields``, ``field_problems`` and ``responses``, a list of canned
+replies ``{"match": [argv tokens that must all be present], "exit", "stdout" (object or text),
+"stderr", "sleep", "flood_bytes", "ignore_term", "times"}`` used before any built-in handling.
+"""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import signal
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SCENARIO = os.path.join(HERE, "fake.json")
+LOG = os.path.join(HERE, "invocations.jsonl")
+KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*-[0-9]+$")
+STATUS_CATEGORIES = ("new", "indeterminate", "done")
+TICKET_FIELDS = (
+    "key,site,url,id,requested_key,type,title,description,description_adf,status,resolution,"
+    "assignee,reporter,priority,estimate,acceptance_criteria,labels,sprints,parent,epic,links,"
+    "blocked,due_date,created,updated,resolved,comments,attachments,fields,incomplete"
+).split(",")
+REAL_COMMANDS = (
+    "attachment-add attachment-download browse changelog comment comment-delete comment-edit "
+    "comments create export get resolution-backfill search sites transition transitions update "
+    "validate whoami fields link sprint sprints"
+).split()
+
+
+def load_scenario():
+    try:
+        with open(SCENARIO, encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return {}
+
+
+def log_call(argv):
+    entry = {"tool": "ticketctl", "argv": argv, "env": dict(os.environ), "cwd": os.getcwd(), "stdin": None}
+    if "-" in argv:
+        entry["stdin"] = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+    with open(LOG, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=True) + "\n")
+
+
+def emit(obj, code):
+    sys.stdout.write((obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=True, sort_keys=True)) + "\n")
+    sys.stdout.flush()
+    return code
+
+
+class Fail(Exception):
+    def __init__(self, exit_code, code, reason, message, details=None, site=None, key=None):
+        self.exit_code = exit_code
+        self.body = {
+            "code": code,
+            "message": message,
+            "reason": reason,
+            "retryable": False,
+            "retry_after_s": None,
+            "outcome_unknown": False,
+            "site": site,
+            "key": key,
+            "details": details,
+        }
+
+
+def usage(message, reason="invalid_argument"):
+    return Fail(2, "usage", reason, message)
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise usage(message)
+
+
+def add_globals(p, suppress):
+    d = argparse.SUPPRESS if suppress else None
+    p.add_argument("--json", action="store_true", default=d if suppress else False)
+    p.add_argument("--config", metavar="PATH", default=d)
+    p.add_argument("--site", metavar="NAME", default=d)
+    p.add_argument("--verbose", action="store_true", default=d if suppress else False)
+    p.add_argument("--quiet", action="store_true", default=d if suppress else False)
+    p.add_argument("--timeout", metavar="DURATION", default=d)
+
+
+def build_parser():
+    p = Parser(prog="ticketctl", add_help=True)
+    p.add_argument("--version", action="store_true")
+    add_globals(p, False)
+    sub = p.add_subparsers(dest="command", metavar="<command>", parser_class=Parser)
+    w = sub.add_parser("whoami")
+    add_globals(w, True)
+    w.add_argument("--refresh", action="store_true")
+    g = sub.add_parser("get")
+    add_globals(g, True)
+    g.add_argument("keys", nargs="+", metavar="KEY")
+    g.add_argument("--fields")
+    g.add_argument("--comments", type=int)
+    g.add_argument("--include-adf", action="store_true")
+    s = sub.add_parser("search")
+    add_globals(s, True)
+    for flag in ("project", "status", "status-category", "assignee", "sprint", "label", "parent",
+                 "type", "priority", "key", "not-status", "not-label", "not-parent", "not-type"):
+        s.add_argument("--" + flag, action="append", default=[])
+    s.add_argument("--query")
+    s.add_argument("--jql")
+    s.add_argument("--jql-file")
+    s.add_argument("--text")
+    s.add_argument("--text-file")
+    s.add_argument("--updated-since")
+    s.add_argument("--created-since")
+    s.add_argument("--order-by")
+    s.add_argument("--limit", type=int, default=50)
+    s.add_argument("--fields")
+    s.add_argument("--count", action="store_true")
+    s.add_argument("--cursor")
+    f = sub.add_parser("fields")
+    add_globals(f, True)
+    fs = f.add_subparsers(dest="fields_command", metavar="<fields-command>", parser_class=Parser)
+    fc = fs.add_parser("check")
+    add_globals(fc, True)
+    for other in REAL_COMMANDS:
+        if other not in ("whoami", "get", "search", "fields"):
+            o = sub.add_parser(other, add_help=False)
+            o.add_argument("rest", nargs=argparse.REMAINDER)
+    return p
+
+
+def pick_site(args, sc):
+    sites = sc.get("sites", ["main"])
+    if args.site is not None:
+        if args.site not in sites:
+            raise Fail(22, "invalid_request", "unknown_site", "unknown site: " + args.site)
+        return args.site
+    if len(sites) == 1:
+        return sites[0]
+    raise Fail(21, "ambiguous_site", None, "several sites are configured; pass --site",
+               details={"candidates": sites})
+
+
+def project(ticket, fields):
+    if not fields:
+        return dict(ticket)
+    keep = set(fields) | {"key", "site"}
+    return {k: v for k, v in ticket.items() if k in keep}
+
+
+def parse_fields(raw, sc):
+    if raw is None:
+        return None
+    names = [n for n in raw.split(",") if n]
+    for n in names:
+        if n not in TICKET_FIELDS:
+            raise Fail(22, "invalid_request", "unknown_field", "unknown field: " + n,
+                       details={"field": n})
+        if n in sc.get("reject_fields", []):
+            raise Fail(22, "invalid_request", "invalid_value", "field not allowed here: " + n,
+                       details={"field": n})
+    return names
+
+
+def cmd_whoami(args, sc):
+    site = pick_site(args, sc)
+    acct = sc.get("account", {"account_id": "acct-me", "display_name": "Me"})
+    return {"site": site, "account_id": acct["account_id"], "display_name": acct.get("display_name"),
+            "source": "provider" if args.refresh else "cache"}, 0
+
+
+def cmd_fields_check(args, sc):
+    return {"site": pick_site(args, sc), "problems": sc.get("field_problems", [])}, 0
+
+
+def resolve(key, sc, site):
+    alias = sc.get("aliases", {})
+    canon = alias.get(key, key)
+    for t in sc.get("tickets", []):
+        if t.get("key") == canon and t.get("site", site) == site:
+            t = dict(t)
+            t.setdefault("site", site)
+            if canon != key:
+                t["requested_key"] = key
+            return t
+    return None
+
+
+def cmd_get(args, sc):
+    site = pick_site(args, sc)
+    fields = parse_fields(args.fields, sc)
+    keys = []
+    for k in args.keys:
+        if not KEY_RE.match(k):
+            raise Fail(22, "invalid_request", "invalid_key", "invalid ticket key", key=None)
+        if k.upper() not in keys:
+            keys.append(k.upper())
+    if len(keys) > 50:
+        raise Fail(22, "invalid_request", "invalid_value", "at most 50 keys")
+    tickets, errors = [], []
+    for k in keys:
+        spec = sc.get("key_errors", {}).get(k)
+        t = None if spec else resolve(k, sc, site)
+        if spec:
+            errors.append((k, spec["exit"], spec["code"], spec.get("reason")))
+        elif t is None:
+            errors.append((k, 10, "not_found", None))
+        else:
+            tickets.append(project(t, fields))
+
+    def body(k, code, reason):
+        return {"code": code, "message": f"{k}: {code}", "reason": reason, "retryable": False,
+                "retry_after_s": None, "outcome_unknown": False, "site": site, "key": k,
+                "details": None}
+
+    per_key = [{"key": k, "error": body(k, code, reason)} for k, _, code, reason in errors]
+    if tickets:
+        return {"tickets": tickets, "errors": per_key}, 0
+    first = errors[0]
+    err = body(first[0], first[2], first[3])
+    if len(keys) > 1:
+        err["details"] = {"errors": per_key}
+    raise Fail(first[1], first[2], first[3], err["message"], details=err["details"], site=site, key=first[0])
+
+
+def cursor_encode(site, sha, token):
+    raw = json.dumps({"jql_sha256": sha, "page_token": token, "site": site, "v": 1},
+                     sort_keys=True, separators=(",", ":"))
+    return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+
+
+def cursor_decode(text, site, sha):
+    try:
+        doc = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
+        ok = doc["v"] == 1 and doc["site"] == site and doc["jql_sha256"] == sha
+        offset = int(doc["page_token"])
+    except Exception:
+        ok = False
+    if not ok or offset < 0:
+        raise Fail(22, "invalid_request", "cursor_invalid", "cursor_invalid")
+    return offset
+
+
+def matches(t, args, account):
+    def cat(t):
+        return (t.get("status") or {}).get("category")
+
+    if args.project and t["key"].split("-")[0] not in [p.upper() for p in args.project]:
+        return False
+    if args.status_category and cat(t) not in args.status_category:
+        return False
+    if args.status and (t.get("status") or {}).get("name") not in args.status:
+        return False
+    if args.label and not set(args.label) <= set(t.get("labels", [])):
+        return False
+    if args.type and (t.get("type") or {}).get("name") not in args.type:
+        return False
+    if args.key and t["key"] not in [k.upper() for k in args.key]:
+        return False
+    if args.assignee:
+        who = (t.get("assignee") or {}).get("account_id")
+        want = {account if a == "me" else a for a in args.assignee if a != "none"}
+        if not ((who is None and "none" in args.assignee) or who in want):
+            return False
+    if args.updated_since and re.match(r"^\d{4}-", args.updated_since):
+        if (t.get("updated") or "") < args.updated_since:
+            return False
+    return True
+
+
+def cmd_search(args, sc):
+    site = pick_site(args, sc)
+    raw = [args.jql, args.jql_file]
+    structured = any([args.project, args.status, args.status_category, args.assignee, args.sprint,
+                      args.label, args.parent, args.type, args.priority, args.key, args.text,
+                      args.text_file, args.updated_since, args.created_since])
+    if not (args.query or any(raw) or structured):
+        raise usage("search needs a query or a filter flag", "missing_option")
+    if any(raw) and (structured or args.query or args.order_by):
+        raise usage("a raw query stands alone", "invalid_combination")
+    for c in args.status_category:
+        if c not in STATUS_CATEGORIES:
+            raise usage("invalid --status-category: " + c)
+    if args.limit < 0 or args.limit > 500 or (args.limit == 0 and not args.count):
+        raise Fail(22, "invalid_request", "invalid_value", "--limit out of range")
+    fields = parse_fields(args.fields, sc)
+    account = sc.get("account", {"account_id": "acct-me"})["account_id"]
+    sha = hashlib.sha256(json.dumps([site, args.query, args.project, args.status_category,
+                                     args.label, args.assignee, args.key, args.type, args.status,
+                                     args.updated_since, args.order_by],
+                                    sort_keys=True).encode()).hexdigest()
+    offset = cursor_decode(args.cursor, site, sha) if args.cursor else 0
+    pool = [dict(t, site=t.get("site", site)) for t in sc.get("tickets", [])
+            if t.get("site", site) == site and matches(t, args, account)]
+    if args.order_by:
+        field, _, direction = args.order_by.partition(":")
+        pool.sort(key=lambda t: str(t.get(field) or ""), reverse=direction == "desc")
+    page = pool[offset: offset + args.limit]
+    more = offset + args.limit < len(pool)
+    out = {"tickets": [project(t, fields) for t in page], "truncated": more,
+           "next": cursor_encode(site, sha, str(offset + args.limit)) if more else None}
+    if args.count:
+        out["count"] = len(pool)
+    return out, 0
+
+
+def canned(argv, sc):
+    """The first scenario response whose match tokens are all in argv (and has uses left)."""
+    path = os.path.join(HERE, "responses-used.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            used = json.load(fh)
+    except FileNotFoundError:
+        used = {}
+    for i, rule in enumerate(sc.get("responses", [])):
+        if all(tok in argv for tok in rule.get("match", [])):
+            times = rule.get("times")
+            if times is not None and used.get(str(i), 0) >= times:
+                continue
+            used[str(i)] = used.get(str(i), 0) + 1
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(used, fh)
+            return rule
+    return None
+
+
+def play(rule):
+    if rule.get("ignore_term"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if rule.get("sleep"):
+        time.sleep(rule["sleep"])
+    flood = rule.get("flood_bytes", 0)
+    chunk = b"x" * 65536
+    while flood > 0:
+        sys.stdout.buffer.write(chunk[: min(flood, len(chunk))])
+        sys.stdout.buffer.flush()
+        flood -= len(chunk)
+    if rule.get("stderr"):
+        sys.stderr.write(rule["stderr"])
+        sys.stderr.flush()
+    if "stdout" in rule:
+        emit(rule["stdout"], rule.get("exit", 0))
+    return rule.get("exit", 0)
+
+
+def main(argv):
+    log_call(argv)
+    sc = load_scenario()
+    json_mode = "--json" in argv
+
+    def interrupted(*_):
+        sys.stderr.write("ticketctl: interrupted\n")
+        os._exit(130)
+
+    signal.signal(signal.SIGINT, interrupted)
+    rule = canned(argv, sc)
+    if rule is not None:
+        return play(rule)
+    try:
+        args = build_parser().parse_args(argv)
+        if args.version:
+            print("ticketctl " + sc.get("version", "0.42.2"))
+            return 0
+        if args.command is None:
+            raise usage("the following arguments are required: <command>")
+        if args.quiet and args.verbose:
+            raise usage("--verbose and --quiet are exclusive", "invalid_combination")
+        if args.command == "whoami":
+            out, code = cmd_whoami(args, sc)
+        elif args.command == "get":
+            out, code = cmd_get(args, sc)
+        elif args.command == "search":
+            out, code = cmd_search(args, sc)
+        elif args.command == "fields" and args.fields_command == "check":
+            out, code = cmd_fields_check(args, sc)
+        elif args.command == "fields":
+            raise usage("the following arguments are required: <fields-command>")
+        else:
+            raise Fail(1, "internal", None, "the fake ticketctl does not implement " + args.command)
+    except Fail as fail:
+        if json_mode:
+            emit({"error": fail.body}, fail.exit_code)
+        sys.stderr.write("ticketctl: error: %s [%s]: %s\n" % (fail.body["code"], fail.body["reason"], fail.body["message"]))
+        return fail.exit_code
+    if json_mode:
+        return emit(out, code)
+    sys.stdout.write(json.dumps(out, sort_keys=True, indent=2) + "\n")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

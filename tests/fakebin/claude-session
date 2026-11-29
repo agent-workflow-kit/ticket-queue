@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+# TICKET_QUEUE_FAKE_BINARY claude-session
+"""Fake claude-session for ticket-queue's tests.
+
+Pinned to claude-session v0.45.4 (tests/pinned/MANIFEST.json). It implements ``--version``,
+``start``, ``exec``, ``status``, ``list``, ``stop`` and ``forget`` with the real argv grammar
+(copied from ``start --help``), exit codes (outcome table: done 0, blocked and needs-input 13,
+exited-unreported 14, killed 15, timeout 16, failed 18, launch failure 12, unknown session 10,
+usage 2) and ``--json`` output shapes (one line; the error envelope is printed on stdout and the
+message on stderr). Any other command exits 1 with an ``internal`` envelope.
+
+State lives next to this script: ``fake.json`` (the scenario the test wrote), ``sessions.json``
+(the sessions this fake created) and ``invocations.jsonl`` (argv, the whole environment, stdin
+when an argument is ``-``, cwd). ``tests/fakes.py`` owns them.
+
+Scenario keys (all optional): ``version``, ``start_failure`` (``{end_reason, message, hint}``),
+``outcome`` (``done``, ``blocked``, ``needs-input``, ``failed``, ``timeout``, ``killed``,
+``exited-unreported``; default ``done``), ``artifact`` (``{name, path, sha256, size}``),
+``summary``, ``reason``, ``warnings``, ``sandbox_active`` and ``responses`` (canned replies
+``{"match", "exit", "stdout", "stderr", "sleep", "flood_bytes", "ignore_term", "times"}``).
+"""
+
+import argparse
+import base64
+import datetime
+import json
+import os
+import signal
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SCENARIO = os.path.join(HERE, "fake.json")
+LOG = os.path.join(HERE, "invocations.jsonl")
+SESSIONS = os.path.join(HERE, "sessions.json")
+ID_RE = "cs-"
+OUTCOMES = {  # outcome: (state, end_reason, exit code, report status)
+    "done": ("exited", "normal", 0, "done"),
+    "blocked": ("exited", "normal", 13, "blocked"),
+    "needs-input": ("exited", "normal", 13, "needs-input"),
+    "failed": ("exited", "normal", 18, "failed"),
+    "exited-unreported": ("exited-unreported", "no_report", 14, None),
+    "killed": ("killed", "stopped", 15, None),
+    "timeout": ("timeout", "timeout", 16, None),
+}
+
+
+def now(delta=0):
+    t = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=delta)
+    return t.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def load(path, default):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return default
+
+
+def save(path, value):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(value, fh)
+    os.replace(tmp, path)
+
+
+def log_call(argv):
+    entry = {"tool": "claude-session", "argv": argv, "env": dict(os.environ), "cwd": os.getcwd(), "stdin": None}
+    if "-" in argv:
+        entry["stdin"] = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+    with open(LOG, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=True) + "\n")
+
+
+def emit(obj, code):
+    sys.stdout.write((obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=True)) + "\n")
+    sys.stdout.flush()
+    return code
+
+
+class Fail(Exception):
+    def __init__(self, exit_code, body):
+        self.exit_code = exit_code
+        self.body = body
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Fail(2, {"code": "usage", "message": message})
+
+
+def add_globals(p):
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--config", metavar="PATH")
+    p.add_argument("--verbose", action="store_true")
+    p.add_argument("--quiet", action="store_true")
+    p.add_argument("--yes", action="store_true")
+
+
+def build_parser():
+    p = Parser(prog="claude-session")
+    p.add_argument("--version", action="store_true")
+    sub = p.add_subparsers(dest="command", metavar="<command>", parser_class=Parser)
+    st = sub.add_parser("start")
+    add_globals(st)
+    for flag in ("kind", "skill", "prompt-file", "input-file", "plugin-dir", "repo", "cwd", "timeout",
+                 "max-turns", "model", "permission-profile", "setting-sources", "outcome-file",
+                 "actor", "decision-id", "resume", "hook", "hook-timeout", "reset"):
+        st.add_argument("--" + flag)
+    st.add_argument("--mode", choices=["interactive", "headless"])
+    st.add_argument("--sandbox", choices=["required", "preferred", "off"])
+    st.add_argument("--label", action="append", default=[])
+    st.add_argument("--env-allow", action="append", default=[])
+    st.add_argument("--env-allowlist-only", action="append", default=[])
+    st.add_argument("--tools", nargs="+")
+    for flag in ("reads-third-party", "dry-run", "fork", "allow-tainted", "override-escalation"):
+        st.add_argument("--" + flag, action="store_true")
+    st.add_argument("--auto-exit", action=argparse.BooleanOptionalAction)
+    st.add_argument("--implicit-done", action=argparse.BooleanOptionalAction)
+    ex = sub.add_parser("exec")
+    add_globals(ex)
+    ex.add_argument("--session-id", required=True)
+    ex.add_argument("--run", type=int)
+    ex.add_argument("--outcome-file")
+    ex.add_argument("--dry-run", action="store_true")
+    s = sub.add_parser("status")
+    add_globals(s)
+    s.add_argument("--run", type=int)
+    s.add_argument("id")
+    ls = sub.add_parser("list")
+    add_globals(ls)
+    ls.add_argument("--kind")
+    ls.add_argument("--label", action="append", default=[])
+    ls.add_argument("--state")
+    ls.add_argument("--all", action="store_true")
+    sp = sub.add_parser("stop")
+    add_globals(sp)
+    sp.add_argument("--grace")
+    sp.add_argument("--dry-run", action="store_true")
+    sp.add_argument("id")
+    fg = sub.add_parser("forget")
+    add_globals(fg)
+    fg.add_argument("--dry-run", action="store_true")
+    fg.add_argument("ids", nargs="+", metavar="id")
+    for other in ("resume wait report kinds label transcript reconcile export cron verify-secret").split():
+        o = sub.add_parser(other, add_help=False)
+        o.add_argument("rest", nargs=argparse.REMAINDER)
+    return p
+
+
+def new_id(n):
+    return "cs-" + base64.b32encode(n.to_bytes(5, "big")).decode().lower()
+
+
+def find(sessions, ident):
+    hits = [s for s in sessions if s["csession_id"] == ident and not s.get("forgotten")]
+    if not hits:
+        raise Fail(10, {"code": "not_found", "message": "unknown session: " + ident})
+    return hits[0]
+
+
+def view(sc, s):
+    """The status/list common fields of a stored session."""
+    final = s["state"] not in ("starting",)
+    return {
+        "csession_id": s["csession_id"], "created_at": s["created_at"], "launch_kind": s["kind"],
+        "run_kind": s["kind"], "state": s["state"], "activity": None, "needs_input_reason": None,
+        "live": not final, "tainted": False, "tainted_at": None, "tainted_by_run": None,
+        "forked_from": None, "labels": s["labels"], "repo": None, "mode": s["mode"],
+        "current_run": 1, "pending": s["state"] == "starting",
+        "expires_at": s["expires_at"] if s["state"] == "starting" else None,
+        "updated_at": s["updated_at"],
+    }
+
+
+def outcome_doc(sc, s):
+    report = None
+    if s.get("report_status"):
+        art = sc.get("artifact")
+        report = {"status": s["report_status"], "implicit": False,
+                  "summary": sc.get("summary", "done"), "reason": sc.get("reason"),
+                  "artifact": art, "reported_at": s["updated_at"]}
+    return {
+        "csession_id": s["csession_id"], "run": 1, "forked_from": None, "claude_session_id": None,
+        "phase": "session", "outcome": s["outcome"], "end_reason": s["end_reason"],
+        "exit_code": s["exit_code"], "state": s["state"], "report": report,
+        "session_started_at": s["updated_at"], "cost_usd": 0.0, "num_turns": 1, "message": None,
+        "warnings": sc.get("warnings", []),
+    }
+
+
+def cmd_start(args, sc, sessions):
+    if sc.get("start_failure"):
+        f = sc["start_failure"]
+        raise Fail(12, {"code": "launch_failed", "message": f.get("message", "launch failed"),
+                        "csession_id": new_id(len(sessions) + 1), "run": 1,
+                        "end_reason": f.get("end_reason", "claude_not_found"),
+                        "hint": f.get("hint")})
+    if args.sandbox == "required" and sc.get("sandbox_active") is False:
+        raise Fail(12, {"code": "launch_failed", "message": "sandbox unavailable: bwrap not found",
+                        "csession_id": new_id(len(sessions) + 1), "run": 1,
+                        "end_reason": "sandbox_unavailable", "hint": None})
+    n = len(sessions) + 1
+    sid = new_id(n)
+    kind = args.kind or "implement"
+    sess = {
+        "csession_id": sid, "kind": kind, "mode": args.mode or "interactive", "created_at": now(),
+        "updated_at": now(), "expires_at": now(600), "state": "starting",
+        "labels": ["kind=" + kind] + args.label,
+    }
+    sessions.append(sess)
+    save(SESSIONS, sessions)
+    return {
+        "csession_id": sid, "csession_dir": os.path.join(HERE, "state", "sessions", sid),
+        "argv": [os.path.realpath(__file__), "exec", "--session-id", sid, "--run", "1"],
+        "run": 1, "forked_from": None, "expires_at": sess["expires_at"],
+        "required_env_names": sorted(set(args.env_allowlist_only + args.env_allow)),
+        "env_inherit": False, "warnings": sc.get("warnings", []),
+    }, 0
+
+
+def cmd_exec(args, sc, sessions):
+    s = find(sessions, args.session_id)
+    if s["state"] != "starting":
+        raise Fail(20, {"code": "refused", "message": "run already adopted", "reason": "already_adopted"})
+    name = sc.get("outcome", "done")
+    s["state"], s["end_reason"], s["exit_code"], s["report_status"] = OUTCOMES[name]
+    s["outcome"] = name
+    s["updated_at"] = now()
+    save(SESSIONS, sessions)
+    doc = outcome_doc(sc, s)
+    if args.outcome_file:
+        with open(args.outcome_file, "x", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+    return doc, s["exit_code"]
+
+
+def cmd_status(args, sc, sessions):
+    s = find(sessions, args.id)
+    doc = view(sc, s)
+    final = s["state"] != "starting"
+    run = {
+        "run": 1, "run_kind": s["kind"], "reads_third_party": False, "implicit_done": False,
+        "mode": s["mode"], "cwd": os.path.join(HERE, "state", "sessions", s["csession_id"], "work"),
+        "repo": None, "model": None, "skill": None, "has_prompt": False, "sandbox": "preferred",
+        "sandbox_active": sc.get("sandbox_active", True), "permission_profile": "readonly",
+        "decision_ids": [], "input_files": [], "pending": not final,
+        "expires_at": None if final else s["expires_at"],
+        "started_at": s["updated_at"] if final else None,
+        "session_started_at": s["updated_at"] if final else None,
+        "ended_at": s["updated_at"] if final else None, "state": s["state"],
+        "phase": "session" if final else "launch", "message": None, "stop_requested_at": None,
+        "warnings": sc.get("warnings", []), "state_since": s["updated_at"], "wrapper_pid": None,
+        "wrapper_alive": False, "child_pid": None, "child_alive": False, "backstop_used": False,
+        "report": None, "outcome": s.get("outcome"), "end_reason": s.get("end_reason"),
+        "session_end_reason": None, "exit_code": s.get("exit_code"), "result_path": None,
+        "cost_usd": None, "num_turns": None, "is_error": None,
+    }
+    if final:
+        run["report"] = outcome_doc(sc, s)["report"]
+    doc.update({
+        "csession_dir": os.path.join(HERE, "state", "sessions", s["csession_id"]),
+        "claude_session_id": None, "claude_session_ids": [], "run": run, "runs": 1,
+        "recent_events": [], "warnings": [],
+    })
+    return doc, 0
+
+
+def cmd_list(args, sc, sessions):
+    out = []
+    for s in sessions:
+        if s.get("forgotten"):
+            continue
+        if args.kind and s["kind"] != args.kind:
+            continue
+        if any(label not in s["labels"] for label in args.label):
+            continue
+        row = view(sc, s)
+        row.update({"phase": "session" if s["state"] != "starting" else "launch",
+                    "last_outcome": s.get("outcome"), "last_end_reason": s.get("end_reason"),
+                    "exit_code": s.get("exit_code"), "report_status": s.get("report_status")})
+        out.append(row)
+    out.sort(key=lambda r: r["created_at"], reverse=True)
+    return {"sessions": out}, 0
+
+
+def cmd_stop(args, sc, sessions):
+    s = find(sessions, args.id)
+    already = s["state"] != "starting"
+    if not already and not args.dry_run:
+        s["state"], s["end_reason"], s["exit_code"], s["report_status"] = OUTCOMES["killed"]
+        s["outcome"] = "killed"
+        s["updated_at"] = now()
+        save(SESSIONS, sessions)
+    return {
+        "csession_id": s["csession_id"], "run": 1, "already_final": already, "canceled": False,
+        "dry_run": bool(args.dry_run), "ended": True, "run_exit_code": s.get("exit_code"),
+        "signals": [], "state": s["state"], "outcome": s.get("outcome"),
+        "end_reason": s.get("end_reason"), "recorded_by_stop": not already,
+    }, 0
+
+
+def cmd_forget(args, sc, sessions):
+    done, skipped = [], []
+    for ident in args.ids:
+        s = find(sessions, ident)
+        if s["state"] == "starting":
+            skipped.append({"csession_id": ident, "reason": "live"})
+            continue
+        if not args.dry_run:
+            s["forgotten"] = True
+        done.append({"csession_id": ident, "forgotten_at": now(), "delete_after": now(86400 * 30)})
+    save(SESSIONS, sessions)
+    return {"dry_run": bool(args.dry_run), "forgotten": done, "skipped": skipped}, 0
+
+
+def canned(argv, sc):
+    path = os.path.join(HERE, "responses-used.json")
+    used = load(path, {})
+    for i, rule in enumerate(sc.get("responses", [])):
+        if all(tok in argv for tok in rule.get("match", [])):
+            times = rule.get("times")
+            if times is not None and used.get(str(i), 0) >= times:
+                continue
+            used[str(i)] = used.get(str(i), 0) + 1
+            save(path, used)
+            return rule
+    return None
+
+
+def play(rule):
+    if rule.get("ignore_term"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if rule.get("sleep"):
+        time.sleep(rule["sleep"])
+    flood = rule.get("flood_bytes", 0)
+    while flood > 0:
+        sys.stdout.buffer.write(b"x" * min(flood, 65536))
+        sys.stdout.buffer.flush()
+        flood -= 65536
+    if rule.get("stderr"):
+        sys.stderr.write(rule["stderr"])
+    if "stdout" in rule:
+        emit(rule["stdout"], rule.get("exit", 0))
+    return rule.get("exit", 0)
+
+
+def main(argv):
+    log_call(argv)
+    sc = load(SCENARIO, {})
+    rule = canned(argv, sc)
+    if rule is not None:
+        return play(rule)
+    sessions = load(SESSIONS, [])
+    json_mode = "--json" in argv
+    try:
+        args = build_parser().parse_args(argv)
+        if args.version:
+            print("claude-session " + sc.get("version", "0.45.4"))
+            return 0
+        if args.command is None:
+            raise Fail(2, {"code": "usage", "message": "the following arguments are required: <command>"})
+        handler = {"start": cmd_start, "exec": cmd_exec, "status": cmd_status, "list": cmd_list,
+                   "stop": cmd_stop, "forget": cmd_forget}.get(args.command)
+        if handler is None:
+            raise Fail(1, {"code": "internal", "message": "the fake claude-session does not implement " + args.command})
+        out, code = handler(args, sc, sessions)
+    except Fail as fail:
+        sys.stderr.write("claude-session: error: %s\n" % fail.body["message"])
+        if json_mode:
+            emit({"error": fail.body}, fail.exit_code)
+        return fail.exit_code
+    return emit(out, code) if json_mode else emit(json.dumps(out, indent=2), code)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
