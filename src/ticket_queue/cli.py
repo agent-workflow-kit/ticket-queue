@@ -6,8 +6,9 @@ implemented by later issues; each is a handler in ``HANDLERS`` that takes a ``Co
 an ``Outcome`` or raises ``TqError``. Until its owner lands, a command's handler exits 12
 ``not_implemented``.
 
-Structural checks only live here (required groups, integer bounds, flag combinations). Identifier
-grammars (keys, sites, boards, labels, holders, actors, durations) are TODO(#7).
+Structural checks live here (required groups, integer bounds, flag combinations). Identifier and
+duration grammars are ``grammars.py`` functions used as argparse ``type=`` functions, so a bad
+value exits 2 ``invalid_argument`` before any handler runs (the actor grammar is in ``identity``).
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
-from . import __version__, identity
+from . import __version__, grammars, identity, render
 from .config import Config, load_config
 from .exitcodes import (
     EXIT_NO_CANDIDATE,
@@ -32,7 +33,6 @@ from .exitcodes import (
     EXIT_SIGTERM,
     TqError,
     envelope,
-    mark_unsafe,
     safe_message,
 )
 
@@ -107,13 +107,26 @@ def _int_range(low: int, high: int | None, what: str) -> Callable[[str], int]:
     return parse
 
 
-def _nonempty(what: str) -> Callable[[str], str]:
+def _grammar(check: Callable[[str, str], str], what: str) -> Callable[[str], str]:
+    """A ``grammars`` function as a ``type=`` function; it raises ``TqError`` (exit 2) itself."""
+
     def parse(raw: str) -> str:
-        if raw == "":
-            raise argparse.ArgumentTypeError(f"{what} must not be empty")
-        return raw
+        return check(raw, what)
 
     return parse
+
+
+_SITE = _grammar(grammars.site_name, "--site")
+_BOARD = _grammar(grammars.board_name, "--board")
+_HOLDER = _grammar(grammars.holder, "--holder")
+_LABEL = _grammar(grammars.label, "--label")
+_DECISION_ID = _grammar(grammars.decision_id, "--decision-id")
+_TICKET = _grammar(grammars.ticket_arg, "a ticket")
+_TTL = _grammar(grammars.ttl, "--ttl")
+_EXPIRES = _grammar(grammars.duration_flag, "--expires")
+_FOR = _grammar(grammars.duration_flag, "--for")
+_CRON_INTERVAL = _grammar(grammars.cron_interval, "--interval")
+_BROWSE_INTERVAL = _grammar(grammars.interval_flag, "--interval")
 
 
 def _add_globals(p: argparse.ArgumentParser, suffix: str) -> None:
@@ -125,7 +138,9 @@ def _add_globals(p: argparse.ArgumentParser, suffix: str) -> None:
     s = suffix
     p.add_argument("--json", dest=f"json{s}", action="store_true", help="machine-readable JSON")
     p.add_argument("--config", dest=f"config{s}", metavar="PATH", help="config file")
-    p.add_argument("--site", dest=f"site{s}", metavar="NAME", help="select a ticketctl site")
+    p.add_argument(
+        "--site", dest=f"site{s}", metavar="NAME", type=_SITE, help="select a ticketctl site"
+    )
     p.add_argument("--verbose", dest=f"verbose{s}", action="store_true", help="more detail")
     p.add_argument("--quiet", dest=f"quiet{s}", action="store_true", help="no output on success")
     p.add_argument("--yes", dest=f"yes{s}", action="store_true", help="accepted and ignored")
@@ -136,6 +151,7 @@ def _add_globals(p: argparse.ArgumentParser, suffix: str) -> None:
         action="append",
         default=[],
         metavar="ID",
+        type=_DECISION_ID,
         help="decision id, repeatable",
     )
     p.add_argument(
@@ -144,7 +160,7 @@ def _add_globals(p: argparse.ArgumentParser, suffix: str) -> None:
 
 
 def _add_board(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--board", metavar="B", help="one board")
+    p.add_argument("--board", metavar="B", type=_BOARD, help="one board")
 
 
 def _add_query(p: argparse.ArgumentParser) -> None:
@@ -155,13 +171,15 @@ def _add_query(p: argparse.ArgumentParser) -> None:
 
 
 def _add_claim_options(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--holder", metavar="H", type=_nonempty("--holder"), help="claim holder")
-    p.add_argument("--ttl", metavar="D", help="claim time to live")
-    p.add_argument("--label", action="append", default=[], metavar="k=v", help="claim label")
+    p.add_argument("--holder", metavar="H", type=_HOLDER, help="claim holder")
+    p.add_argument("--ttl", metavar="D", type=_TTL, help="claim time to live")
+    p.add_argument(
+        "--label", action="append", default=[], metavar="k=v", type=_LABEL, help="claim label"
+    )
 
 
 def _key(p: argparse.ArgumentParser) -> None:
-    p.add_argument("key", metavar="KEY", help="KEY or <site>:KEY")  # TODO(#7): key grammar
+    p.add_argument("key", metavar="KEY", type=_TICKET, help="KEY or <site>:KEY")
 
 
 def _args_refresh(p: argparse.ArgumentParser) -> None:
@@ -202,20 +220,22 @@ def _args_claim(p: argparse.ArgumentParser) -> None:
 def _args_release(p: argparse.ArgumentParser) -> None:
     _key(p)
     p.add_argument("--failed", action="store_true", help="count a failure")
-    p.add_argument("--holder", metavar="H", type=_nonempty("--holder"), help="claim holder")
+    p.add_argument("--holder", metavar="H", type=_HOLDER, help="claim holder")
     p.add_argument("--force", action="store_true", help="human only: override the holder")
 
 
 def _args_claims(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--holder", metavar="H", type=_nonempty("--holder"), help="claim holder")
-    p.add_argument("--label", action="append", default=[], metavar="k=v", help="claim label")
+    p.add_argument("--holder", metavar="H", type=_HOLDER, help="claim holder")
+    p.add_argument(
+        "--label", action="append", default=[], metavar="k=v", type=_LABEL, help="claim label"
+    )
     _add_board(p)
 
 
 def _args_pin(p: argparse.ArgumentParser) -> None:
     _key(p)
     p.add_argument("--top", action="store_true", help="put it first")
-    p.add_argument("--expires", metavar="D", help="expire after a duration")
+    p.add_argument("--expires", metavar="D", type=_EXPIRES, help="expire after a duration")
 
 
 def _args_move(p: argparse.ArgumentParser) -> None:
@@ -223,14 +243,14 @@ def _args_move(p: argparse.ArgumentParser) -> None:
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--to", type=_int_range(1, None, "--to"), metavar="N", help="1-based position")
     g.add_argument("--top", action="store_true", help="first")
-    g.add_argument("--before", metavar="KEY", help="before a pinned ticket")
-    g.add_argument("--after", metavar="KEY", help="after a pinned ticket")
+    g.add_argument("--before", metavar="KEY", type=_TICKET, help="before a pinned ticket")
+    g.add_argument("--after", metavar="KEY", type=_TICKET, help="after a pinned ticket")
 
 
 def _args_skip(p: argparse.ArgumentParser) -> None:
     _key(p)
     g = p.add_mutually_exclusive_group()
-    g.add_argument("--for", dest="for_", metavar="D", help="skip for a duration")
+    g.add_argument("--for", dest="for_", metavar="D", type=_FOR, help="skip for a duration")
     g.add_argument("--until", metavar="T", help="skip until an RFC 3339 instant")
     p.add_argument("--reason-file", metavar="F", help="reason text from a file, or - for stdin")
 
@@ -244,7 +264,7 @@ def _args_validate(p: argparse.ArgumentParser) -> None:
 
 
 def _args_cron(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--interval", metavar="D", help="schedule interval")
+    p.add_argument("--interval", metavar="D", type=_CRON_INTERVAL, help="schedule interval")
 
 
 def _args_export(p: argparse.ArgumentParser) -> None:
@@ -255,9 +275,10 @@ def _args_export(p: argparse.ArgumentParser) -> None:
 
 
 def _args_browse(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--focus", metavar="KEY", help="focus a ticket")
+    p.add_argument("--focus", metavar="KEY", type=_TICKET, help="focus a ticket")
     _add_board(p)
-    p.add_argument("--interval", metavar="D", help="refresh interval")
+    # TODO(#39): the bounds of browse.refresh_interval are checked together with the config.
+    p.add_argument("--interval", metavar="D", type=_BROWSE_INTERVAL, help="refresh interval")
     p.add_argument("--result-file", metavar="PATH", help="write the result here")
 
 
@@ -435,6 +456,8 @@ def _check_flags(key: str, flags: dict[str, Any], args: argparse.Namespace) -> N
         ):
             if given:
                 raise _usage(f"{opt} needs --claim", "claim_required")
+    if key == "claim" or (key == "next" and args.claim):
+        grammars.check_labels(args.label)
     if key == "move":
         for anchor in (args.before, args.after):
             if anchor is not None and _same_ticket(args.key, anchor, flags["site"]):
@@ -562,12 +585,11 @@ def _dumps(data: Any) -> str:
 
 
 def _marked_lines(text: str) -> str:
-    """``mark_unsafe`` per line, so the newlines of a multi-line text survive."""
-    return "\n".join(mark_unsafe(line) for line in text.split("\n"))
+    """The shared sanitizer for multi-line text: the newlines survive, the rest is marked."""
+    return render.sanitize_text(text)
 
 
 def _error_writes(err: TqError, *, as_json: bool) -> _Writes:
-    # TODO(#7): the stderr line goes through the shared sanitizer.
     writes: _Writes = [("err", f"{PROG}: error: {safe_message(err.message)}\n")]
     if as_json:
         writes.append(("out", _dumps(envelope(err))))
@@ -581,9 +603,9 @@ def _outcome_writes(ctx: Context, outcome: Outcome) -> _Writes:
         if ctx.json and outcome.data is not None:
             writes.append(("out", _dumps(outcome.data)))
         elif not ctx.json and outcome.text:
-            writes.append(("out", outcome.text))  # TODO(#7): text carrying ticket text is sanitized
+            writes.append(("out", outcome.text))  # a handler sanitizes ticket text (render.py)
     if not ctx.quiet:
-        writes.extend(("err", f"{mark_unsafe(note)}\n") for note in outcome.notes)
+        writes.extend(("err", f"{render.sanitize_line(note)}\n") for note in outcome.notes)
     return writes
 
 
