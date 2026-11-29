@@ -389,7 +389,6 @@ def test_json_after_double_dash_is_not_the_flag(capsys: pytest.CaptureFixture[st
 
 
 def test_hostile_argv_never_reaches_a_terminal_raw(capsys: pytest.CaptureFixture[str]) -> None:
-    # TODO(#7): swap the local marker function for the shared sanitizer.
     evil = "\x1b[31m\x07evil‮"
     code, out, err = run_main([evil, "--json"], capsys)
     assert code == 2
