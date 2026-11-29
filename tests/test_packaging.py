@@ -16,7 +16,13 @@ import pytest
 
 from tests.helpers import ROOT
 from ticket_queue import gateway
-from ticket_queue.plugin_check import DEFAULT_SKILL, check_plugin_dir, read_marker
+from ticket_queue.config import validate_config
+from ticket_queue.plugin_check import (
+    DEFAULT_SKILL,
+    check_launch_dir,
+    check_plugin_dir,
+    read_marker,
+)
 
 # Captured at import, before the autouse fixture points HOME at a scratch directory.
 _UV_CACHE = os.environ.get("UV_CACHE_DIR") or str(
@@ -35,7 +41,7 @@ EXPECTED = (
 
 
 @pytest.fixture(scope="module")
-def installed(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def wheel(tmp_path_factory: pytest.TempPathFactory) -> Path:
     uv = shutil.which("uv")
     if uv is None:
         pytest.skip("uv is not installed; the wheel cannot be built here")
@@ -54,11 +60,34 @@ def installed(tmp_path_factory: pytest.TempPathFactory) -> Path:
         if done.returncode == 0:
             break
     assert done.returncode == 0, "the wheel did not build"
-    wheel = next(out.glob("ticket_queue-*.whl"))
-    target = out / "site"
+    return next(out.glob("ticket_queue-*.whl"))
+
+
+@pytest.fixture(scope="module")
+def installed(wheel: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    target = tmp_path_factory.mktemp("site")
     with zipfile.ZipFile(wheel) as zf:
         zf.extractall(target)
     return target / "ticket_queue" / "plugin"
+
+
+def test_a_wheel_unpacked_under_umask_002_passes_the_launch_check(
+    wheel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # No chmod: dirs 775 and files 664, as an installed wheel under a group-writable umask.
+    old = os.umask(0o002)
+    try:
+        with zipfile.ZipFile(wheel) as zf:
+            zf.extractall(tmp_path)
+    finally:
+        os.umask(old)
+    plugin = tmp_path / "ticket_queue" / "plugin"
+    assert (plugin / "CLAUDE.md").stat().st_mode & 0o020
+    monkeypatch.setattr("ticket_queue.plugin_check.bundled_plugin_dir", lambda: plugin)
+    rerank = validate_config(
+        {"boards": {"main": {"source": {"query": "q"}, "site": "s"}}, "rerank": {}}
+    ).rerank
+    assert check_launch_dir(rerank) == plugin
 
 
 @pytest.mark.parametrize("name", EXPECTED)
@@ -67,9 +96,8 @@ def test_the_wheel_contains_the_plugin_file(installed: Path, name: str) -> None:
 
 
 def test_the_installed_plugin_passes_the_structural_check(installed: Path) -> None:
-    for p in [installed, *installed.rglob("*")]:
-        p.chmod(0o700 if p.is_dir() else 0o600)  # an unzip's modes follow the umask
-    assert check_plugin_dir(installed, DEFAULT_SKILL, custom=True) == []
+    # No chmod: an unzip's modes follow the umask, and the bundled rule is world-writable only.
+    assert check_plugin_dir(installed, DEFAULT_SKILL, custom=True, world_only=True) == []
 
 
 def test_the_installed_files_equal_the_source(installed: Path) -> None:

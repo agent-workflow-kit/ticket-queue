@@ -183,13 +183,29 @@ def test_the_launch_check_accepts_a_private_bundled_copy(
     assert check_launch_dir(rerank()) == plugin
 
 
-def test_the_launch_check_applies_the_mode_rule_to_the_bundled_dir(
+def test_the_launch_check_accepts_a_group_writable_bundled_dir(
+    monkeypatch: pytest.MonkeyPatch, plugin: Path
+) -> None:
+    # An install under umask 002 (dirs 775, files 664) must launch.
+    monkeypatch.setattr("ticket_queue.plugin_check.bundled_plugin_dir", lambda: plugin)
+    for p in [plugin, *plugin.rglob("*")]:
+        p.chmod(0o775 if p.is_dir() else 0o664)
+    assert check_launch_dir(rerank()) == plugin
+
+
+def test_the_launch_check_refuses_a_world_writable_bundled_file(
     monkeypatch: pytest.MonkeyPatch, plugin: Path
 ) -> None:
     monkeypatch.setattr("ticket_queue.plugin_check.bundled_plugin_dir", lambda: plugin)
+    (plugin / "skills" / "rank-tickets" / "SKILL.md").chmod(0o666)
+    with pytest.raises(LaunchFailed, match="writable by others"):
+        check_launch_dir(rerank())
+
+
+def test_the_launch_check_refuses_a_group_writable_custom_file(plugin: Path) -> None:
     (plugin / "skills" / "rank-tickets" / "SKILL.md").chmod(0o664)
     with pytest.raises(LaunchFailed, match="writable by group or others"):
-        check_launch_dir(rerank())
+        check_launch_dir(rerank(plugin_dir=str(plugin)))
 
 
 def test_the_launch_check_applies_the_mode_rule_to_a_custom_dir(plugin: Path) -> None:

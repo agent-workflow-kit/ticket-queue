@@ -37,7 +37,15 @@ def rules(kind: str) -> list[str]:
 
 def bash_rule_matches(rule: str, command: str) -> bool:
     """``Bash(<pattern>)``: ``*`` is any text, ``:*`` at the very end is a trailing ``*``; the
-    whole command text must match; a trailing `` *`` also matches the bare command."""
+    whole command text must match; a trailing `` *`` also matches the bare command.
+
+    Divergences from the real engine, so a row only proves what this model can show: the model
+    matches the whole string (``*`` as ``.*``, DOTALL) as ONE command. Claude Code splits a
+    compound command on ``&&``, ``||``, ``;``, ``|``, ``|&``, ``&`` and newlines and matches each
+    part, and it strips wrappers first (``timeout``, ``time``, ``nice``, ``nohup``, ``stdbuf``,
+    ``command``, ``builtin``, ``noglob``, a bare ``xargs``). So the rows below are single simple
+    commands; none relies on a newline or heredoc making a "denied" verdict. Quote splitting
+    in the command text (``--summary-fi""le``) is not modelled either (see interface.md)."""
     assert rule.startswith("Bash(") and rule.endswith(")")
     pattern = rule[5:-1]
     if pattern.endswith(":*"):
@@ -237,7 +245,8 @@ def test_the_skill_treats_ticket_text_as_data_and_changes_no_permission() -> Non
 def test_the_skill_tells_the_agent_not_to_run_or_fetch_anything() -> None:
     _, body = skill_parts()
     lowered = body.lower()
-    assert "never use bash" in lowered or "do not use bash" in lowered
+    assert "read, write and skill" in lowered
+    assert "apart from the one closing command the prompt file names" in lowered
     assert "network" in lowered
 
 

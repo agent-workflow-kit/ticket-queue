@@ -5,6 +5,10 @@
 # directory, and `claude-session report`, come from the rules claude-session generates for every
 # run; nothing else is allowed, and an isolated run uses `dontAsk`, so the rest is refused.
 # A deny rule beats an allow rule, so none of these may match `claude-session report` as a whole.
+# The Bash denials below are defense in depth on the command text, not a network barrier:
+# `python -c`, sockets, /dev/tcp and quote splitting (`--summary-fi""le`) are not matched. The
+# boundary is dontAsk with no Bash allow beyond `report`, the sandbox, and claude-session's own
+# check that a report path lies inside CSESSION_DIR.
 permissions:
   allow:
     - "Skill(ticket-queue:rank-tickets)"
@@ -28,13 +32,15 @@ permissions:
     - "Bash(ticket-queue:*)"
     - "Bash(forgectl:*)"
     # The file forms of `report` could move a file's content into the report. `*` matches any
-    # text, so every order of the flags and the `--flag=value` form are caught; the leading `*`
-    # catches an absolute path of claude-session.
+    # text, so most orders of the flags and the `--flag=value` form are caught; the leading `*`
+    # catches an absolute path of claude-session. Best effort on command text only: the real
+    # boundary is claude-session's in-session-directory check of report paths.
     - "Bash(claude-session report*--summary-file*)"
     - "Bash(claude-session report*--reason-file*)"
     - "Bash(*claude-session report*--summary-file*)"
     - "Bash(*claude-session report*--reason-file*)"
-    # ticket-queue's own config and state (the sandbox and `blockReadsOutsideWorkingDirectories`
+    # ticket-queue's own config and state, default locations only (an XDG_* override moves them out
+    # of reach of these rules: defense in depth; the sandbox and `blockReadsOutsideWorkingDirectories`
     # are the real boundary; claude-session already denies ~/.config and ~/.local/state).
     - "Read(/${HOME}/.config/ticket-queue/**)"
     - "Read(/${HOME}/.local/state/ticket-queue/**)"

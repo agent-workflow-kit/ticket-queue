@@ -13,4 +13,4 @@ Rank the candidate tickets of one board and write the result as `ranking.json`.
 4. Rank the candidates against the board's goals, its prioritized epics and the deterministic scores. Every candidate key must appear exactly once, in `ranking` (best first) or in `excluded`. Invent no key. Keep each `reason` to 200 characters or fewer.
 5. Write `ranking.json` with the Write tool into the session's artifacts directory. It must match the schema in the prompt file exactly: `schema_version` 1, `run_id` copied from the prompt, `ranking`, optionally `excluded`, and `skill_marker`.
 6. Set `skill_marker` by reading `references/marker.md` of this skill with the Read tool and copying its single line unchanged, without the trailing newline.
-7. Write no other file. Do not use Bash, the network or any other tool for this task; the prompt file says how the run is closed.
+7. Write no other file. Use no tool except Read, Write and Skill, apart from the one closing command the prompt file names, and no network.

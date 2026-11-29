@@ -108,6 +108,8 @@ Still to verify (conservative defaults in place):
 - That `Skill(ticket-queue:rank-tickets)` alone in `allow` still lets the plugin's skill load in a `rank` session, and that the skill's front matter (`name`, `description` only) gives it no tools of its own.
 - That a missing or hidden issue is a `not_found` and a `forbidden` is a site-level error on a real site (read from ticketctl's source; `get` returns the ticket only and cannot show pool membership).
 - That claude-session accepts `--label rerank_until=<unix seconds>` and filters `list --kind rank --label owner=ticket-queue`, and that its context line carries the input path relative to the session directory.
+- That the skill's Read of `references/marker.md` (in the plugin directory, outside the session directory) works under `dontAsk` with `blockReadsOutsideWorkingDirectories` and only `Skill(...)` allowed; if it is refused, every run ends `marker_mismatch`.
+- That Claude Code's read-only Bash commands (`cat`, `ls`, `grep`, `find`, `head`, `tail`, `stat`, read-only `git`), which run in every mode, are confined to the working directories by `blockReadsOutsideWorkingDirectories`, the Read deny rules and the sandbox in a `rank` session.
 - macOS.
 - That a changed `SKILL.md` or plugin content changes the input hash (the hash includes the plugin directory hash by design; the live test asserts it).
 

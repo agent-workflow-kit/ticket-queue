@@ -2,18 +2,20 @@
 
 The bundled plugin and a custom ``rerank.plugin_dir`` follow one contract: the four sandbox
 placeholders (``.claude/`` holding only ``.gitkeep``, ``.mcp.json`` equal to ``{}``, empty
-``CLAUDE.md`` and ``CLAUDE.local.md``), no ``hooks/`` or ``agents/`` directory, a ``plugin.json``
-without ``hooks``, ``mcpServers`` or ``commands``, and ``skills/<skill name>/SKILL.md``. A custom
-directory must also be owned by the user or root with nothing writable by group or others.
+``CLAUDE.md`` and ``CLAUDE.local.md``), no ``hooks``, ``agents`` or ``commands`` entry, a
+``plugin.json`` without ``hooks``, ``mcpServers`` or ``commands``, and
+``skills/<skill name>/SKILL.md``. A custom directory must also be owned by the user or root with
+nothing writable by group or others.
 Nothing is followed through a link. Each check returns a list of problems (empty means good).
 
 The hash walker's limits (500 files and 4 MiB in total) are checked here too; the launch checks
 them again.
 
-The launch-time half lives here as well (issue #37): ``check_launch_dir`` applies the ownership and
-mode rule to the bundled directory too, ``plugin_dir_hash`` is the hash walker (it enforces the
-limits on the bytes it reads), ``read_marker`` and ``effective_marker`` give the marker. Each
-raises ``LaunchFailed``, which the re-rank runner reports as ``launch_failed`` (TODO(#33)).
+The launch-time half lives here as well (issue #37): ``check_launch_dir`` applies the ownership
+rule and a not-world-writable rule to the bundled directory too, ``plugin_dir_hash`` is the hash
+walker (it enforces the limits on the bytes it reads), ``read_marker`` and ``effective_marker``
+give the marker. Each raises ``LaunchFailed``, which the re-rank runner reports as
+``launch_failed`` (TODO(#33)).
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ MAX_FILES = 500  # the hash walker's limits (interface.md, Slot contract)
 MAX_BYTES = 4 * 1024 * 1024
 SMALL_CAP = 64 * 1024
 FORBIDDEN_MANIFEST_KEYS = ("hooks", "mcpServers", "commands")
-FORBIDDEN_DIRS = ("hooks", "agents")
+FORBIDDEN_DIRS = ("hooks", "agents", "commands")
 
 
 def bundled_plugin_dir() -> Path:
@@ -73,7 +75,7 @@ def _read(path: Path) -> str | None:
         return None
 
 
-def _walk(root: Path, *, custom: bool) -> list[str]:
+def _walk(root: Path, *, custom: bool, world_only: bool = False) -> list[str]:
     """Links, special files, ownership, mode and the walker's limits over the tree, bounded."""
     problems: list[str] = []
     euid = os.geteuid()
@@ -94,7 +96,9 @@ def _walk(root: Path, *, custom: bool) -> list[str]:
         else:
             if custom and st.st_uid not in (euid, 0):
                 problems.append(f"{rel} is owned by another user")
-            if custom and st.st_mode & 0o022:
+            if custom and world_only and st.st_mode & 0o002:
+                problems.append(f"{rel} is writable by others")
+            elif custom and not world_only and st.st_mode & 0o022:
                 problems.append(f"{rel} is writable by group or others")
             if stat.S_ISREG(st.st_mode):
                 files += 1
@@ -186,8 +190,15 @@ def _check_skill(root: Path, skill: str) -> list[str]:
     return []
 
 
-def check_plugin_dir(path: Path, skill: str, *, custom: bool) -> list[str]:
-    """The problems of the plugin directory ``path`` for the skill ``skill``; none is a pass."""
+def check_plugin_dir(
+    path: Path, skill: str, *, custom: bool, world_only: bool = False
+) -> list[str]:
+    """The problems of the plugin directory ``path`` for the skill ``skill``; none is a pass.
+
+    ``custom`` adds the owner and mode rule (group or others may not write); with ``world_only``
+    the mode rule is relaxed to "not world-writable" (the bundled directory: an installed wheel
+    follows the installer's umask, so group-writable is normal there).
+    """
     st = _lstat(path)
     if st is None:
         return [f"the plugin directory {_shown(path)} does not exist"]
@@ -196,10 +207,10 @@ def check_plugin_dir(path: Path, skill: str, *, custom: bool) -> list[str]:
         return [f"the plugin directory {_shown(path)} is a symbolic link (refused)"]
     if not stat.S_ISDIR(st.st_mode):
         return [f"the plugin directory {_shown(path)} is not a directory"]
-    problems = _walk(path, custom=custom)
+    problems = _walk(path, custom=custom, world_only=world_only)
     for name in FORBIDDEN_DIRS:
         if _lstat(path / name) is not None:
-            problems.append(f"the plugin must not have a {name}/ directory")
+            problems.append(f"the plugin must have no {name} entry")
     problems += _check_dot_claude(path)
     problems += _check_mcp(path)
     problems += _check_instructions(path, "CLAUDE.md")
@@ -285,11 +296,15 @@ def effective_marker(rerank: Rerank) -> str | None:
 def check_launch_dir(rerank: Rerank) -> Path:
     """The plugin directory of a run after the full structural, ownership and mode checks.
 
-    Unlike ``validate``, the bundled directory is held to the owner and mode rule too (owned by
-    the user or root, nothing writable by group or others), as a custom one is.
+    Unlike ``validate``, the bundled directory is held to the owner rule and a relaxed mode rule
+    (owned by the user or root, nothing world-writable; an installed wheel follows the installer's
+    umask, so group-writable is normal). A custom directory must have nothing writable by group
+    or others.
     """
     path = Path(rerank.plugin_dir) if rerank.plugin_dir is not None else bundled_plugin_dir()
-    problems = check_plugin_dir(path, rerank.skill, custom=True)
+    problems = check_plugin_dir(
+        path, rerank.skill, custom=True, world_only=rerank.plugin_dir is None
+    )
     if problems:
         extra = f" (and {len(problems) - 1} more)" if len(problems) > 1 else ""
         raise LaunchFailed(problems[0] + extra)
