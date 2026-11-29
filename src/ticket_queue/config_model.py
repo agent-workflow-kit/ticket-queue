@@ -157,7 +157,7 @@ class Rerank(Model):
         "ticket-queue:rank-tickets"
     )
     # Absent means the bundled marker when skill and plugin_dir are the defaults, else none; the
-    # loader tells absent from null with ``model_fields_set``. TODO(#37): the bundled marker value.
+    # loader tells absent from null with ``model_fields_set`` (``plugin_check.effective_marker``).
     marker: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9._-]{1,128}$")] | None = None
     model: Annotated[str, StringConstraints(min_length=1, max_length=128)] = "haiku"
     top_n: Annotated[int, Field(ge=1, le=30)] = 20
