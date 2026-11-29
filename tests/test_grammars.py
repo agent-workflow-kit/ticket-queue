@@ -203,7 +203,7 @@ def test_label_set_total_is_exactly_2_kib() -> None:
         ("12h", timedelta(hours=12)),
         ("3d", timedelta(days=3)),
         ("2w", timedelta(weeks=2)),
-        ("999999w", timedelta(weeks=999999)),
+        ("5214w", timedelta(weeks=5214)),
         ("0s", timedelta(0)),
         ("000001s", timedelta(seconds=1)),
     ],
@@ -224,6 +224,24 @@ def test_parse_duration_rejects(raw: str) -> None:
 def test_duration_digit_bound() -> None:
     assert g.parse_duration("999999s") == timedelta(seconds=999999)
     _bad(g.parse_duration, "1000000s")
+
+
+def test_duration_cap_is_one_hundred_years() -> None:
+    assert g.MAX_DURATION == timedelta(seconds=3_153_600_000)
+    for ok in ("36500d", "876000h", "5214w"):
+        assert g.parse_duration(ok) <= g.MAX_DURATION
+    assert g.parse_duration("36500d") == g.MAX_DURATION
+    assert g.parse_duration("876000h") == g.MAX_DURATION
+    for over in ("36501d", "876001h", "5215w", "999999w", "999999d"):
+        err = _bad(g.parse_duration, over, "--for")
+        assert "--for" in err.message and "100 years" in err.message
+
+
+def test_interval_flag_allows_zero_but_not_garbage() -> None:
+    assert g.interval_flag("0s", "--interval") == "0s"
+    assert g.interval_flag("30s", "--interval") == "30s"
+    _bad(g.interval_flag, "1x", "--interval")
+    _bad(g.interval_flag, "999999w", "--interval")
 
 
 def test_positive_duration_flag_rejects_zero() -> None:

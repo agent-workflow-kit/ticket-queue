@@ -178,7 +178,7 @@ def test_cron_interval_accepts(monkeypatch: pytest.MonkeyPatch) -> None:
     assert seen[0].args.interval == "30m"
 
 
-@pytest.mark.parametrize("bad", ["", "5", "1x", "0s", "1h1m"])
+@pytest.mark.parametrize("bad", ["", "5", "1x", "1h1m", "999999w"])
 def test_browse_interval_is_a_duration(bad: str, capsys: pytest.CaptureFixture[str]) -> None:
     body = _error(["browse", "--interval", bad], capsys)
     assert body["reason"] is None
@@ -188,6 +188,35 @@ def test_browse_interval_accepts(monkeypatch: pytest.MonkeyPatch) -> None:
     seen = seen_context(monkeypatch, "browse")
     assert main(["browse", "--interval", "30s"]) == 0
     assert seen[0].args.interval == "30s"
+
+
+def test_browse_interval_zero_is_accepted_but_not_for_other_flags(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen = seen_context(monkeypatch, "browse")
+    assert main(["browse", "--interval", "0s"]) == 0
+    assert seen[0].args.interval == "0s"
+    _error(["skip", "A-1", "--for", "0s"], capsys)
+    _error(["pin", "A-1", "--expires", "0s"], capsys)
+
+
+@pytest.mark.parametrize("over", ["36501d", "999999w"])
+def test_durations_over_one_hundred_years_exit_2(
+    over: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for argv, flag in (
+        (["skip", "A-1", "--for", over], "--for"),
+        (["pin", "A-1", "--expires", over], "--expires"),
+        (["claim", "A-1", "--ttl", over], "--ttl"),
+        (["browse", "--interval", over], "--interval"),
+    ):
+        assert flag in str(_error(argv, capsys)["message"])
+
+
+def test_duration_at_the_cap_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = seen_context(monkeypatch, "skip")
+    assert main(["skip", "A-1", "--for", "36500d"]) == 0
+    assert seen[0].args.for_ == "36500d"
 
 
 def test_grammar_errors_never_echo_hostile_values(capsys: pytest.CaptureFixture[str]) -> None:

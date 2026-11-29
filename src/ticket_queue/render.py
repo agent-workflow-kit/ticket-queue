@@ -95,7 +95,8 @@ def _render(
         line_toks: list[tuple[str, int]] = []
         width = 0
         width_cut = False
-        for tok, w in _tokens(line):
+        no_room = max_line_width is not None and max_line_width <= 0
+        for tok, w in () if no_room else _tokens(line):
             line_toks.append((tok, w))
             width += w
             n += len(tok)
@@ -146,30 +147,35 @@ def sanitize_text(
 # --- tag neutralization --------------------------------------------------------------------------
 
 _LT = "<\uff1c\ufe64"  # the less-than sign and the two characters NFKC folds into it
-
-
-def _letter_class(letter: str) -> str:
-    base = ord(letter) - ord("a")
-    return f"[{letter}{letter.upper()}{chr(0xFF41 + base)}{chr(0xFF21 + base)}]"
-
-
-_TAG_START = re.compile(
-    f"[{_LT}] *(?:[/\uff0f] *)?(?={''.join(_letter_class(c) for c in 'untrusted')})"
-)
+_SLASHES = "/\uff0f\u2215"  # the solidus, its NFKC fold and the division slash
+_LOOKAHEAD = 12  # source characters examined after the gaps; the name is 9 letters long
+_BRACKET = re.compile(f"[{_LT}]")
+_GAP = re.compile("[ \n]*")  # sanitize_text already marked tabs and every other control
+_NAME = "untrusted"
 
 
 def neutralize_untrusted(text: str) -> str:
     """Sanitize multi-line ``text`` and break every ``<untrusted`` / ``</untrusted`` shape in it.
 
     Prompts wrap ticket text in ``<untrusted>`` tags; the text must not be able to close (or
-    reopen) the block. The opening angle bracket of each match, whatever the letter case, spaces
-    before the name, full-width letters or a full-width bracket, becomes a ``<U+XXXX>`` marker.
-    Control and invisible characters are marked first, so they cannot split the name.
+    reopen) the block. After each opening angle bracket (``<``, full-width or small), blanks and
+    newlines, one optional slash (``/``, full-width or the division slash) and more blanks, the
+    next characters are NFKC-folded and case-folded; when they start with ``untrusted`` (so
+    full-width, circled, mathematical, modifier or long-s letters count) the bracket becomes a
+    ``<U+XXXX>`` marker. Control and invisible characters are marked first, so they cannot split
+    the name. Each gap is scanned once, so the time is linear.
     """
     clean = sanitize_text(text)
-
-    def mark(m: re.Match[str]) -> str:
-        s = m.group(0)
-        return _marker(s[0]) + s[1:]
-
-    return _TAG_START.sub(mark, clean)
+    out: list[str] = []
+    last = 0
+    for m in _BRACKET.finditer(clean):
+        i = _GAP.match(clean, m.end()).end()  # type: ignore[union-attr]
+        if i < len(clean) and clean[i] in _SLASHES:
+            i = _GAP.match(clean, i + 1).end()  # type: ignore[union-attr]
+        folded = unicodedata.normalize("NFKC", clean[i : i + _LOOKAHEAD]).casefold()
+        if folded.startswith(_NAME):
+            out.append(clean[last : m.start()])
+            out.append(_marker(clean[m.start()]))
+            last = m.end()
+    out.append(clean[last:])
+    return "".join(out)

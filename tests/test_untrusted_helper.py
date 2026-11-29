@@ -33,9 +33,11 @@ def test_env_leak_is_caught(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_label_and_payload_leaks_are_caught(monkeypatch: pytest.MonkeyPatch) -> None:
     rec = record_gateway(monkeypatch)
     with pytest.raises(AssertionError, match="label"):
-        assert_no_ticket_text(CANARY, rec, labels=[f"title={CANARY}"])
+        assert_no_ticket_text(CANARY, rec, labels=[f"title={CANARY}"], require_calls=False)
     with pytest.raises(AssertionError, match="payload"):
-        assert_no_ticket_text(CANARY, rec, payloads=[{"nested": [{"t": CANARY}]}])
+        assert_no_ticket_text(
+            CANARY, rec, payloads=[{"nested": [{"t": CANARY}]}], require_calls=False
+        )
 
 
 def test_recorder_does_not_run_anything(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -43,3 +45,10 @@ def test_recorder_does_not_run_anything(monkeypatch: pytest.MonkeyPatch) -> None
     rec.returncode, rec.stdout = 3, "out"
     result = gateway.run(["definitely-not-a-real-binary"])
     assert (result.returncode, result.stdout) == (3, "out")
+
+
+def test_zero_recorded_calls_fail_unless_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    rec = record_gateway(monkeypatch)
+    with pytest.raises(AssertionError, match="no gateway call"):
+        assert_no_ticket_text(CANARY, rec)
+    assert_no_ticket_text(CANARY, rec, require_calls=False)

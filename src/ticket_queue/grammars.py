@@ -41,6 +41,7 @@ _DECISION_ID = re.compile(rf"[A-Za-z0-9._:@/-]{{1,{DECISION_ID_MAX}}}")
 _DURATION = re.compile(r"([0-9]{1,6})(ms|s|m|h|d|w)")
 
 _UNIT_US = {"ms": 1000, "s": 10**6, "m": 60 * 10**6, "h": 3600 * 10**6}
+MAX_DURATION = timedelta(seconds=3_153_600_000)  # 100 years; keeps now + duration in range
 _UNIT_US |= {"d": 24 * 3600 * 10**6, "w": 7 * 24 * 3600 * 10**6}
 
 
@@ -164,20 +165,32 @@ def ticket_arg(raw: str, what: str = "a ticket") -> str:
 
 
 def parse_duration(raw: str, what: str = "a duration") -> timedelta:
-    """``<1 to 6 digits><ms|s|m|h|d|w>`` as a ``timedelta`` (zero is allowed here)."""
+    """``<1 to 6 digits><ms|s|m|h|d|w>`` as a ``timedelta`` (zero is allowed here).
+
+    More than 100 years (3153600000 s) is refused, so adding it to a date never overflows.
+    """
     expected = "a number of up to 6 digits and a unit (ms, s, m, h, d, w), like 90m"
     if not isinstance(raw, str) or len(raw) > 8:
         raise _fail(what, expected, raw if isinstance(raw, str) else "")
     m = _DURATION.fullmatch(raw)
     if m is None:
         raise _fail(what, expected, raw)
-    return timedelta(microseconds=int(m.group(1)) * _UNIT_US[m.group(2)])
+    delta = timedelta(microseconds=int(m.group(1)) * _UNIT_US[m.group(2)])
+    if delta > MAX_DURATION:
+        raise _fail(what, "at most 100 years (3153600000s)", raw)
+    return delta
 
 
 def duration_flag(raw: str, what: str) -> str:
     """A flag duration (``--for``, ``--expires``): the grammar, and more than zero."""
     if not parse_duration(raw, what):
         raise _fail(what, "more than zero", raw)
+    return raw
+
+
+def interval_flag(raw: str, what: str) -> str:
+    """``browse --interval``: the grammar only; zero is allowed (it turns the refresh off)."""
+    parse_duration(raw, what)
     return raw
 
 

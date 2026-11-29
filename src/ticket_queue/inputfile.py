@@ -8,7 +8,8 @@ after works on the descriptor, so a swap of the path between check and read chan
   link is followed, but the descriptor's resolved path is checked next).
 - ``fstat`` must show a regular file; a FIFO therefore never blocks, a device is never read.
 - The descriptor's resolved path (``/proc/self/fd/N`` on Linux, ``F_GETPATH`` on macOS,
-  ``realpath`` otherwise) under ``/proc``, ``/sys`` or ``/dev`` is refused.
+  ``realpath`` on other platforms; a failed lookup on Linux or macOS refuses the file) under
+  ``/proc``, ``/sys`` or ``/dev`` is refused.
 - At most the cap plus one byte is read; more is an error. ``-`` reads stdin with the same cap.
 - The text is strict UTF-8 (no replacement, no surrogate escapes). NUL and control characters
   are valid text here: the caller judges them (a query refuses them, a reason is sanitized).
@@ -42,20 +43,26 @@ def is_refused_location(resolved: str) -> bool:
     return any(resolved == root or resolved.startswith(root + "/") for root in _REFUSED_ROOTS)
 
 
-def _fd_path(fd: int, path: str) -> str:
-    try:
-        return os.readlink(f"/proc/self/fd/{fd}")
-    except OSError:
-        pass
-    try:
-        import fcntl
+def _fd_path(fd: int, path: str) -> str | None:
+    """The descriptor's resolved path, or ``None`` when the platform cannot say.
 
-        getpath = getattr(fcntl, "F_GETPATH", None)
-        if getpath is not None:
-            raw = fcntl.fcntl(fd, getpath, b"\0" * 1024)
+    Linux reads ``/proc/self/fd/N`` and macOS asks ``F_GETPATH``; a failure there is ``None``
+    (the caller refuses), never a second resolution of the path, which a swap could redirect.
+    Only on other platforms is ``realpath`` the best available answer.
+    """
+    if sys.platform.startswith("linux"):
+        try:
+            return os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            return None
+    if sys.platform == "darwin":
+        try:
+            import fcntl
+
+            raw = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024)  # type: ignore[attr-defined]
             return os.fsdecode(raw.split(b"\0", 1)[0])
-    except (ImportError, OSError):
-        pass
+        except (ImportError, AttributeError, OSError):
+            return None
     return os.path.realpath(path)
 
 
@@ -83,7 +90,7 @@ def _too_big(what: str, name: str, cap: int) -> TqError:
     return _error(what, f"{name} is larger than {cap} bytes")
 
 
-def _read_capped(read: Callable[[int], bytes], cap: int, what: str, name: str) -> bytes:
+def _read_capped(read: Callable[[int], bytes | None], cap: int, what: str, name: str) -> bytes:
     """Read until EOF or ``cap + 1`` bytes; more than ``cap`` is an error."""
     chunks: list[bytes] = []
     total = 0
@@ -93,6 +100,8 @@ def _read_capped(read: Callable[[int], bytes], cap: int, what: str, name: str) -
             chunk = read(want)
         except OSError as exc:
             raise _error(what, f"{name} cannot be read ({_errname(exc)})") from None
+        if chunk is None:  # a non-blocking source with no data yet is not the end of the input
+            raise _error(what, f"{name} is not ready")
         if not chunk:
             break
         chunks.append(chunk)
@@ -140,7 +149,10 @@ def read_text_file(
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise _error(what, f"{name} is not a regular file", unsafe=True)
-        if is_refused_location(_fd_path(fd, raw)):
+        resolved = _fd_path(fd, raw)
+        if resolved is None:
+            raise _error(what, f"{name} cannot be checked (its location is unknown)", unsafe=True)
+        if is_refused_location(resolved):
             raise _error(what, f"{name} is under /proc, /sys or /dev", unsafe=True)
         if info.st_size > cap:
             raise _too_big(what, name, cap)

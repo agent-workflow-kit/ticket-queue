@@ -6,6 +6,7 @@ import io
 import os
 import signal
 import stat
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -348,3 +349,82 @@ def test_caps_match_the_interface() -> None:
     assert inputfile.REASON_CAP == 4096
     assert inputfile.GOALS_CAP == 16 * 1024
     assert inputfile.CONFIG_CAP == 256 * 1024
+
+
+def test_non_blocking_stdin_without_data_is_not_eof() -> None:
+    r, w = os.pipe()
+    os.set_blocking(r, False)
+    reader = open(r, "rb")  # noqa: SIM115 - closed below
+    try:
+        os.write(w, b"partial")  # the writer stays open: more may come
+        with pytest.raises(TqError) as info:
+            inputfile.read_text_file("-", cap=100, what="--query-file", stdin=reader)
+        assert info.value.code == "invalid_argument" and info.value.exit_code == 2
+        assert "not ready" in info.value.message
+        assert "partial" not in info.value.message
+    finally:
+        reader.close()
+        os.close(w)
+
+
+def test_failed_proc_readlink_refuses_on_linux(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = tmp_path / "f"
+    f.write_text("x")
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    def boom(path: object) -> str:
+        raise OSError("no /proc")
+
+    monkeypatch.setattr(os, "readlink", boom)
+    monkeypatch.setattr(os.path, "realpath", lambda p: pytest.fail("realpath must not be used"))
+    _refused(f, reason="unsafe_path")
+
+
+def _fake_getpath(monkeypatch: pytest.MonkeyPatch, result: bytes | OSError) -> None:
+    import fcntl
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(fcntl, "F_GETPATH", 50, raising=False)
+
+    def fake(fd: int, cmd: int, arg: bytes = b"") -> bytes:
+        assert cmd == 50
+        if isinstance(result, OSError):
+            raise result
+        return result + b"\0" * (1024 - len(result))
+
+    monkeypatch.setattr(fcntl, "fcntl", fake)
+
+
+def test_darwin_uses_f_getpath(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    f = tmp_path / "f"
+    f.write_text("hello")
+    _fake_getpath(monkeypatch, os.fsencode(f))
+    monkeypatch.setattr(os, "readlink", lambda p: pytest.fail("readlink is the Linux branch"))
+    assert inputfile.read_text_file(f, cap=10, what="x") == "hello"
+
+
+def test_darwin_refuses_a_path_under_dev(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    f = tmp_path / "f"
+    f.write_text("hello")
+    _fake_getpath(monkeypatch, b"/dev/shm/f")
+    _refused(f, reason="unsafe_path")
+
+
+def test_darwin_f_getpath_failure_refuses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    f = tmp_path / "f"
+    f.write_text("hello")
+    _fake_getpath(monkeypatch, OSError("nope"))
+    monkeypatch.setattr(os.path, "realpath", lambda p: pytest.fail("realpath must not be used"))
+    _refused(f, reason="unsafe_path")
+
+
+def test_other_platforms_fall_back_to_realpath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = tmp_path / "f"
+    f.write_text("hello")
+    monkeypatch.setattr(sys, "platform", "freebsd14")
+    monkeypatch.setattr(os, "readlink", lambda p: pytest.fail("readlink is the Linux branch"))
+    assert inputfile.read_text_file(f, cap=10, what="x") == "hello"

@@ -42,7 +42,11 @@ class GatewayRecorder:
 
 
 def record_gateway(monkeypatch: pytest.MonkeyPatch) -> GatewayRecorder:
-    """Route ``gateway.run`` to a recorder for the test (no process is started)."""
+    """Route ``gateway.run`` to a recorder for the test (no process is started).
+
+    Only the ``gateway.run`` attribute is patched: code under test must call ``gateway.run(...)``,
+    not ``from .gateway import run``, or its calls bypass the recorder.
+    """
     recorder = GatewayRecorder()
     monkeypatch.setattr(gateway, "run", recorder.run)
     return recorder
@@ -54,8 +58,15 @@ def assert_no_ticket_text(
     *,
     labels: Iterable[str] = (),
     payloads: Iterable[Any] = (),
+    require_calls: bool = True,
 ) -> None:
-    """Fail when ``text`` appears in a recorded argv or environment, a label or a payload."""
+    """Fail when ``text`` appears in a recorded argv or environment, a label or a payload.
+
+    With ``require_calls`` (the default) it also fails when nothing was recorded, so a test whose
+    code never reached the gateway cannot pass vacuously.
+    """
+    if require_calls:
+        assert recorder.calls, "no gateway call was recorded; the check would pass vacuously"
     for n, call in enumerate(recorder.calls):
         for arg in call.argv:
             assert text not in arg, f"ticket text in argv of call {n}: {call.argv[:3]}"

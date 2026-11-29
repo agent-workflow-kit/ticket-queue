@@ -124,7 +124,7 @@ _TTL = _grammar(grammars.ttl, "--ttl")
 _EXPIRES = _grammar(grammars.duration_flag, "--expires")
 _FOR = _grammar(grammars.duration_flag, "--for")
 _CRON_INTERVAL = _grammar(grammars.cron_interval, "--interval")
-_BROWSE_INTERVAL = _grammar(grammars.duration_flag, "--interval")
+_BROWSE_INTERVAL = _grammar(grammars.interval_flag, "--interval")
 
 
 def _add_globals(p: argparse.ArgumentParser, suffix: str) -> None:
