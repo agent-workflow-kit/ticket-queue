@@ -314,13 +314,17 @@ def _ticket_queue_path() -> str:
 
 
 def check_binary(path: str) -> None:
-    """The file the cron line runs, links followed: root's or yours, writable by no one else."""
+    """The file the cron line runs, links followed: root's or yours, same write rule as a dir."""
     real = os.path.realpath(path)
     st = os.stat(real)
     if st.st_uid not in (0, _euid()):
         raise _unsafe("the ticket-queue file is owned by neither root nor you")
-    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        raise _unsafe("the ticket-queue file is writable by group or others; run chmod go-w on it")
+    if st.st_mode & stat.S_IWOTH:
+        raise _unsafe("the ticket-queue file is writable by others; run chmod o-w on it")
+    if st.st_mode & stat.S_IWGRP and not _group_alone(st):
+        raise _unsafe(
+            "the ticket-queue file is writable by a group others can use; run chmod g-w on it"
+        )
     _check_dir(os.path.dirname(real), f"the directory of {os.path.basename(real)}")
 
 

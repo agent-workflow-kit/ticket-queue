@@ -891,6 +891,38 @@ def test_a_world_writable_directory_is_refused_even_for_a_private_group(
     assert code == 2 and error(body)[1] == "unsafe_path"
 
 
+def _binary_with_mode(env: Env, mode: int, private: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.tq.chmod(mode)
+    gid = env.tq.stat().st_gid
+    monkeypatch.setattr(cron, "_user_gid", lambda: gid)
+    monkeypatch.setattr(cron, "_private_group", lambda g: private)
+
+
+def test_a_group_writable_ticket_queue_file_of_a_private_group_passes(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _binary_with_mode(env, 0o775, True, monkeypatch)
+    cron.check_binary(str(env.tq))
+
+
+def test_a_group_writable_ticket_queue_file_of_a_shared_group_is_refused(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _binary_with_mode(env, 0o775, False, monkeypatch)
+    with pytest.raises(cron.TqError) as exc:
+        cron.check_binary(str(env.tq))
+    assert exc.value.reason == "unsafe_path" and "chmod g-w" in exc.value.message
+
+
+def test_a_world_writable_ticket_queue_file_is_refused_even_for_a_private_group(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _binary_with_mode(env, 0o777, True, monkeypatch)
+    with pytest.raises(cron.TqError) as exc:
+        cron.check_binary(str(env.tq))
+    assert exc.value.reason == "unsafe_path"
+
+
 def test_private_group_needs_no_members_and_no_other_user(monkeypatch: pytest.MonkeyPatch) -> None:
     class Group:
         def __init__(self, members: list[str]) -> None:
