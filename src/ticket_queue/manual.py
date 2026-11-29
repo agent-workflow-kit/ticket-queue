@@ -217,6 +217,18 @@ def _renumber(conn: sqlite3.Connection, order: list[tuple[str, str]]) -> None:
         )
 
 
+def _sweep_first(ctx: Context, store: Store, now: datetime) -> None:
+    """Run the sweep in its own committed transaction, before the command's.
+
+    A command that then fails leaves the drops (and their ``pin_dropped`` records) committed
+    exactly once. With ``--dry-run`` nothing is written here: the sweep runs again, rolled back,
+    inside the command's transaction so the report shows its effect.
+    """
+    if not ctx.dry_run:
+        with store.write() as tx:
+            _sweep(tx, ctx, now)
+
+
 def _sweep(tx: Tx, ctx: Context, now: datetime) -> None:
     conn = tx.conn
     dropped = [p for p in _pins(conn) if not is_live(p[3], now)]
@@ -289,9 +301,10 @@ def _warnings(pin: dict[str, Any] | None) -> list[dict[str, Any]]:
     ]
 
 
-def _line(ctx: Context, text: str) -> str:
-    prefix = "dry run: would " if ctx.dry_run else ""
-    return render.sanitize_line(f"{prefix}{text}") + "\n"
+def _line(ctx: Context, done: str, base: str) -> str:
+    """``done`` is the past-tense report; a dry run says what it would do, in ``base`` form."""
+    text = f"dry run: would {base}" if ctx.dry_run else done
+    return render.sanitize_line(text) + "\n"
 
 
 # --- pin and move --------------------------------------------------------------------------------
@@ -345,10 +358,12 @@ def pin(ctx: Context) -> Outcome:
 
     with _open() as store:
         now = store.now
+        _sweep_first(ctx, store, now)
 
         def work(tx: Tx) -> dict[str, Any]:
             conn = tx.conn
-            _sweep(tx, ctx, now)
+            if ctx.dry_run:
+                _sweep(tx, ctx, now)
             ticket, pinned = _locate_for_pin(conn, ctx, ctx.args.key)
             _check_pinnable(conn, ctx, ticket, now, pinned)
             site, key = ticket.site, ticket.key
@@ -400,13 +415,14 @@ def pin(ctx: Context) -> Outcome:
 
         data = _transact(ctx, store, work)
     p = data["pin"]
+    tail = " (dormant: in no pool)" if p["dormant"] else ""
+    where = f"{data['key']} at position {p['pin_position']}{tail}"
     if data["unchanged"]:
-        text = f"{data['key']} is already pinned at position {p['pin_position']}"
-    else:
-        text = f"pinned {data['key']} at position {p['pin_position']}"
-    if p["dormant"]:
-        text += " (dormant: in no pool)"
-    return Outcome(data=data, text=_line(ctx, text) if not data["unchanged"] else text + "\n")
+        return Outcome(
+            data=data,
+            text=f"{data['key']} is already pinned at position {p['pin_position']}{tail}\n",
+        )
+    return Outcome(data=data, text=_line(ctx, f"pinned {where}", f"pin {where}"))
 
 
 def move(ctx: Context) -> Outcome:
@@ -414,12 +430,12 @@ def move(ctx: Context) -> Outcome:
 
     with _open() as store:
         now = store.now
+        _sweep_first(ctx, store, now)
 
         def work(tx: Tx) -> dict[str, Any]:
             conn = tx.conn
-            _sweep(tx, ctx, now)
-            ticket, pinned = _locate_for_pin(conn, ctx, args.key)
-            site, key = ticket.site, ticket.key
+            if ctx.dry_run:
+                _sweep(tx, ctx, now)
             anchor = None
             anchor_arg = args.before or args.after
             if anchor_arg is not None:
@@ -430,10 +446,10 @@ def move(ctx: Context) -> Outcome:
                         "invalid_argument",
                         f"the anchor {a_key} of move is not pinned",
                     )
-                if anchor == (site, key):
-                    raise TqError(
-                        "invalid_argument", "the anchor of move must be a different ticket"
-                    )
+            ticket, pinned = _locate_for_pin(conn, ctx, args.key)
+            site, key = ticket.site, ticket.key
+            if anchor == (site, key):
+                raise TqError("invalid_argument", "the anchor of move must be a different ticket")
             if not pinned:
                 _check_pinnable(conn, ctx, ticket, now, False)
             rows = _pins(conn)
@@ -478,17 +494,20 @@ def move(ctx: Context) -> Outcome:
     pos = data["pin"]["pin_position"]
     if data["unchanged"]:
         return Outcome(data=data, text=f"{data['key']} is already at pin position {pos}\n")
-    how = "pinned and moved" if data["pinned_first"] else "moved"
-    return Outcome(data=data, text=_line(ctx, f"{how} {data['key']} to pin position {pos}"))
+    tail = f"{data['key']} to pin position {pos}"
+    done, base = ("pinned and moved", "pin and move") if data["pinned_first"] else ("moved", "move")
+    return Outcome(data=data, text=_line(ctx, f"{done} {tail}", f"{base} {tail}"))
 
 
 def unpin(ctx: Context) -> Outcome:
     with _open() as store:
         now = store.now
+        _sweep_first(ctx, store, now)
 
         def work(tx: Tx) -> dict[str, Any]:
             conn = tx.conn
-            _sweep(tx, ctx, now)
+            if ctx.dry_run:
+                _sweep(tx, ctx, now)
             site, key = _split(ctx.args.key, ctx)
             found = _one(key, _find_row(conn, "pins", site, key))
             if found is None:
@@ -525,7 +544,7 @@ def unpin(ctx: Context) -> Outcome:
         data = _transact(ctx, store, work)
     if data["unchanged"]:
         return Outcome(data=data, text=f"{data['key']} is not pinned\n")
-    return Outcome(data=data, text=_line(ctx, f"unpinned {data['key']}"))
+    return Outcome(data=data, text=_line(ctx, f"unpinned {data['key']}", f"unpin {data['key']}"))
 
 
 # --- skip and unskip -----------------------------------------------------------------------------
@@ -578,6 +597,16 @@ def _live_site(ctx: Context, site: str | None) -> str:
     )
 
 
+def _check_fetched(fetched: dict[str, Any], site: str, key: str) -> None:
+    """The live read must be the ticket asked for: same site, and the key itself or via an alias."""
+    if fetched.get("site") != site or key not in (fetched.get("key"), fetched.get("requested_key")):
+        raise TqError(
+            "lower_failed",
+            f"ticketctl get returned another ticket than {key} on site {site}",
+            details={"key": key},
+        )
+
+
 def skip(ctx: Context) -> Outcome:
     args = ctx.args
     reason: str | None = None
@@ -588,17 +617,25 @@ def skip(ctx: Context) -> Outcome:
         reason = text or None
     with _open() as store:
         now = store.now
+        _sweep_first(ctx, store, now)
         until = _until(ctx, now)
         site, key = _split(args.key, ctx)
         with store.read() as conn:
             found = _one(key, _find_ticket(conn, site, key))
         fetched: dict[str, Any] | None = None
         if found is None:
-            fetched = liveread.get_ticket(ctx.cfg, _live_site(ctx, site), key)
+            live_site = _live_site(ctx, site)
+            fetched = liveread.get_ticket(ctx.cfg, live_site, key)
+            _check_fetched(fetched, live_site, key)
+            # the read can take minutes: --for and read_at count from its end, and the store's
+            # one clock reading moves with them (the writer never stores a read from its future)
+            now = store.now = _now()
+            until = _until(ctx, now)
 
         def work(tx: Tx) -> dict[str, Any]:
             conn = tx.conn
-            _sweep(tx, ctx, now)
+            if ctx.dry_run:
+                _sweep(tx, ctx, now)
             if fetched is not None:
                 written = ticketstore.write_ticket(
                     tx,
@@ -613,6 +650,11 @@ def skip(ctx: Context) -> Outcome:
                 t_site, t_key = found
             ticket = load_ticket(conn, t_site, t_key)
             if ticket is None or ticket.tombstone:
+                raise TqError("refused", f"{key} is hidden", reason="hidden", details={"key": key})
+            if (
+                _eligibility(conn, ctx, ticket, now, pinned=False).verdicts["hidden"].result
+                == "fail"
+            ):  # type: ignore[index]
                 raise TqError("refused", f"{key} is hidden", reason="hidden", details={"key": key})
             until_ts = None if until is None else _ts(until)
             conn.execute(
@@ -643,16 +685,23 @@ def skip(ctx: Context) -> Outcome:
 
         data = _transact(ctx, store, work)
     until_text = data["skip"]["until"] or "until unskip"
-    return Outcome(data=data, text=_line(ctx, f"skip {data['key']} ({until_text})"))
+    return Outcome(
+        data=data,
+        text=_line(
+            ctx, f"skipped {data['key']} ({until_text})", f"skip {data['key']} ({until_text})"
+        ),
+    )
 
 
 def unskip(ctx: Context) -> Outcome:
     with _open() as store:
         now = store.now
+        _sweep_first(ctx, store, now)
 
         def work(tx: Tx) -> dict[str, Any]:
             conn = tx.conn
-            _sweep(tx, ctx, now)
+            if ctx.dry_run:
+                _sweep(tx, ctx, now)
             site, key = _split(ctx.args.key, ctx)
             found = _one(key, _find_row(conn, "skips", site, key))
             if found is None:
@@ -694,4 +743,4 @@ def unskip(ctx: Context) -> Outcome:
         data = _transact(ctx, store, work)
     if data["unchanged"]:
         return Outcome(data=data, text=f"{data['key']} is not skipped\n")
-    return Outcome(data=data, text=_line(ctx, f"unskip {data['key']}"))
+    return Outcome(data=data, text=_line(ctx, f"unskipped {data['key']}", f"unskip {data['key']}"))

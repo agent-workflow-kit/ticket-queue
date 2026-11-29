@@ -110,6 +110,21 @@ def test_an_expired_pin_is_not_a_pin_and_is_dropped(
     ]
 
 
+def test_a_failing_command_after_expiry_logs_the_drop_once(
+    capsys: pytest.CaptureFixture[str], cfg: Path
+) -> None:
+    seed("AB-1")
+    pin(capsys, cfg, "AB-1")
+    sql("UPDATE pins SET expires_at = '2020-01-01T00:00:00Z' WHERE key = 'AB-1'")
+    before, log_before = dump(), log_records()
+    ok(capsys, cfg, "pin", "AB-1", "--top", "--dry-run", schema="pin")  # reports, writes nothing
+    assert dump() == before and log_records() == log_before
+    fails(capsys, cfg, "pin", "ZZ-9", code=20, error="refused", reason="not_in_pool")
+    fails(capsys, cfg, "pin", "ZZ-9", code=20, error="refused", reason="not_in_pool")
+    assert pin_rows() == []
+    assert [(d["key"], d["reason"]) for d in events("pin_dropped")] == [("AB-1", "expired")]
+
+
 @pytest.mark.parametrize("key", ["ZZ-9", "AB-5"])
 def test_pin_not_in_pool_is_refused(
     capsys: pytest.CaptureFixture[str], cfg: Path, key: str
@@ -359,6 +374,19 @@ def test_move_anchor_rules(capsys: pytest.CaptureFixture[str], cfg: Path) -> Non
     assert pin_keys() == ["AB-1", "AB-2", "AB-3", "AB-4"]
 
 
+def test_move_anchor_resolves_per_site_not_by_key_text(
+    capsys: pytest.CaptureFixture[str], cfg: Path
+) -> None:
+    seed("AB-1", site="main")
+    seed("AB-1", site="s2")
+    pin(capsys, cfg, "s2:AB-1")
+    body = ok(capsys, cfg, "move", "main:AB-1", "--before", "AB-1", schema="move")
+    assert body["pinned_first"] is True
+    assert [(p["site"], p["key"]) for p in body["pins"]] == [("main", "AB-1"), ("s2", "AB-1")]
+    fails(capsys, cfg, "move", "AB-1", "--before", "s2:AB-1", code=21, error="ambiguous_key")
+    fails(capsys, cfg, "move", "s2:AB-1", "--before", "s2:ab-1", code=2, error="invalid_argument")
+
+
 def test_move_dry_run_writes_nothing(capsys: pytest.CaptureFixture[str], cfg: Path) -> None:
     four(capsys, cfg)
     seed("AB-5")
@@ -518,6 +546,25 @@ def test_skip_of_a_hidden_stored_ticket_is_refused(
     assert sql("SELECT count(*) FROM skips") == [(0,)]
 
 
+@pytest.mark.parametrize(
+    ("hidden", "over"),
+    [("projects: [AB]", {}), ("labels: [secret]", {"labels": ["secret"]})],
+    ids=["project", "label"],
+)
+def test_skip_of_a_stored_ticket_the_config_now_hides_is_refused(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, hidden: str, over: dict
+) -> None:
+    seed("AB-1", **over)  # stored as a normal row, before the config hid it
+    cfg = config_file(
+        tmp_path,
+        f"ticketctl: {{default_site: main}}\nhidden: {{{hidden}}}\n"
+        "boards:\n  zeta: {source: {query: q}}\n",
+    )
+    before = dump()
+    fails(capsys, cfg, "skip", "AB-1", code=20, error="refused", reason="hidden")
+    assert dump() == before
+
+
 def test_skip_of_a_stored_ticket_in_no_pool_makes_no_live_read(
     capsys: pytest.CaptureFixture[str], cfg: Path, fakebin: FakeBins
 ) -> None:
@@ -560,6 +607,42 @@ def test_skip_live_read_not_found_and_hidden(
                          "boards:\n  zeta: {source: {query: q}}\n")  # fmt: skip
     fails(capsys, hidden, "skip", "SEC-1", code=20, error="refused", reason="hidden")
     assert sql("SELECT count(*) FROM skips") == [(0,)]
+
+
+def reply(*tickets: dict) -> dict:
+    return {"match": ["get"], "stdout": {"tickets": list(tickets), "errors": []}, "unchecked": True}
+
+
+@pytest.mark.parametrize(
+    "returned",
+    [ticket("AB-2"), ticket("ZZ-5", site="evil")],
+    ids=["other_key", "other_site"],
+)
+def test_skip_live_read_must_return_the_requested_ticket(
+    capsys: pytest.CaptureFixture[str], cfg: Path, fakebin: FakeBins, returned: dict
+) -> None:
+    fakebin.scenario(
+        "ticketctl", sites=["main"], default_site="main", tickets=[], responses=[reply(returned)]
+    )
+    fails(capsys, cfg, "skip", "ZZ-5", code=12, error="lower_failed")
+    assert sql("SELECT count(*) FROM skips") == [(0,)]
+    assert sql("SELECT count(*) FROM tickets") == [(0,)]
+
+
+def test_skip_after_a_slow_live_read_counts_from_the_end_of_the_read(
+    capsys: pytest.CaptureFixture[str], cfg: Path, fakebin: FakeBins
+) -> None:
+    slow = reply(ticket("NEW-1"))
+    slow["sleep"] = 2
+    fakebin.scenario("ticketctl", sites=["main"], default_site="main", tickets=[], responses=[slow])
+    started = datetime.now(UTC).replace(microsecond=0)
+    body = skip(capsys, cfg, "NEW-1", "--for", "10s")
+    end = datetime.strptime(body["skip"]["until"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    assert end >= started + timedelta(seconds=12)
+    read_at = sql("SELECT read_at FROM tickets")[0][0]
+    assert datetime.strptime(read_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC) >= (
+        started + timedelta(seconds=2)
+    )
 
 
 def test_skip_live_read_failure_is_lower_failed(
@@ -670,6 +753,40 @@ def test_text_output_is_one_sanitized_report(
     seed("AB-1")
     code, out, err = manual_text(capsys, cfg, *argv)
     assert code == 0 and out.strip() and err == "" and "AB-1" in out
+
+
+@pytest.mark.parametrize(
+    ("argv", "line"),
+    [
+        (["pin", "AB-1"], "dry run: would pin AB-1 at position 1\n"),
+        (["move", "AB-1", "--top"], "dry run: would pin and move AB-1 to pin position 1\n"),
+        (["skip", "AB-1"], "dry run: would skip AB-1 (until unskip)\n"),
+    ],
+)
+def test_dry_run_text_uses_base_form_verbs(
+    capsys: pytest.CaptureFixture[str], cfg: Path, argv: list[str], line: str
+) -> None:
+    seed("AB-1")
+    code, out, err = manual_text(capsys, cfg, *argv, "--dry-run")
+    assert (code, out, err) == (0, line, "")
+
+
+def test_dry_run_text_of_unpin_unskip_and_move_of_a_pinned_ticket(
+    capsys: pytest.CaptureFixture[str], cfg: Path
+) -> None:
+    for k in ("AB-1", "AB-2"):
+        seed(k)
+        pin(capsys, cfg, k)
+    skip(capsys, cfg, "AB-1")
+    assert manual_text(capsys, cfg, "unpin", "AB-1", "--dry-run")[1] == (
+        "dry run: would unpin AB-1\n"
+    )
+    assert manual_text(capsys, cfg, "unskip", "AB-1", "--dry-run")[1] == (
+        "dry run: would unskip AB-1\n"
+    )
+    assert manual_text(capsys, cfg, "move", "AB-2", "--top", "--dry-run")[1] == (
+        "dry run: would move AB-2 to pin position 1\n"
+    )
 
 
 @pytest.mark.parametrize(

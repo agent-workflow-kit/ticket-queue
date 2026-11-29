@@ -441,25 +441,6 @@ def _command_key(args: argparse.Namespace) -> str:
     return str(args.command)
 
 
-def _split_ticket(arg: str) -> tuple[str | None, str]:
-    site, sep, key = arg.partition(":")
-    return (site, key.upper()) if sep else (None, arg.upper())
-
-
-def _same_ticket(a: str, b: str, site: str | None = None) -> bool:
-    """True when both arguments may name one ticket.
-
-    Different keys are different tickets. Equal keys are different only when both sides have a
-    known site (``<site>:`` prefix, else ``--site``) and those sites differ; an unknown site could
-    resolve to the other side's site, so it counts as the same ticket.
-    """
-    (site_a, key_a), (site_b, key_b) = _split_ticket(a), _split_ticket(b)
-    if key_a != key_b:
-        return False
-    known_a, known_b = site_a or site, site_b or site
-    return not (known_a and known_b and known_a != known_b)
-
-
 _LEVELS = ("", "_cron", "_sub")  # the parser levels of _add_globals: top, cron, command
 
 
@@ -511,10 +492,6 @@ def _check_flags(key: str, flags: dict[str, Any], args: argparse.Namespace) -> N
                 raise _usage(f"{opt} needs --claim", "claim_required")
     if key == "claim" or (key == "next" and args.claim):
         grammars.check_labels(args.label)
-    if key == "move":
-        for anchor in (args.before, args.after):
-            if anchor is not None and _same_ticket(args.key, anchor, flags["site"]):
-                raise _usage("the anchor of move must be a different ticket")
 
 
 def _context(argv: Sequence[str]) -> Context:

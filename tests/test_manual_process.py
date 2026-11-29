@@ -39,6 +39,8 @@ def test_concurrent_pins_all_land_with_distinct_contiguous_positions(tmp_path: P
         assert code in (0, 12), err
         if code == 12:
             assert json.loads(out)["error"]["reason"] == "contended"
+    codes = [c for c, _, _ in results]
+    assert set(codes) <= {0, 12} and 0 in codes  # not vacuous: at least one writer landed
     landed = pin_rows()
     assert [p for _, _, p in landed] == list(range(1, len(landed) + 1))
     assert len(landed) == sum(1 for c, _, _ in results if c == 0)
