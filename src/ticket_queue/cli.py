@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
-from . import __version__, grammars, identity, render
+from . import __version__, grammars, identity, logs, render
 from .config import Config, load_config
 from .exitcodes import (
     EXIT_NO_CANDIDATE,
@@ -356,7 +356,18 @@ def _not_implemented(spec: CommandSpec) -> Handler:
     return handler
 
 
+def _export(ctx: Context) -> Outcome:
+    """``export``: JSON lines of the log (exempt from the one-object rule, so also with --json)."""
+    since = None if ctx.args.since is None else logs.parse_since(ctx.args.since)
+    log = logs.LogFile.from_config(ctx.cfg)
+    out = "".join(
+        f"{line}\n" for line in logs.export_lines(log, since=since, after_seq=ctx.args.after_seq)
+    )
+    return Outcome(text=out)
+
+
 HANDLERS: dict[str, Handler] = {spec.key: _not_implemented(spec) for spec in SPECS}
+HANDLERS["export"] = _export
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -602,7 +613,7 @@ def _outcome_writes(ctx: Context, outcome: Outcome) -> _Writes:
     if not (ctx.quiet and outcome.exit_code == EXIT_OK):
         if ctx.json and outcome.data is not None:
             writes.append(("out", _dumps(outcome.data)))
-        elif not ctx.json and outcome.text:
+        elif outcome.text and (not ctx.json or outcome.data is None):  # export ignores --json
             writes.append(("out", outcome.text))  # a handler sanitizes ticket text (render.py)
     if not ctx.quiet:
         writes.extend(("err", f"{render.sanitize_line(note)}\n") for note in outcome.notes)
