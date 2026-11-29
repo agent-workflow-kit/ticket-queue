@@ -129,13 +129,16 @@ def seen_context(monkeypatch: pytest.MonkeyPatch, key: str = "list") -> list[Con
 
 @pytest.mark.parametrize("position", ["before", "after"])
 def test_global_flags_parse_before_and_after_the_command(
-    position: str, monkeypatch: pytest.MonkeyPatch
+    position: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     seen = seen_context(monkeypatch)
+    config_path = tmp_path / "c.yaml"
+    config_path.write_text("", encoding="utf-8")
+    config_path.chmod(0o600)
     flags = [
         "--json",
         "--config",
-        "/x/c.yaml",
+        str(config_path),
         "--site",
         "main",
         "--verbose",
@@ -152,7 +155,7 @@ def test_global_flags_parse_before_and_after_the_command(
     ctx = seen[0]
     assert (ctx.json, ctx.config, ctx.site, ctx.verbose, ctx.yes) == (
         True,
-        "/x/c.yaml",
+        str(config_path),
         "main",
         True,
         True,
