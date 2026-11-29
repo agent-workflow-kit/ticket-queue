@@ -14,6 +14,7 @@ value exits 2 ``invalid_argument`` before any handler runs (the actor grammar is
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import signal
@@ -356,7 +357,23 @@ def _not_implemented(spec: CommandSpec) -> Handler:
     return handler
 
 
+def _lazy(module: str, name: str) -> Handler:
+    """A handler living in ``ticket_queue.<module>``, imported at the first call.
+
+    Command modules import ``Context`` and ``Outcome`` from here, so this module cannot import
+    them at load time (a cycle); the owner issue of a command registers it below by name.
+    """
+
+    def handler(ctx: Context) -> Outcome:
+        found: Handler = getattr(importlib.import_module(f"{__package__}.{module}"), name)
+        return found(ctx)
+
+    return handler
+
+
 HANDLERS: dict[str, Handler] = {spec.key: _not_implemented(spec) for spec in SPECS}
+HANDLERS["boards"] = _lazy("cmd_boards", "boards")
+HANDLERS["validate"] = _lazy("cmd_validate", "validate")
 
 
 def build_parser() -> argparse.ArgumentParser:

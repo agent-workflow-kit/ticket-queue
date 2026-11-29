@@ -1,0 +1,230 @@
+"""``validate`` without ``--probe``: offline checks of config, plugin, profile and sibling tools.
+
+Registered in ``cli.HANDLERS`` by name (see ``cli._lazy``). Exit 0 when every check is ok (a
+warning never fails it), exit 12 with the normal output when a check fails; an invalid config
+never reaches this module (the loader exits 2 naming the key). No check makes a model call.
+
+The checks, in order: ``config``, ``plugin`` and ``profile`` (always: the bundled files or the
+custom ones), ``goals_file.<board>`` for each board with a ``goals_file``, ``ticketctl`` and
+``claude-session`` (the latter ``not needed`` unless the global ``rerank.enabled`` is true and
+``rerank.command`` is null). Child output is never echoed (it is untrusted); a check says what
+failed and, for a sibling, the exit code.
+
+TODO(#38): ``validate --probe`` (one real re-rank on the sample tickets; the ``probe`` object).
+TODO(#11): ``undelivered_events`` and the ``orphan_events`` warning come from the store.
+TODO(#21): ``whoami`` and ``fields check`` per configured site (they need the refresh's account
+reading); ``cron.env_file`` checks come with ``cron install`` (#31).
+"""
+
+from __future__ import annotations
+
+import re
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+from . import gateway, inputfile, render
+from .cli import Context, Outcome
+from .config import Config
+from .exitcodes import TqError
+from .plugin_check import bundled_plugin_dir, check_plugin_dir
+from .profile_check import allows_skill, load_profile
+
+CLAUDE_SESSION_FLOOR = (0, 37, 0)
+SIBLING_TIMEOUT = 30.0  # seconds for one ``--version`` call
+MESSAGE_MAX = 1024  # schemas/defs.json: check and warning messages
+GOALS_CAP = inputfile.GOALS_CAP
+_VERSION = re.compile(r"^(?P<tool>[a-z-]+) (?P<version>[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})$")
+
+Check = dict[str, Any]
+
+
+def _msg(text: str) -> str:
+    return render.sanitize_line(text, max_chars=MESSAGE_MAX)
+
+
+def _check(name: str, ok: bool, message: str | None = None) -> Check:
+    check: Check = {"name": name, "ok": ok}
+    if message is not None:
+        check["message"] = _msg(message)
+    return check
+
+
+def _warning(code: str, message: str) -> dict[str, str]:
+    return {"code": code, "message": _msg(message)}
+
+
+# --- plugin, profile, goals ----------------------------------------------------------------
+
+
+def _plugin_check(cfg: Config) -> Check:
+    custom = cfg.rerank.plugin_dir is not None
+    path = Path(cfg.rerank.plugin_dir) if cfg.rerank.plugin_dir else bundled_plugin_dir()
+    problems = check_plugin_dir(path, cfg.rerank.skill, custom=custom)
+    if problems:
+        extra = f" (and {len(problems) - 1} more)" if len(problems) > 1 else ""
+        return _check("plugin", False, problems[0] + extra)
+    return _check("plugin", True, "custom plugin directory" if custom else "bundled plugin")
+
+
+def _profile_check(cfg: Config) -> tuple[Check, list[dict[str, str]]]:
+    configured = cfg.rerank.permission_profile
+    path = Path(configured) if configured else bundled_plugin_dir() / "profiles" / "rank.yaml"
+    try:
+        profile = load_profile(path)
+    except TqError as err:
+        return _check("profile", False, err.message), []
+    warnings: list[dict[str, str]] = []
+    if not allows_skill(profile, cfg.rerank.skill):
+        warnings.append(
+            _warning(
+                "profile_skill_mismatch",
+                f"the permission profile has no allow rule Skill({cfg.rerank.skill})",
+            )
+        )
+    return _check("profile", True, "custom profile" if configured else "bundled profile"), warnings
+
+
+def _goals_checks(cfg: Config) -> list[Check]:
+    checks: list[Check] = []
+    for name, board in cfg.boards.items():
+        if board.goals_file is None:
+            continue
+        base = cfg.config_dir or Path()
+        try:
+            inputfile.read_text_file(
+                base / board.goals_file, cap=GOALS_CAP, what=f"boards.{name}.goals_file"
+            )
+        except TqError as err:
+            checks.append(_check(f"goals_file.{name}", False, err.message))
+        else:
+            checks.append(_check(f"goals_file.{name}", True))
+    return checks
+
+
+# --- sibling tools -------------------------------------------------------------------------
+
+
+def _parse_version(tool: str, stdout: str) -> str | None:
+    lines = stdout.strip().splitlines()
+    match = _VERSION.fullmatch(lines[0]) if len(lines) == 1 else None
+    return match["version"] if match and match["tool"] == tool else None
+
+
+def _sibling(tool: str, result_or_error: Any) -> tuple[Check, str | None]:
+    """The check and version of one ``<tool> --version`` call (a ToolResult or a TqError)."""
+    if isinstance(result_or_error, TqError):
+        return _check(tool, False, result_or_error.message), None
+    result: gateway.ToolResult = result_or_error
+    if result.returncode != 0:
+        return _check(tool, False, f"{tool} --version exited {result.lower_error()['exit']}"), None
+    version = _parse_version(tool, result.stdout)
+    if version is None:
+        return _check(tool, False, f"{tool} --version printed an unrecognized version"), None
+    return _check(tool, True, f"version {version}"), version
+
+
+def _call(tool: str, cfg: Config) -> Any:
+    try:
+        if tool == "ticketctl":
+            return gateway.ticketctl(
+                ["--version"],
+                pass_env=cfg.ticketctl.pass_env,
+                config=cfg.ticketctl.config,
+                timeout=SIBLING_TIMEOUT,
+            )
+        return gateway.claude_session(
+            ["--version"], pass_env=cfg.claude_session.pass_env, timeout=SIBLING_TIMEOUT
+        )
+    except TqError as err:
+        if err.code in ("tool_missing", "lower_failed"):
+            return err
+        raise
+
+
+def _version_tuple(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split("."))
+
+
+def _claude_session_needed(cfg: Config) -> bool:
+    return cfg.rerank.enabled and cfg.rerank.command is None
+
+
+# --- warnings ------------------------------------------------------------------------------
+
+
+def _weights_warning(cfg: Config) -> list[dict[str, str]]:
+    """``weights_differ``: the exact weight sums of the enabled boards are not all equal."""
+    sums = {
+        name: sum((Fraction(str(v)) for v in board.weights.model_dump().values()), Fraction(0))
+        for name, board in cfg.boards.items()
+        if board.enabled
+    }
+    if len(set(sums.values())) <= 1:
+        return []
+    shown = ", ".join(f"{name}={float(total):g}" for name, total in sums.items())
+    return [_warning("weights_differ", f"the weight sums of the boards differ: {shown}")]
+
+
+def _pass_env_warning(cfg: Config) -> list[dict[str, str]]:
+    shared = sorted(set(cfg.ticketctl.pass_env) & set(cfg.claude_session.pass_env))
+    if not shared:
+        return []
+    names = ", ".join(shared)
+    return [
+        _warning(
+            "pass_env_overlap",
+            f"ticketctl.pass_env and claude_session.pass_env both list: {names}",
+        )
+    ]
+
+
+# --- the command ---------------------------------------------------------------------------
+
+
+def _text(data: dict[str, Any]) -> str:
+    lines = []
+    for c in data["checks"]:
+        suffix = f": {c['message']}" if "message" in c else ""
+        lines.append(f"{'ok  ' if c['ok'] else 'FAIL'} {c['name']}{suffix}")
+    lines += [f"warning {w['code']}: {w['message']}" for w in data["warnings"]]
+    return "".join(f"{render.sanitize_line(line)}\n" for line in lines)
+
+
+def validate(ctx: Context) -> Outcome:
+    if ctx.args.probe:
+        # TODO(#38): run the probe and fill ``probe``; the offline checks below stay as they are.
+        raise TqError(
+            "not_implemented",
+            "ticket-queue validate --probe is not implemented yet (tracked by issue #38)",
+            details={"command": "validate --probe", "issue": 38},
+        )
+    cfg = ctx.cfg
+    checks: list[Check] = [_check("config", True, "valid")]
+    checks.append(_plugin_check(cfg))
+    profile_check, profile_warnings = _profile_check(cfg)
+    checks.append(profile_check)
+    checks += _goals_checks(cfg)
+    tc_check, tc_version = _sibling("ticketctl", _call("ticketctl", cfg))
+    checks.append(tc_check)
+    cs_version: str | None = None
+    if _claude_session_needed(cfg):
+        cs_check, cs_version = _sibling("claude-session", _call("claude-session", cfg))
+        if cs_version is not None and _version_tuple(cs_version) < CLAUDE_SESSION_FLOOR:
+            floor = ".".join(map(str, CLAUDE_SESSION_FLOOR))
+            older = f"version {cs_version} is older than {floor}"
+            cs_check = _check("claude-session", False, older)
+        checks.append(cs_check)
+    else:
+        checks.append(_check("claude-session", True, "not needed"))
+    ok = all(c["ok"] for c in checks)
+    data: dict[str, Any] = {
+        "ok": ok,
+        "checks": checks,
+        "claude_session_version": cs_version,
+        "ticketctl_version": tc_version,
+        "probe": None,
+        "undelivered_events": 0,  # TODO(#11): the outbox
+        "warnings": [*profile_warnings, *_weights_warning(cfg), *_pass_env_warning(cfg)],
+    }
+    return Outcome(exit_code=0 if ok else 12, data=data, text=_text(data))
