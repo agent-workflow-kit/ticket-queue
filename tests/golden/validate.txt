@@ -1,0 +1,5 @@
+ok   config: valid
+ok   plugin: bundled plugin
+ok   profile: bundled profile
+ok   ticketctl: version 0.42.2
+ok   claude-session: not needed
