@@ -252,9 +252,12 @@ class Tx:
 class Store:
     """An open store: one connection, one ``now``, read and write transactions."""
 
-    def __init__(self, directory: Path, conn: sqlite3.Connection, now: datetime) -> None:
+    def __init__(
+        self, directory: Path, conn: sqlite3.Connection, now: datetime, file_fd: int = -1
+    ) -> None:
         self.directory = directory
         self._conn: sqlite3.Connection | None = conn
+        self._file_fd = file_fd  # closed only after the connection (see ``open``)
         self.now = now
         self._active = False
 
@@ -280,9 +283,12 @@ class Store:
         conn: sqlite3.Connection | None = None
         try:
             _check_sidecars(dir_fd)
+            # Do NOT close file_fd while a connection to the file is open: POSIX locks belong to
+            # the process, so closing any descriptor on state.db releases the locks SQLite holds
+            # on it, and another process could then delete the WAL while this one still uses it.
             file_fd = logs._open_file(dir_fd, DB_NAME, os.O_RDWR, create=True) or -1
             assert file_fd >= 0
-            # both descriptors stay open until the end: the checked inode cannot be recycled
+            # the checked inode cannot be recycled while file_fd is open
             try:
                 conn = sqlite3.connect(
                     directory / DB_NAME,
@@ -304,17 +310,25 @@ class Store:
         except BaseException:
             if conn is not None:
                 conn.close()
+            if file_fd >= 0:
+                os.close(file_fd)  # after the connection: see the comment at the open
             raise
         finally:
-            if file_fd >= 0:
-                os.close(file_fd)
-            os.close(dir_fd)
-        return cls(directory, conn, now)
+            os.close(dir_fd)  # no SQLite file is opened through the directory descriptor
+        return cls(directory, conn, now, file_fd)
 
     def close(self) -> None:
         conn, self._conn = self._conn, None
         if conn is not None:
             conn.close()
+        file_fd, self._file_fd = self._file_fd, -1
+        if file_fd >= 0:
+            os.close(file_fd)  # only after the connection is closed
+
+    def __del__(self) -> None:
+        # a Store dropped without close(): still close the connection before the descriptor
+        if getattr(self, "_file_fd", -1) >= 0:
+            self.close()
 
     def __enter__(self) -> Store:
         return self

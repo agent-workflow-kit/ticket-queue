@@ -689,6 +689,38 @@ def test_concurrent_processes_open_a_fresh_store_and_share_one_seq_counter(
     assert mode(d) == 0o700 and mode(d / "state.db") == 0o600
 
 
+ONE_WRITE = """
+import sys
+from pathlib import Path
+from ticket_queue.store import Store
+with Store.open(Path(sys.argv[1])) as s:
+    with s.write() as tx:
+        tx.next_seq()
+"""
+
+
+def test_another_process_closing_its_store_leaves_the_wal_of_an_open_store(tmp_path: Path) -> None:
+    # Closing any descriptor on state.db drops the process's SQLite lock on it (POSIX locks are
+    # per process), so the process closing last would think it was alone and delete the WAL.
+    d = state(tmp_path)
+    with Store.open(d, now=NOW) as a:
+        with a.write() as tx:
+            assert tx.next_seq() == 1
+        child = run_child(ONE_WRITE, str(d), home=tmp_path)
+        try:
+            _, err = child.communicate(timeout=120)
+            assert child.returncode == 0, err
+        finally:
+            if child.poll() is None:
+                child.kill()  # exactly the process this test started
+                child.wait(timeout=30)
+        assert (d / "state.db-wal").exists()  # A still holds the database open
+        with a.write() as tx:
+            assert tx.next_seq() == 3
+    with Store.open(d, now=NOW) as s, s.read() as conn:
+        assert store.get_meta(conn, "seq") == "3"
+
+
 # --- the seq counter and the log ------------------------------------------------------------------
 
 
