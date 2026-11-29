@@ -412,3 +412,30 @@ def test_errors_validate_as_error_envelopes() -> None:
 
     for text in ("status =", "(" * 21, "title LIKE 3", "x" * 1001, "a\x00"):
         validate_against("cli/error.json", envelope(bad(text)))
+
+
+def test_fuzz_parse_only_raises_tqerror_and_evaluates_cleanly() -> None:
+    import random
+
+    from tests.queryhelpers import FakeTicket
+    from ticket_queue.query import evaluate
+
+    rng = random.Random(2024)
+    pieces = [
+        "(", ")", ",", "'", "''", " ", "AND", "OR", "NOT", "IN", "IS", "NULL", "LIKE", "me",
+        "true", "false", "=", "!=", "<>", "<", "<=", ">", ">=", "status", "labels", "text",
+        "due", "estimate", "blocked", "mine", "key", "'a%'", "'x'", "3", "-2d", "1w2d", "1.5",
+        "ORDER", "BY", "\\", "%", "_", "é", "-", ".",
+    ]  # fmt: skip
+    ticket = FakeTicket(status="x", labels=frozenset({"a"}), key="K-1")
+    parsed = 0
+    for _ in range(3000):
+        text = " ".join(rng.choice(pieces) for _ in range(rng.randint(0, 14)))
+        try:
+            q = parse(text)
+        except TqError as e:
+            assert e.exit_code == 2
+            continue
+        parsed += 1
+        evaluate(q, ticket)
+    assert parsed > 50
