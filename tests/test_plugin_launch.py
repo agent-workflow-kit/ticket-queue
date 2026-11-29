@@ -1,4 +1,4 @@
-"""Launch-time plugin handling: marker, effective marker, ownership rule, hash walker (issue #37)."""
+"""Launch-time plugin handling: marker, ownership rule, hash walker (issue #37)."""
 
 from __future__ import annotations
 
