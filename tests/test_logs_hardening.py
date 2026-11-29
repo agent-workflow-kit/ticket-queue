@@ -1058,3 +1058,63 @@ def test_export_to_a_closed_pipe_exits_zero_quietly(tmp_path: Path) -> None:
         proc.stderr.close()
         if proc.poll() is None:  # only the process this test started
             proc.kill()
+
+
+def test_parse_since_leading_zeros_are_a_value_not_a_length() -> None:
+    assert logs.parse_since("0000001d", NOW) == NOW - timedelta(days=1)
+    with pytest.raises(TqError):
+        logs.parse_since("1000000d", NOW)
+    with pytest.raises(TqError):
+        logs.parse_since("999999d", NOW)
+
+
+def test_files_and_directory_are_born_private_without_the_fchmod(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = make(tmp_path)
+    log.directory.parent.mkdir()
+    monkeypatch.setattr(os, "fchmod", lambda fd, mode: None)
+    old = os.umask(0o277)
+    try:
+        log.append(rec())
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE((log.directory / "log.jsonl").stat().st_mode) == 0o600
+    assert stat.S_IMODE((log.directory / "log.lock").stat().st_mode) == 0o600
+    assert stat.S_IMODE(log.directory.stat().st_mode) == 0o700
+
+
+def _current_umask() -> int:
+    current = os.umask(0)
+    os.umask(current)
+    return current
+
+
+def test_the_umask_is_restored_after_success(tmp_path: Path) -> None:
+    log = make(tmp_path)
+    log.directory.parent.mkdir()
+    old = os.umask(0o027)
+    try:
+        log.append(rec())
+        assert _current_umask() == 0o027
+    finally:
+        os.umask(old)
+
+
+def test_the_umask_is_restored_after_a_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = make(tmp_path)
+    log.directory.parent.mkdir()
+
+    def boom(fd: int, mode: int) -> None:
+        raise OSError(errno.EIO, "boom")
+
+    monkeypatch.setattr(os, "fchmod", boom)
+    old = os.umask(0o027)
+    try:
+        with pytest.raises((OSError, TqError)):
+            log.append(rec())
+        assert _current_umask() == 0o027
+    finally:
+        os.umask(old)

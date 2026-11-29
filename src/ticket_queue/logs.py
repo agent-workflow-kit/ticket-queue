@@ -418,11 +418,14 @@ def _open_directory(path: Path, *, create: bool) -> int | None:
         if not create:
             return None
         os.makedirs(path.parent, exist_ok=True)
+        old_umask = os.umask(0)  # born exactly 0700 whatever the caller's umask
         try:
             os.mkdir(path, DIR_MODE)
             created = True
         except FileExistsError:
             pass
+        finally:
+            os.umask(old_umask)
         try:
             fd = os.open(path, flags)
         except OSError as exc:
@@ -461,6 +464,7 @@ def _raw_open(dir_fd: int, name: str, flags: int, *, create: bool) -> int | None
     try:
         if create:
             for _ in range(3):  # a rival may create or delete the file between the two opens
+                old_umask = os.umask(0)  # born exactly 0600: no window for a rival
                 try:
                     fd = os.open(name, base | os.O_CREAT | os.O_EXCL, FILE_MODE, dir_fd=dir_fd)
                 except FileExistsError:
@@ -468,6 +472,8 @@ def _raw_open(dir_fd: int, name: str, flags: int, *, create: bool) -> int | None
                         return os.open(name, base, dir_fd=dir_fd)
                     except FileNotFoundError:
                         continue
+                finally:
+                    os.umask(old_umask)
                 try:
                     os.fchmod(fd, FILE_MODE)
                 except BaseException:
@@ -894,13 +900,15 @@ def parse_since(raw: str, now: datetime | None = None) -> datetime:
     try:
         rel = _RELATIVE.fullmatch(raw)
         if rel is not None:
-            if len(rel.group(1)) > 6:  # the same answer as 999999d, not the generic one
+            if int(rel.group(1)) > 999999:  # the same answer as 999999d, not the generic one
                 shown = render.sanitize_line(raw, max_chars=40)
                 raise TqError(
                     "invalid_argument",
                     f"--since must be at most 100 years (3153600000s), got '{shown}'",
                 )
-            return current - grammars.parse_duration(raw, "--since")
+            # leading zeros are not part of the value (the grammar caps the digit count)
+            canonical = f"{int(rel.group(1))}{raw[-1]}"
+            return current - grammars.parse_duration(canonical, "--since")
         if _DATE.fullmatch(raw):
             return datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=UTC)
         if _RFC3339.fullmatch(raw):
