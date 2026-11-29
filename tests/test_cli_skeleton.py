@@ -75,7 +75,7 @@ def test_registry_matches_the_interface_command_table() -> None:
 
 
 # Commands whose owner issue has landed (their handlers have their own tests).
-IMPLEMENTED = {"boards", "validate"}
+IMPLEMENTED = {"boards", "validate", "export"}
 
 
 @pytest.mark.parametrize("key", sorted(set(MINIMAL) - IMPLEMENTED))
