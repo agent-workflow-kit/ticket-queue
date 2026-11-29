@@ -69,7 +69,7 @@ _MAP_ENTRIES = 1024  # a config map is read up to this many entries (config caps
 _ONE = Fraction(1)
 _ZERO = Fraction(0)
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
-_TS = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2})T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+_TS = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 
 def round_half_up(value: Fraction, places: int) -> Decimal:
@@ -176,7 +176,7 @@ class Score:
 # -- reading the stored fields ----------------------------------------------------------------
 
 
-class _Fields:
+class FieldsView:
     """A stored ticket's fields as the signals read them (wrong shapes read as unknown)."""
 
     def __init__(self, ticket: StoredTicket) -> None:
@@ -222,7 +222,7 @@ def _value(signal: str, st: ScoreSettings, norm: Fraction, raw: str | None) -> T
     return _term(signal, st, "value", max(_ZERO, min(_ONE, norm)), raw)
 
 
-def _priority(f: _Fields, st: ScoreSettings) -> Term:
+def _priority(f: FieldsView, st: ScoreSettings) -> Term:
     if not f.known("priority"):
         return _unknown("priority", st)
     p = f.get("priority")
@@ -241,7 +241,7 @@ def _priority(f: _Fields, st: ScoreSettings) -> Term:
     return _value("priority", st, 1 - Fraction(rank, st.priority_levels - 1), shown)
 
 
-def _sprint(f: _Fields, st: ScoreSettings) -> Term:
+def _sprint(f: FieldsView, st: ScoreSettings) -> Term:
     sprints = f.get("sprints")
     if not f.known("sprints") or not isinstance(sprints, list):
         return _unknown("sprint", st)
@@ -255,13 +255,13 @@ def _sprint(f: _Fields, st: ScoreSettings) -> Term:
     return _value("sprint", st, _ZERO, None)
 
 
-def _link_key(f: _Fields, name: str) -> str | None:
+def _link_key(f: FieldsView, name: str) -> str | None:
     link = f.get(name)
     key = link.get("key") if isinstance(link, dict) else None
     return key[:_RAW_READ].upper() if isinstance(key, str) else None
 
 
-def _epic(f: _Fields, st: ScoreSettings) -> Term:
+def _epic(f: FieldsView, st: ScoreSettings) -> Term:
     n = len(st.prioritized_epics)
     best = _ZERO
     shown: str | None = None
@@ -275,7 +275,7 @@ def _epic(f: _Fields, st: ScoreSettings) -> Term:
     return _value("epic", st, best, shown)
 
 
-def _parse_date(text: object) -> date | None:
+def parse_date(text: object) -> date | None:
     if not isinstance(text, str) or not _DATE.fullmatch(text):
         return None
     try:
@@ -284,13 +284,13 @@ def _parse_date(text: object) -> date | None:
         return None
 
 
-def _due(f: _Fields, st: ScoreSettings, today: date) -> Term:
+def _due(f: FieldsView, st: ScoreSettings, today: date) -> Term:
     if not f.known("due_date"):
         return _unknown("due", st)
     raw = f.get("due_date")
     if raw is None:
         return _none("due", st)
-    due = _parse_date(raw)
+    due = parse_date(raw)
     if due is None:
         return _unknown("due", st, _display(raw))
     d = (due - today).days
@@ -303,7 +303,7 @@ def _due(f: _Fields, st: ScoreSettings, today: date) -> Term:
     return _value("due", st, norm, _display(raw))
 
 
-def _assignee(f: _Fields, st: ScoreSettings, account_id: str | None) -> Term:
+def _assignee(f: FieldsView, st: ScoreSettings, account_id: str | None) -> Term:
     if not account_id or not f.known("assignee"):
         return _unknown("assignee", st)
     who = f.get("assignee")
@@ -316,14 +316,22 @@ def _assignee(f: _Fields, st: ScoreSettings, account_id: str | None) -> Term:
     return _value("assignee", st, _ONE if mine else _ZERO, "me" if mine else "other")
 
 
-def _created_date(raw: object) -> date | None:
-    if not isinstance(raw, str):
+def parse_ts(raw: object) -> datetime | None:
+    """A strict ``YYYY-MM-DDTHH:MM:SSZ`` timestamp as an aware UTC datetime, else None."""
+    if not isinstance(raw, str) or not _TS.fullmatch(raw):
         return None
-    m = _TS.fullmatch(raw)
-    return _parse_date(m.group(1)) if m else None
+    try:
+        return datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    except ValueError:
+        return None
 
 
-def _age(f: _Fields, st: ScoreSettings, today: date) -> Term:
+def _created_date(raw: object) -> date | None:
+    moment = parse_ts(raw)
+    return None if moment is None else moment.date()
+
+
+def _age(f: FieldsView, st: ScoreSettings, today: date) -> Term:
     if not f.known("created"):
         return _unknown("age", st)
     raw = f.get("created")
@@ -334,7 +342,7 @@ def _age(f: _Fields, st: ScoreSettings, today: date) -> Term:
     return _value("age", st, Fraction(min(days, AGE_FULL_DAYS), AGE_FULL_DAYS), _display(raw))
 
 
-def _labels(f: _Fields, st: ScoreSettings) -> Term:
+def _labels(f: FieldsView, st: ScoreSettings) -> Term:
     labels = f.get("labels")
     total = _ZERO
     hits: list[str] = []
@@ -347,7 +355,7 @@ def _labels(f: _Fields, st: ScoreSettings) -> Term:
     return _value("labels", st, total, _display(",".join(hits)) if hits else None)
 
 
-def estimate_of(f: _Fields) -> Fraction | None:
+def estimate_of(f: FieldsView) -> Fraction | None:
     """The stored estimate as an exact number, or None when unknown, null or not finite."""
     if not f.known("estimate"):
         return None
@@ -361,7 +369,7 @@ def estimate_of(f: _Fields) -> Fraction | None:
     return Fraction(v)
 
 
-def _size(f: _Fields, st: ScoreSettings) -> Term:
+def _size(f: FieldsView, st: ScoreSettings) -> Term:
     est = estimate_of(f)
     if est is None:
         return _unknown("size", st)
@@ -379,7 +387,7 @@ def score_ticket(
     if now.tzinfo is None:
         raise ValueError("now must be timezone-aware")
     today = now.astimezone(UTC).date()
-    f = _Fields(ticket)
+    f = FieldsView(ticket)
     terms = (
         _priority(f, settings),
         _sprint(f, settings),

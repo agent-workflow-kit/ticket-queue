@@ -88,7 +88,7 @@ def sort_tickets[T](
     for item in rows:
         ev = Eval(fields(item), Budget())
         values.append([_value(ev, k) for k in keys])
-    idents = [_ident_key(ident(item)) for item in rows]
+    idents = [ident_key(ident(item)) for item in rows]
     order: Sequence[int] = sorted(range(len(rows)), key=idents.__getitem__)
     for pos in range(len(keys) - 1, -1, -1):
         desc = keys[pos].desc
@@ -102,7 +102,7 @@ def sort_tickets[T](
     return [rows[i] for i in order]
 
 
-def _ident_key(ident: tuple[str, str]) -> tuple[str, str, int, str]:
+def ident_key(ident: tuple[str, str]) -> tuple[str, str, int, str]:
     """(site, project, number, key): the key splits at its last '-' into an ASCII project and a
     numeric number (A-2 before A-10); a key without a numeric suffix (or with one over 18 digits)
     sorts by the whole key."""
