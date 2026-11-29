@@ -9,9 +9,13 @@ program fails the suite instead of passing tests the real thing would fail.
 
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import json
 import shlex
 import sys
+import time
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +23,44 @@ from . import pinned
 
 SOURCE = Path(__file__).parent / "fakebin"
 TOOLS = ("ticketctl", "claude-session")
+
+
+def floor_absent_flags() -> tuple[str, ...]:
+    """The flags newer than the claude-session 0.37.0 floor, as the fake declares them.
+
+    The fakes model claude-session 0.45.4; the 0.37.0 floor of ``docs/design.md`` is verified only
+    by the live checks. ``--implicit-done`` is absent in 0.37.0, ``--tools`` came with 0.45 and
+    ``forget --purge`` (with retention) with 0.42 (``num_turns`` in the outcome, 0.39, is a field,
+    not a flag). Handler tests call ``assert_no_floor_absent_flags`` on the invocation log.
+    """
+    path = str(SOURCE / "claude-session")
+    loader = importlib.machinery.SourceFileLoader("fake_claude_session_flags", path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return tuple(module.FLOOR_ABSENT_FLAGS)
+
+
+def assert_no_floor_absent_flags(log: Iterable[Mapping[str, Any] | list[str]]) -> None:
+    """Fail when a claude-session call in ``log`` passed a flag the 0.37.0 floor lacks.
+
+    ``log`` is ``FakeBins.invocations()`` (rows with ``tool`` and ``argv``) or a list of argvs.
+    Rows of another tool are ignored; a bare argv list is taken as a claude-session call.
+    """
+    absent = floor_absent_flags()
+    for row in log:
+        if isinstance(row, Mapping):
+            if row.get("tool") != "claude-session":
+                continue
+            argv = list(row["argv"])
+        else:
+            argv = list(row)
+        for token in argv:
+            flag = token.split("=", 1)[0]
+            assert flag not in absent, (
+                f"{flag} is newer than the claude-session 0.37.0 floor: {argv}"
+            )
 
 
 class FakeBins:
@@ -64,6 +106,24 @@ class FakeBins:
         pinned.validate(out, schema)
         if "error" in out and rule.get("exit", 0) == 0:
             raise AssertionError("an error envelope with exit 0")
+
+    # --- readiness ---
+
+    def wait_ready(self, tool: str, count: int = 1, timeout: float = 15.0) -> list[int]:
+        """Pids of the fake's runs that have installed their signal handlers (deterministic).
+
+        A fake appends its pid to ``ready-<tool>`` once its handlers are in place, so a test
+        signals only after this returns, never after a guessed sleep.
+        """
+        marker = self.path / f"ready-{tool}"
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if marker.exists():
+                pids = [int(x) for x in marker.read_text().split()]
+                if len(pids) >= count:
+                    return pids
+            time.sleep(0.01)
+        raise AssertionError(f"the fake {tool} never signalled readiness")
 
     # --- the invocation log ---
 

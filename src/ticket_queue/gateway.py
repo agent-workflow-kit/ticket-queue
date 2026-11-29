@@ -28,6 +28,7 @@ import json
 import os
 import re
 import selectors
+import shutil
 import signal
 import subprocess
 import threading
@@ -125,6 +126,8 @@ def to_tq_error(exc: GatewayError, tool: str) -> TqError:
 
 
 def _check_names(names: Sequence[str]) -> list[str]:
+    if isinstance(names, str | bytes):
+        raise TypeError("pass_env must be a list of names, not a single string")
     for name in names:
         if not isinstance(name, str) or not _ENV_NAME.fullmatch(name):
             raise ValueError(f"invalid environment variable name: {name!r}")
@@ -195,7 +198,8 @@ def _check_argv(argv: Sequence[str]) -> list[str]:
 # --- the process runner --------------------------------------------------------------------
 
 _live: dict[int, subprocess.Popen[bytes]] = {}
-_live_lock = threading.Lock()
+# Reentrant: ``stop_tracked`` runs from a signal handler on the thread that may hold the lock.
+_live_lock = threading.RLock()
 
 
 def _spawn(
@@ -216,6 +220,14 @@ def _spawn(
     )
 
 
+def _resolves(name: str, env: Mapping[str, str], cwd: str | None) -> bool:
+    """Whether ``name`` names an existing file, the way the child's own ``PATH`` would find it."""
+    if "/" in name:
+        path = name if os.path.isabs(name) or cwd is None else os.path.join(cwd, name)
+        return os.path.isfile(path)
+    return shutil.which(name, path=env.get("PATH", "")) is not None
+
+
 def _leader_exited(proc: subprocess.Popen[bytes]) -> bool:
     """Whether the leader has exited, without reaping it where ``waitid`` allows."""
     if proc.returncode is not None:
@@ -224,13 +236,18 @@ def _leader_exited(proc: subprocess.Popen[bytes]) -> bool:
         try:
             done = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
         except ChildProcessError:
+            # Already reaped elsewhere (``SIGCHLD`` ignored): the leader is gone; ``wait`` then
+            # reports status 0 and a later group kill is a best effort on a group that may be empty.
             return True
         return done is not None
     return proc.poll() is not None
 
 
 def _killpg(proc: subprocess.Popen[bytes], sig: int) -> None:
-    # The leader is not reaped yet (or its group still has members), so the group id is ours.
+    # The leader is not reaped yet (or its group still has members), so the group id is ours. A
+    # reaped leader (returncode set) means the id may be reused: never signal it then.
+    if proc.returncode is not None:
+        return
     try:
         os.killpg(proc.pid, sig)
     except (ProcessLookupError, PermissionError):
@@ -252,10 +269,11 @@ def stop_tracked(term_grace: float = 0.0) -> int:
     """Kill the process group of every child still running (for a SIGINT or SIGTERM handler).
 
     Only children this module started and has not reaped are touched. The running ``run`` call
-    reaps them. Returns how many groups were signalled.
+    reaps them. Returns how many groups were signalled. Safe to call from a signal handler: the
+    lock is reentrant, so a handler interrupting ``run`` while it holds the lock cannot deadlock.
     """
     with _live_lock:
-        procs = list(_live.values())
+        procs = [p for p in _live.values() if p.returncode is None]
     for proc in procs:
         if term_grace > 0:
             _killpg(proc, signal.SIGTERM)
@@ -299,9 +317,13 @@ def run(
     if timeout <= 0 or max_output <= 0:
         raise ValueError("a positive timeout and output cap are required")
     payload = None if stdin is None else stdin.encode("utf-8", errors="surrogateescape")
+    if cwd is not None and not os.path.isdir(cwd):
+        raise SpawnFailed(f"{args[0]}: working directory {cwd!r} is not a directory", argv0=args[0])
     try:
         proc = _spawn(args, child_env, cwd, payload is not None)
     except (FileNotFoundError, NotADirectoryError) as exc:
+        if _resolves(args[0], child_env, cwd):  # it exists: a bad shebang interpreter, say
+            raise SpawnFailed(f"{args[0]}: {exc.strerror}", argv0=args[0]) from exc
         raise ToolNotFound(f"{args[0]}: {exc.strerror}", argv0=args[0]) from exc
     except OSError as exc:
         raise SpawnFailed(f"{args[0]}: {exc.strerror}", argv0=args[0]) from exc
@@ -430,11 +452,13 @@ class ToolResult:
         error = self.error or {}
         code = error.get("code")
         reason = error.get("reason")
+        # The schema wants exit >= 0 and code/reason of at most 64 characters.
+        exit_code = self.returncode if self.returncode >= 0 else 128 - self.returncode
         return {
             "tool": self.tool,
-            "exit": self.returncode,
-            "code": code if isinstance(code, str) else None,
-            "reason": reason if isinstance(reason, str) else None,
+            "exit": exit_code,
+            "code": code[:64] if isinstance(code, str) else None,
+            "reason": reason[:64] if isinstance(reason, str) else None,
         }
 
 

@@ -9,6 +9,7 @@ import jsonschema
 import pytest
 
 from tests import pinned
+from tests.fakes import ticket
 
 RECORDED = json.loads(
     (Path(__file__).parent / "pinned" / "recorded" / "claude-session-0.45.4.json").read_text()
@@ -62,3 +63,16 @@ def test_real_claude_session_output_validates_against_the_pinned_schema(
     command: str, schema: str
 ) -> None:
     pinned.validate(RECORDED[command], schema)
+
+
+def test_date_time_and_uri_formats_are_really_checked() -> None:
+    checker = pinned.format_checker()
+    assert "date-time" in checker.checkers and "uri" in checker.checkers
+    whoami = {"site": "main", "account_id": "a", "display_name": None, "source": "cache"}
+    pinned.validate(whoami, "ticketctl/cli/whoami.json")
+    good = ticket("ABC-1")
+    pinned.validate(good, "ticketctl/defs.json#/$defs/ticket")
+    with pytest.raises(jsonschema.ValidationError):
+        pinned.validate({**good, "created": "yesterday"}, "ticketctl/defs.json#/$defs/ticket")
+    with pytest.raises(jsonschema.ValidationError):
+        pinned.validate({**good, "url": "not a uri"}, "ticketctl/defs.json#/$defs/ticket")

@@ -49,7 +49,7 @@ def process_launches(
         stub.chmod(0o755)
     monkeypatch.setenv("PATH", f"{poison}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}")
     launches = procguard.Launches()
-    undo = procguard.install(launches)
+    undo = procguard.install(launches, str(poison))
     try:
         yield launches
     finally:

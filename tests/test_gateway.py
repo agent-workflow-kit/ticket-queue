@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import stat
 import sys
 import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -88,12 +91,20 @@ def test_default_environment_is_never_the_process_environment(
     assert env["LC_ALL"] == "C" and env["HOME"] == os.environ["HOME"]
 
 
+XDG = {
+    "XDG_CONFIG_HOME": "/c",
+    "XDG_STATE_HOME": "/s",
+    "XDG_DATA_HOME": "/d",
+    "XDG_CACHE_HOME": "/k",
+    "XDG_RUNTIME_DIR": "/r",
+}
+
+
 def test_ticketctl_env_is_the_allowlist_plus_ticketctl_names_and_pass_env() -> None:
     environ = {
         "PATH": "/p",
         "HOME": "/h",
-        "XDG_CONFIG_HOME": "/c",
-        "XDG_STATE_HOME": "/s",
+        **XDG,
         "LC_ALL": "en_US.UTF-8",
         "TICKETCTL_CONFIG": "x",
         "TOKEN_A": "a",
@@ -102,12 +113,11 @@ def test_ticketctl_env_is_the_allowlist_plus_ticketctl_names_and_pass_env() -> N
         "TICKET_QUEUE_Y": "y",
         "LANG": "x",
     }
-    env = gateway.ticketctl_env(["TOKEN_A", "MISSING"], environ)
+    env = gateway.ticketctl_env(["TOKEN_A", "MISSING", "LC_ALL"], environ)
     assert env == {
         "PATH": "/p",
         "HOME": "/h",
-        "XDG_CONFIG_HOME": "/c",
-        "XDG_STATE_HOME": "/s",
+        **XDG,
         "LC_ALL": "C",
         "TICKETCTL_CONFIG": "x",
         "TOKEN_A": "a",
@@ -118,12 +128,20 @@ def test_claude_session_env_never_carries_ticketctl_names() -> None:
     environ = {
         "PATH": "/p",
         "HOME": "/h",
+        **XDG,
+        "LC_ALL": "en_US.UTF-8",
         "TICKETCTL_CONFIG": "x",
         "TOKEN_A": "a",
         "ANTHROPIC_API_KEY": "k",
     }
-    env = gateway.claude_session_env(["ANTHROPIC_API_KEY"], environ)
-    assert env == {"PATH": "/p", "HOME": "/h", "LC_ALL": "C", "ANTHROPIC_API_KEY": "k"}
+    env = gateway.claude_session_env(["ANTHROPIC_API_KEY", "LC_ALL"], environ)
+    assert env == {
+        "PATH": "/p",
+        "HOME": "/h",
+        **XDG,
+        "LC_ALL": "C",
+        "ANTHROPIC_API_KEY": "k",
+    }
 
 
 @pytest.mark.parametrize("name", ["", "A=B", "1A", "A B", "A\0", "x" * 129])
@@ -132,6 +150,14 @@ def test_pass_env_names_are_validated(name: str) -> None:
         gateway.ticketctl_env([name], {})
     with pytest.raises(ValueError):
         gateway.claude_session_env([name], {})
+
+
+@pytest.mark.parametrize("names", ["PATH", b"PATH"])
+def test_a_bare_string_pass_env_is_refused_not_read_char_by_char(names: Any) -> None:
+    with pytest.raises(TypeError):
+        gateway.ticketctl_env(names, {"P": "1"})
+    with pytest.raises(TypeError):
+        gateway.claude_session_env(names, {"P": "1"})
 
 
 # --- deadline, output cap, process groups ------------------------------------------------
@@ -221,6 +247,78 @@ def test_stop_tracked_kills_running_children_and_run_returns_the_signal_exit() -
     assert done.returncode == -9
 
 
+def test_stop_tracked_from_a_signal_handler_while_the_lock_is_held_does_not_deadlock() -> None:
+    called: list[int] = []
+
+    def handler(_signum: int, _frame: object) -> None:
+        called.append(gateway.stop_tracked())
+
+    def too_slow(_signum: int, _frame: object) -> None:
+        raise AssertionError("stop_tracked deadlocked on the live-process lock")
+
+    old_usr = signal.signal(signal.SIGUSR1, handler)
+    old_alrm = signal.signal(signal.SIGALRM, too_slow)
+    signal.alarm(10)
+    try:
+        with gateway._live_lock:
+            signal.raise_signal(signal.SIGUSR1)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGUSR1, old_usr)
+        signal.signal(signal.SIGALRM, old_alrm)
+    assert called == [0]
+
+
+class _Reaped:
+    """A ``Popen`` look-alike whose leader was already reaped (its pid may be reused)."""
+
+    pid = 2**22 + 12345
+    returncode = 0
+
+
+def test_a_reaped_leader_is_never_signalled(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: sent.append((pgid, sig)))
+    reaped: Any = _Reaped()
+    gateway._killpg(reaped, signal.SIGKILL)
+    monkeypatch.setitem(gateway._live, reaped.pid, reaped)
+    assert gateway.stop_tracked(term_grace=0.0) == 0
+    assert sent == []
+
+
+def test_a_missing_working_directory_is_spawn_failed_not_tool_missing(tmp_path: Path) -> None:
+    with pytest.raises(gateway.SpawnFailed):
+        gateway.run(py("pass"), cwd=str(tmp_path / "nope"))
+    with pytest.raises(TqError) as info:
+        gateway.ticketctl(["whoami"], cwd=str(tmp_path / "nope"))
+    assert info.value.code == "lower_failed" and info.value.code != "tool_missing"
+
+
+def test_a_broken_shebang_is_spawn_failed_and_a_missing_program_is_tool_missing(
+    tmp_path: Path,
+) -> None:
+    script = tmp_path / "tool"
+    script.write_text("#!/nonexistent/interpreter\n")
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    with pytest.raises(gateway.SpawnFailed):
+        gateway.run([str(script)])
+    with pytest.raises(gateway.ToolNotFound):
+        gateway.run([str(tmp_path / "absent")])
+    with pytest.raises(gateway.ToolNotFound):
+        gateway.run(["absent-tool-name"], env={"PATH": str(tmp_path)})
+
+
+def test_sigchld_ignored_still_returns_the_output_and_leaves_no_children() -> None:
+    old = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        done = gateway.run(py("print('hi')"), timeout=30)
+        with pytest.raises(ChildProcessError):
+            os.waitpid(-1, os.WNOHANG)  # nothing of ours is left to reap
+    finally:
+        signal.signal(signal.SIGCHLD, old)
+    assert done.stdout == "hi\n"
+
+
 def test_an_exception_while_waiting_kills_the_group(monkeypatch: pytest.MonkeyPatch) -> None:
     def boom(*_a: object, **_k: object) -> str | None:
         raise KeyboardInterrupt
@@ -269,6 +367,37 @@ def test_failure_envelope_is_a_result_with_lower_error(fakebin: FakeBins) -> Non
         "code": "not_found",
         "reason": None,
     }
+
+
+LOWER_ERROR = {"$ref": "ticket-queue/defs.json#/$defs/lower_error"}
+
+
+def _check_lower_error(doc: dict[str, Any]) -> None:
+    import json as _json
+
+    import jsonschema
+    from referencing import Registry, Resource
+
+    defs = _json.loads((Path(__file__).parent.parent / "schemas" / "defs.json").read_text())
+    registry: Any = Registry().with_resource(defs["$id"], Resource.from_contents(defs))
+    jsonschema.Draft202012Validator(LOWER_ERROR, registry=registry).validate(doc)
+
+
+def test_lower_error_of_a_killed_child_is_128_plus_the_signal_and_validates() -> None:
+    done = gateway.run(py("import os, signal; os.kill(os.getpid(), signal.SIGKILL)"))
+    assert done.returncode == -9
+    result = gateway.ToolResult("ticketctl", [], done.returncode, "", "", None)
+    doc = result.lower_error()
+    assert doc["exit"] == 137
+    _check_lower_error(doc)
+
+
+def test_lower_error_truncates_long_code_and_reason_to_the_schema_bound() -> None:
+    envelope = {"error": {"code": "c" * 200, "reason": "r" * 70}}
+    result = gateway.ToolResult("claude-session", [], 12, "", "", envelope)
+    doc = result.lower_error()
+    assert doc["code"] == "c" * 64 and doc["reason"] == "r" * 64
+    _check_lower_error(doc)
 
 
 def test_non_json_output_gives_no_data(fakebin: FakeBins) -> None:
@@ -335,6 +464,18 @@ def test_a_child_over_the_deadline_is_lower_failed_deadline(
     assert "TQ" not in err.message
 
 
+def test_the_default_deadline_applies_when_no_timeout_is_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gateway, "DEFAULT_TIMEOUT", 0.5)
+    monkeypatch.setattr(gateway, "TERM_GRACE", 0.2)
+    with pytest.raises(gateway.DeadlineExceeded) as info:
+        gateway.run(py("import time; time.sleep(60)"))
+    assert info.value.timeout == 0.5
+    err = gateway.to_tq_error(info.value, "ticketctl")
+    assert err.details["timeout_s"] == 0.5 and err.reason == "deadline"
+
+
 def test_default_deadline_is_300_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[float | None] = []
 
@@ -376,3 +517,68 @@ def test_ticket_text_in_stdin_never_reaches_argv_or_env(monkeypatch: pytest.Monk
     gateway.claude_session(["start", "--json"], stdin=f"title {CANARY}")
     assert [c.stdin for c in rec.calls] == [f"title {CANARY}"] * 2
     assert_no_ticket_text(CANARY, rec)
+
+
+# --- the boundary is kept: handlers look the gateway up at call time, nothing else spawns ----
+
+SRC = Path(__file__).parent.parent / "src" / "ticket_queue"
+PROCESS_MODULES = {"subprocess", "multiprocessing", "pty"}
+
+
+def _sources() -> list[Path]:
+    return sorted(p for p in SRC.rglob("*.py") if p.name != "gateway.py" or p.parent != SRC)
+
+
+def _imports(path: Path) -> list[tuple[str, str | None, int]]:
+    """``(module, name or None, line)`` for every import of the file, relative ones resolved."""
+    import ast
+
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    package = ["ticket_queue", *path.relative_to(SRC).parent.parts]
+    found: list[tuple[str, str | None, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found += [(alias.name, None, node.lineno) for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base = package[: len(package) - node.level + 1] if node.level else []
+            module = ".".join([*base, *([node.module] if node.module else [])])
+            found += [(module, alias.name, node.lineno) for alias in node.names]
+    return found
+
+
+def test_handlers_never_import_gateway_functions_by_name() -> None:
+    """``from .gateway import run`` would freeze the function a test replaces with a monkeypatch."""
+    bad = [
+        f"{p.relative_to(SRC)}:{line}: from {module} import {name}"
+        for p in _sources()
+        for module, name, line in _imports(p)
+        if module == "ticket_queue.gateway" and name is not None and name[:1].islower()
+    ]
+    assert bad == [], "import the module (`from . import gateway`) and call gateway.<name>()"
+
+
+def test_nothing_but_the_gateway_imports_a_process_module() -> None:
+    bad = [
+        f"{p.relative_to(SRC)}:{line}: {module}"
+        for p in _sources()
+        for module, _, line in _imports(p)
+        if module.split(".")[0] in PROCESS_MODULES
+    ]
+    assert bad == []
+
+
+def test_the_boundary_checks_catch_a_violation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pkg = tmp_path / "src"
+    (pkg / "sub").mkdir(parents=True)
+    (pkg / "sub" / "bad.py").write_text(
+        "from ..gateway import run\nfrom ticket_queue.gateway import ticketctl\n"
+        "import subprocess\nfrom . import gateway\nfrom ..gateway import ToolResult\n"
+    )
+    monkeypatch.setitem(globals(), "SRC", pkg)
+    found = _imports(pkg / "sub" / "bad.py")
+    assert ("ticket_queue.gateway", "run", 1) in found
+    assert ("ticket_queue.gateway", "ticketctl", 2) in found
+    assert ("subprocess", None, 3) in found
+    assert ("ticket_queue.sub", "gateway", 4) in found

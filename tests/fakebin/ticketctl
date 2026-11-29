@@ -3,22 +3,33 @@
 """Fake ticketctl for ticket-queue's tests (read commands only).
 
 Pinned to ticketctl v0.42.2 (tests/pinned/MANIFEST.json). It copies the real program's argv
-grammar, exit codes, ``--json`` envelope and printing rules (one line, sorted keys, ASCII) for
-``--version``, ``whoami``, ``get``, ``search`` and ``fields check``; every other real command
-exits 1 with an ``internal`` envelope so a stray write call fails loudly.
+grammar (the global flags are read from anywhere in argv first, exactly as the real pre-pass does;
+no option abbreviations), exit codes, ``--json`` envelope and printing rules (one line, sorted
+keys, ASCII) for ``--version``, ``whoami``, ``get``, ``search`` and ``fields check``; every other
+real command exits 1 with an ``internal`` envelope so a stray write call fails loudly. Flags it
+cannot model faithfully (``--query``, ``--text``, ``--text-file``, a duration for ``--updated-since``
+or ``--created-since``) exit 1 ``internal`` ("the fake ticketctl does not implement <flag>"); a
+raw ``--jql`` or ``--jql-file`` is not evaluated and matches every ticket of the selected site.
+The fake models 0.42.2; the 0.37.0 floor is checked only by live tests.
 
 State lives next to this script (the real child environment is scrubbed, so no variable can
 carry it): ``fake-<tool>.json`` is the scenario the test wrote, ``invocations.jsonl`` the call log
-(argv, the whole environment, stdin when an argument is ``-``, cwd). ``tests/fakes.py`` owns both.
+(argv, the whole environment, stdin when an argument is ``-``, cwd) and ``ready-ticketctl`` a line
+per start, written once the SIGINT handler is installed (tests wait for it before signalling).
+``tests/fakes.py`` owns them.
 
-Scenario keys (all optional): ``version``, ``sites``, ``account``, ``tickets``, ``aliases``,
-``key_errors``, ``reject_fields``, ``field_problems`` and ``responses``, a list of canned
-replies ``{"match": [argv tokens that must all be present], "exit", "stdout" (object or text),
-"stderr", "sleep", "flood_bytes", "ignore_term", "times"}`` used before any built-in handling.
+Scenario keys (all optional): ``version``, ``sites`` (a list of names, or a map of name to
+``{"projects": [...], "url": "https://host", "allow_http": bool}``), ``default_site``,
+``account``, ``tickets``, ``aliases``, ``key_errors``, ``reject_fields``, ``field_problems`` and
+``responses``, a list of canned replies ``{"match": [argv tokens that must all be present],
+"exit", "stdout" (object or text), "stderr", "sleep", "flood_bytes", "ignore_term", "times"}``
+used before any built-in handling.
 """
 
 import argparse
 import base64
+import binascii
+import datetime
 import hashlib
 import json
 import os
@@ -26,21 +37,65 @@ import re
 import signal
 import sys
 import time
+import unicodedata
+from urllib.parse import urlsplit
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 SCENARIO = os.path.join(HERE, "fake-ticketctl.json")
 LOG = os.path.join(HERE, "invocations.jsonl")
-KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*-[0-9]+$")
+READY = os.path.join(HERE, "ready-ticketctl")
+PROG = "ticketctl"
+VERSION = "0.42.2"
 STATUS_CATEGORIES = ("new", "indeterminate", "done")
-TICKET_FIELDS = (
-    "key,site,url,id,requested_key,type,title,description,description_adf,status,resolution,"
-    "assignee,reporter,priority,estimate,acceptance_criteria,labels,sprints,parent,epic,links,"
-    "blocked,due_date,created,updated,resolved,comments,attachments,fields,incomplete"
+PROPERTIES = (
+    "url,id,type,title,description,description_adf,status,resolution,assignee,reporter,priority,"
+    "estimate,acceptance_criteria,labels,sprints,parent,epic,links,blocked,due_date,created,"
+    "updated,resolved,comments,attachments,fields,incomplete"
 ).split(",")
+ALWAYS = ("key", "site", "requested_key")
+GET_DEFAULT = tuple(p for p in PROPERTIES if p not in ("comments", "description_adf"))
+SEARCH_DEFAULT = tuple(
+    p
+    for p in PROPERTIES
+    if p in {"type", "title", "status", "assignee", "priority", "estimate", "sprints", "parent",
+             "labels", "updated"}
+)  # fmt: skip
+MAX_NAMES = 100
+MAX_COMMENTS = 50
 REAL_COMMANDS = (
     "attachment-add attachment-download browse changelog comment comment-delete comment-edit "
     "comments create export get resolution-backfill search sites transition transitions update "
     "validate whoami fields link sprint sprints"
+).split()
+IMPLEMENTED = ("whoami", "get", "search", "fields")
+TICKET_KEY = re.compile(r"(?=.{1,64}$)[A-Z][A-Z0-9_]*-[0-9]+")
+PROJECT_KEY = re.compile(r"(?=.{1,64}$)[A-Z][A-Z0-9_]*")
+SITE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+BROWSE_PATH = re.compile(r"/browse/([A-Z][A-Z0-9_]*-[0-9]+)/?")
+ACTOR = re.compile(r"(?:human|auto):[A-Za-z0-9._@-]{1,64}")
+DECISION_ID = re.compile(r"[A-Za-z0-9._:@/-]{1,128}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+HOOK_NAME = re.compile(
+    r"(?:pre|post)-(?:transition|comment-edit|comment-delete|comment|attachment-add"
+    r"|resolution-backfill|create|update|sprint|link)"
+)
+DURATION = re.compile(r"(0|[1-9][0-9]{0,8})(ms|s|m|h|d)?")
+UNITS = {None: 1, "ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400}
+SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+INTEGER = re.compile(r"-?[0-9]+", re.ASCII)
+SINCE_DURATION = re.compile(r"[0-9]{1,4}[mhdw]")
+SINCE_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+SINCE_TS = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})"
+)
+ORDER_FIELD = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+LOGICAL = {
+    "estimate", "acceptance_criteria", "sprint", "parent", "epic", "labels", "priority",
+    "assignee", "resolution", "due_date", "updated", "created",
+}  # fmt: skip
+SEQUENCES = (
+    "project status status_category assignee sprint label parent type priority key not_status "
+    "not_label not_parent not_type"
 ).split()
 
 
@@ -58,6 +113,11 @@ def log_call(argv):
         entry["stdin"] = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
     with open(LOG, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry, ensure_ascii=True) + "\n")
+
+
+def mark_ready():
+    with open(READY, "a", encoding="utf-8") as fh:
+        fh.write(f"{os.getpid()}\n")
 
 
 def emit(obj, code):
@@ -86,110 +146,427 @@ def usage(message, reason="invalid_argument"):
     return Fail(2, "usage", reason, message)
 
 
+def invalid(reason, message, details=None):
+    return Fail(22, "invalid_request", reason, message, details=details)
+
+
+def not_implemented(what):
+    return Fail(1, "internal", None, "the fake ticketctl does not implement " + what)
+
+
+# --- argv: the global pre-pass (flags.py) ---------------------------------------------------
+
+
+class ArgError(Exception):
+    pass
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message):
-        raise usage(message)
+        raise ArgError(message)
 
 
-def add_globals(p, suppress):
-    d = argparse.SUPPRESS if suppress else None
-    p.add_argument("--json", action="store_true", default=d if suppress else False)
-    p.add_argument("--config", metavar="PATH", default=d)
-    p.add_argument("--site", metavar="NAME", default=d)
-    p.add_argument("--verbose", action="store_true", default=d if suppress else False)
-    p.add_argument("--quiet", action="store_true", default=d if suppress else False)
-    p.add_argument("--timeout", metavar="DURATION", default=d)
+def pattern_arg(regex, what):
+    def check(value):
+        if not regex.fullmatch(value):
+            raise argparse.ArgumentTypeError("invalid " + what)
+        return value
+
+    return check
 
 
-def build_parser():
-    p = Parser(prog="ticketctl", add_help=True)
-    p.add_argument("--version", action="store_true")
-    add_globals(p, False)
-    sub = p.add_subparsers(dest="command", metavar="<command>", parser_class=Parser)
-    subs = {}
-    for name in REAL_COMMANDS:  # the real order, so "invalid choice" lists the same names
-        subs[name] = sub.add_parser(name, add_help=name in ("whoami", "get", "search", "fields"))
-        if name not in ("whoami", "get", "search", "fields"):
-            subs[name].add_argument("rest", nargs=argparse.REMAINDER)
-    w, g, s, f = subs["whoami"], subs["get"], subs["search"], subs["fields"]
-    add_globals(w, True)
-    w.add_argument("--refresh", action="store_true")
-    add_globals(g, True)
-    g.add_argument("keys", nargs="+", metavar="KEY")
-    g.add_argument("--fields")
-    g.add_argument("--comments", type=int)
-    g.add_argument("--include-adf", action="store_true")
-    add_globals(s, True)
-    for flag in ("project", "status", "assignee", "sprint", "label", "parent",
-                 "type", "priority", "key", "not-status", "not-label", "not-parent", "not-type"):
-        s.add_argument("--" + flag, action="append", default=[])
-    s.add_argument("--status-category", action="append", default=[], choices=STATUS_CATEGORIES)
-    s.add_argument("--query")
-    s.add_argument("--jql")
-    s.add_argument("--jql-file")
-    s.add_argument("--text")
-    s.add_argument("--text-file")
-    s.add_argument("--updated-since")
-    s.add_argument("--created-since")
-    s.add_argument("--order-by")
-    s.add_argument("--limit", type=int, default=50)
-    s.add_argument("--fields")
-    s.add_argument("--count", action="store_true")
-    s.add_argument("--cursor")
-    add_globals(f, True)
-    fs = f.add_subparsers(dest="fields_command", metavar="<subcommand>", parser_class=Parser)
-    fc = fs.add_parser("check")
-    add_globals(fc, True)
+def uint_arg(max_digits, what):
+    regex = re.compile("[0-9]{1,%d}" % max_digits)
+
+    def check(value):
+        if not regex.fullmatch(value):
+            raise argparse.ArgumentTypeError("invalid %s (a non-negative integer)" % what)
+        return int(value)
+
+    return check
+
+
+count_arg = uint_arg(9, "number")
+
+
+def comments_arg(text):
+    if not INTEGER.fullmatch(text):
+        raise argparse.ArgumentTypeError("invalid number (an integer)")
+    try:
+        return int(text)
+    except ValueError:
+        return -1 if text.startswith("-") else 10**18
+
+
+def duration_arg(value):
+    match = DURATION.fullmatch(value) if len(value) <= 12 else None
+    if match is None:
+        raise argparse.ArgumentTypeError(
+            "invalid duration: must be an integer with a unit (ms, s, m, h, d) or a bare integer of seconds"
+        )
+    seconds = int(match.group(1)) * UNITS[match.group(2)]
+    if seconds == 0:
+        raise argparse.ArgumentTypeError("invalid duration: must be greater than zero")
+    if seconds < 1:
+        raise argparse.ArgumentTypeError("invalid duration: must be at least 1s")
+    if seconds > 86400:
+        raise argparse.ArgumentTypeError("invalid duration: must be at most 24h")
+    return seconds
+
+
+def hook_arg(value):
+    name, sep, command = value.partition("=")
+    if not sep or not command or not HOOK_NAME.fullmatch(name):
+        raise argparse.ArgumentTypeError("invalid hook (use <name>=<command>)")
+    if len(command) > 4096:
+        raise argparse.ArgumentTypeError("invalid hook (the command is too long)")
+    forbidden = {"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"}
+    if any(ch != "\t" and unicodedata.category(ch) in forbidden for ch in command):
+        raise argparse.ArgumentTypeError("invalid hook (the command holds a control character)")
+    return value
+
+
+def global_parser(version):
+    p = Parser(prog=PROG, add_help=False, allow_abbrev=False)
+    p.add_argument("--version", action="version", version="%s %s" % (PROG, version))
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--config", metavar="PATH")
+    p.add_argument("--site", metavar="NAME")
+    p.add_argument("--verbose", action="store_true")
+    p.add_argument("--quiet", action="store_true")
+    p.add_argument("--timeout", type=duration_arg, metavar="DURATION")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--run-hooks", action="store_true")
+    p.add_argument("--yes", action="store_true")
+    p.add_argument("--expect-plan", type=pattern_arg(SHA256, "sha256"), metavar="SHA256")
+    p.add_argument("--actor", type=pattern_arg(ACTOR, "actor"))
+    p.add_argument("--decision-id", action="append", default=[], type=pattern_arg(DECISION_ID, "decision id"))
+    p.add_argument("--override-escalation", action="store_true")
+    p.add_argument("--hook", action="append", default=[], type=hook_arg, metavar="NAME=COMMAND")
     return p
 
 
-def pick_site(args, sc):
-    sites = sc.get("sites", ["main"])
-    if args.site is not None:
-        if args.site not in sites:
-            raise Fail(22, "invalid_request", "unknown_site", "unknown site: " + args.site)
-        return args.site
-    if len(sites) == 1:
-        return sites[0]
-    raise Fail(21, "ambiguous_site", None, "several sites are configured; pass --site",
-               details={"candidates": sites})
+FLAG_OPTS = frozenset(
+    {"--version", "--json", "--verbose", "--quiet", "--dry-run", "--run-hooks", "--yes", "--override-escalation"}
+)
+VALUE_OPTS = frozenset({"--config", "--site", "--timeout", "--expect-plan", "--actor", "--decision-id", "--hook"})
+WRITE_ONLY = (
+    "--yes", "--dry-run", "--run-hooks", "--expect-plan", "--actor", "--decision-id",
+    "--override-escalation", "--hook",
+)  # fmt: skip
 
 
-def project(ticket, fields):
-    if not fields:
-        return dict(ticket)
-    keep = set(fields) | {"key", "site"}
+def split_argv(argv):
+    if "--" in argv:
+        i = list(argv).index("--")
+        return list(argv[:i]), list(argv[i:])
+    return list(argv), []
+
+
+def wants_json(argv):
+    return any(t == "--json" or (t.startswith("--json=") and not any(c.isspace() for c in t)) for t in split_argv(argv)[0])
+
+
+def is_global_with_value(tok):
+    name, sep, value = tok.partition("=")
+    if not sep:
+        return False
+    if name in ("--hook", "--config"):
+        return True
+    if name == "--override-escalation" or name in VALUE_OPTS:
+        return not any(c.isspace() for c in value)
+    return False
+
+
+def extract_globals(argv, version):
+    head, tail = split_argv(argv)
+    taken, rest, given = [], [], set()
+    i = 0
+    while i < len(head):
+        tok = head[i]
+        i += 1
+        if tok in FLAG_OPTS:
+            taken.append(tok)
+            given.add(tok)
+        elif tok in VALUE_OPTS:
+            taken.append(tok)
+            given.add(tok)
+            if i < len(head) and head[i] not in FLAG_OPTS and head[i] not in VALUE_OPTS:
+                taken.append(head[i])
+                i += 1
+        elif is_global_with_value(tok):
+            name, _, value = tok.partition("=")
+            given.add(name)
+            if name == "--override-escalation":
+                if value != "ticketctl":
+                    raise usage("--override-escalation scope must be ticketctl")
+                taken.append(name)
+            else:
+                taken.append(tok)
+        else:
+            rest.append(tok)
+    try:
+        ns, extra = global_parser(version).parse_known_args(taken)
+    except ArgError as exc:
+        raise usage(str(exc)) from None
+    rest.extend(extra)
+    if len(ns.decision_id) > 16:
+        raise usage("at most 16 --decision-id values are allowed")
+    ns.given = given
+    return ns, rest + tail
+
+
+# --- argv: the commands (commands.py) -------------------------------------------------------
+
+
+def build_parser():
+    p = Parser(prog=PROG, add_help=True, allow_abbrev=False)
+    sub = p.add_subparsers(dest="command", metavar="<command>", parser_class=Parser)
+    sub.required = True
+    subs = {}
+    for name in REAL_COMMANDS:  # the real order, so "invalid choice" lists the same names
+        subs[name] = sub.add_parser(name, add_help=name in IMPLEMENTED, allow_abbrev=False)
+        if name not in IMPLEMENTED:
+            subs[name].add_argument("rest", nargs=argparse.REMAINDER)
+    subs["whoami"].add_argument("--refresh", action="store_true")
+    g, s, f = subs["get"], subs["search"], subs["fields"]
+    g.add_argument("keys", nargs="+", metavar="KEY")
+    g.add_argument("--fields")
+    g.add_argument("--comments", type=comments_arg, metavar="N")
+    g.add_argument("--include-adf", action="store_true")
+    for flag in ("--query", "--jql-file", "--jql", "--text", "--text-file"):
+        s.add_argument(flag)
+    for flag in ("project", "status", "assignee", "sprint", "label", "parent", "type", "priority",
+                 "key", "not-status", "not-label", "not-parent", "not-type"):
+        s.add_argument("--" + flag, action="append")
+    s.add_argument("--status-category", action="append", choices=list(STATUS_CATEGORIES))
+    s.add_argument("--updated-since")
+    s.add_argument("--created-since")
+    s.add_argument("--order-by")
+    s.add_argument("--limit", type=count_arg, metavar="N")
+    s.add_argument("--fields")
+    s.add_argument("--count", action="store_true")
+    s.add_argument("--cursor")
+    fs = f.add_subparsers(dest="fields_command", metavar="<subcommand>", parser_class=Parser)
+    fs.required = True
+    fs.add_parser("check", allow_abbrev=False)
+    return p
+
+
+# --- sites and keys (selection.py, sanitize.py) ---------------------------------------------
+
+
+def site_table(sc):
+    raw = sc.get("sites", ["main"])
+    if isinstance(raw, dict):
+        return {name: dict(spec or {}) for name, spec in raw.items()}, sc.get("default_site")
+    return {name: {} for name in raw}, sc.get("default_site")
+
+
+def shown(value):
+    text = "".join(c if 0x20 <= ord(c) < 0x7F else "?" for c in value)
+    return text[:64]
+
+
+def check_ticket_key(text):
+    candidate = text.upper() if text.isascii() else text
+    if not TICKET_KEY.fullmatch(candidate):
+        raise invalid("invalid_key", "invalid ticket_key: " + shown(candidate))
+    return candidate
+
+
+def check_project(text):
+    if len(text) > 256:
+        raise invalid("invalid_value", "value is too long")
+    if not PROJECT_KEY.fullmatch(text):
+        raise invalid("invalid_key", "invalid project_key: " + shown(text))
+    return text
+
+
+def candidates(names):
+    return sorted(names)
+
+
+def ambiguous(names, message):
+    return Fail(21, "ambiguous_site", None, message + "; name one with --site", details={"candidates": candidates(names)})
+
+
+def parse_url(text, table):
+    if len(text) > 2048:
+        raise invalid("invalid_value", "value is too long")
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F or unicodedata.category(c) in {"Cc", "Zs", "Zl", "Zp"} for c in text):
+        raise invalid("invalid_value", "invalid url: " + shown(text))
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+        userinfo = parts.username is not None or parts.password is not None
+    except ValueError:
+        raise invalid("invalid_value", "a browse url has an invalid port") from None
+    scheme = parts.scheme.lower()
+    if scheme not in ("https", "http"):
+        raise invalid("invalid_value", "a browse url must use https")
+    if userinfo or "@" in parts.netloc:
+        raise invalid("invalid_value", "a browse url must not contain user information")
+    host = (parts.hostname or "").lower()
+    if not host:
+        raise invalid("invalid_value", "a browse url needs a host")
+    match = BROWSE_PATH.fullmatch(parts.path)
+    if match is None:
+        raise invalid("invalid_value", "a browse url must have the path /browse/<KEY>")
+    return scheme, host, port or (443 if scheme == "https" else 80), check_ticket_key(match.group(1))
+
+
+def origin(url):
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    return scheme, (parts.hostname or "").lower(), parts.port or (443 if scheme == "https" else 80)
+
+
+def select_by_url(table, text):
+    scheme, host, port, key = parse_url(text, table)
+    if scheme == "http" and not any(spec.get("allow_http") for spec in table.values()):
+        raise invalid("invalid_value", "an http browse url needs a site with allow_http")
+    same = [n for n, spec in table.items() if spec.get("url") and origin(spec["url"])[1:] == (host, port)]
+    if not same:
+        raise invalid("unknown_site", "the url's host is not a configured site")
+    matching = [n for n in same if origin(table[n]["url"])[0] == scheme]
+    if not matching:
+        raise invalid("invalid_value", "the url's scheme differs from the configured site's")
+    return key, matching
+
+
+def fallback(table, default):
+    if default is not None:
+        return default, "default_site"
+    if len(table) == 1:
+        return next(iter(table)), "only_site"
+    raise ambiguous(list(table), "no rule selects one of the configured sites")
+
+
+def by_key(table, default, forced, project):
+    if forced is not None:
+        return forced, "site_flag"
+    claimed = [n for n, spec in table.items() if project in spec.get("projects", [])]
+    if len(claimed) > 1:
+        raise ambiguous(claimed, "project %s is claimed by several sites" % project)
+    if claimed:
+        return claimed[0], "project"
+    return fallback(table, default)
+
+
+def select_site(sc, site_flag=None, refs=(), projects=()):
+    """The one site of a command and the first reference's key (the real table of rules)."""
+    table, default = site_table(sc)
+    if not table:
+        raise Fail(2, "invalid_config", "no_sites", "no sites are configured")
+    forced = None
+    if site_flag is not None:
+        if len(site_flag) > 256:
+            raise invalid("invalid_value", "value is too long")
+        if not SITE_NAME.fullmatch(site_flag):
+            raise invalid("unknown_site", "invalid site_name: " + shown(site_flag))
+        if site_flag not in table:
+            raise invalid("unknown_site", "unknown site name")
+        forced = site_flag
+    chosen, first_key = [], None
+    for text in refs:
+        if not SCHEME.match(text):
+            if len(text) > 256:
+                raise invalid("invalid_value", "value is too long")
+            key = check_ticket_key(text)
+            chosen.append(by_key(table, default, forced, key.rpartition("-")[0]))
+        elif forced is not None:
+            scheme, host, port, key = parse_url(text, table)
+            url = table[forced].get("url")
+            if not url or origin(url) != (scheme, host, port):
+                raise invalid("invalid_value", "url and --site disagree")
+            chosen.append((forced, "site_flag"))
+        else:
+            key, matching = select_by_url(table, text)
+            if len(matching) > 1:
+                raise ambiguous(matching, "several sites have the url's host")
+            chosen.append((matching[0], "url"))
+        first_key = first_key or key
+    for text in projects:
+        chosen.append(by_key(table, default, forced, check_project(text)))
+    if not chosen:
+        chosen.append((forced, "site_flag") if forced is not None else fallback(table, default))
+    if len({site for site, _ in chosen}) > 1:
+        raise invalid("mixed_sites", "the keys select different sites; use --site")
+    return chosen[0][0], first_key
+
+
+# --- --fields, --comments, --limit, --order-by ----------------------------------------------
+
+
+def parse_properties(raw, command, sc, comments=0, include_adf=False):
+    if raw is None:
+        names = GET_DEFAULT if command == "get" else SEARCH_DEFAULT
+        wanted = set(names)
+        if command == "get" and comments > 0:
+            wanted.add("comments")
+        if command == "get" and include_adf:
+            wanted.add("description_adf")
+        return [p for p in PROPERTIES if p in wanted], False
+    items = raw.split(",")
+    if len(items) > MAX_NAMES:
+        raise invalid("invalid_value", "--fields names more than %d properties" % MAX_NAMES)
+    chosen = set()
+    for item in items:
+        if item == "":
+            raise invalid("invalid_value", "--fields has an empty name")
+        if item in ALWAYS:
+            continue
+        if item not in PROPERTIES:
+            raise invalid("unknown_field", "unknown --fields name: " + shown(item), details={"field": shown(item)})
+        chosen.add(item)
+    if "comments" in chosen and comments <= 0:
+        raise invalid("invalid_value", "--fields comments needs --comments N")
+    if "description_adf" in chosen and not include_adf:
+        raise invalid("invalid_value", "--fields description_adf needs --include-adf")
+    if command == "search" and chosen & {"comments", "description_adf"}:
+        raise invalid("invalid_value", "--fields comments and description_adf are not read by search")
+    for item in sorted(chosen):
+        if item in sc.get("reject_fields", []):
+            raise invalid("invalid_value", "field not allowed here: " + item, details={"field": item})
+    return [p for p in PROPERTIES if p in chosen], True
+
+
+def project(ticket, names):
+    keep = set(names) | set(ALWAYS)
     return {k: v for k, v in ticket.items() if k in keep}
 
 
-def parse_fields(raw, sc):
-    if raw is None:
-        return None
-    names = [n for n in raw.split(",") if n]
-    for n in names:
-        if n not in TICKET_FIELDS:
-            raise Fail(22, "invalid_request", "unknown_field", "unknown --fields name: " + n,
-                       details={"field": n})
-        if n in sc.get("reject_fields", []):
-            raise Fail(22, "invalid_request", "invalid_value", "field not allowed here: " + n,
-                       details={"field": n})
-    return names
+def order_clause(spec):
+    if len(spec) > 80:
+        raise invalid("invalid_value", "--order-by: not a field")
+    field, sep, direction = spec.partition(":")
+    if sep and direction not in ("asc", "desc"):
+        raise invalid("invalid_value", "--order-by: direction must be :asc or :desc")
+    if field.lower() in LOGICAL:
+        field = field.lower()
+    elif not ORDER_FIELD.fullmatch(field):
+        raise invalid("invalid_value", "--order-by: invalid field " + shown(field))
+    return field, direction
 
 
-def cmd_whoami(args, sc):
-    site = pick_site(args, sc)
+# --- commands -------------------------------------------------------------------------------
+
+
+def cmd_whoami(g, a, sc):
+    site, _ = select_site(sc, g.site)
     acct = sc.get("account", {"account_id": "acct-me", "display_name": "Me"})
     return {"site": site, "account_id": acct["account_id"], "display_name": acct.get("display_name"),
-            "source": "provider" if args.refresh else "cache"}, 0
+            "source": "provider" if a.refresh else "cache"}, 0
 
 
-def cmd_fields_check(args, sc):
-    return {"site": pick_site(args, sc), "problems": sc.get("field_problems", [])}, 0
+def cmd_fields_check(g, a, sc):
+    site, _ = select_site(sc, g.site)
+    return {"site": site, "problems": sc.get("field_problems", [])}, 0
 
 
 def resolve(key, sc, site):
-    alias = sc.get("aliases", {})
-    canon = alias.get(key, key)
+    canon = sc.get("aliases", {}).get(key, key)
     for t in sc.get("tickets", []):
         if t.get("key") == canon and t.get("site", site) == site:
             t = dict(t)
@@ -200,17 +577,24 @@ def resolve(key, sc, site):
     return None
 
 
-def cmd_get(args, sc):
-    site = pick_site(args, sc)
-    fields = parse_fields(args.fields, sc)
-    keys = []
-    for k in args.keys:
-        if not KEY_RE.match(k):
-            raise Fail(22, "invalid_request", "invalid_key", "invalid ticket key", key=None)
-        if k.upper() not in keys:
-            keys.append(k.upper())
+def cmd_get(g, a, sc):
+    keys, refs, seen = [], [], set()
+    for ref in a.keys:  # every reference is validated first, the cap judged after
+        site, key = select_site(sc, g.site, refs=[ref])
+        if key not in keys:
+            keys.append(key)
+        if (site, key) not in seen:
+            seen.add((site, key))
+            refs.append(ref)
     if len(keys) > 50:
-        raise Fail(22, "invalid_request", "invalid_value", "at most 50 keys")
+        raise invalid("invalid_value", "get reads at most 50 distinct keys")
+    comments = 0
+    if a.comments is not None:
+        if not 1 <= a.comments <= MAX_COMMENTS:
+            raise invalid("invalid_value", "--comments takes a number from 1 to %d" % MAX_COMMENTS)
+        comments = a.comments
+    names, _ = parse_properties(a.fields, "get", sc, comments, a.include_adf)
+    site, _ = select_site(sc, g.site, refs=refs)
     tickets, errors = [], []
     for k in keys:
         spec = sc.get("key_errors", {}).get(k)
@@ -220,7 +604,10 @@ def cmd_get(args, sc):
         elif t is None:
             errors.append((k, 10, "not_found", None))
         else:
-            tickets.append(project(t, fields))
+            out = project(t, names)
+            if isinstance(out.get("comments"), list):
+                out["comments"] = out["comments"][:comments]
+            tickets.append(out)
 
     def body(k, code, reason):
         return {"code": code, "message": f"{k}: {code}", "reason": reason, "retryable": False,
@@ -237,99 +624,203 @@ def cmd_get(args, sc):
     raise Fail(first[1], first[2], first[3], err["message"], details=err["details"], site=site, key=first[0])
 
 
+def b64(raw):
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
 def cursor_encode(site, sha, token):
     raw = json.dumps({"jql_sha256": sha, "page_token": token, "site": site, "v": 1},
                      sort_keys=True, separators=(",", ":"))
-    return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+    return b64(raw.encode("ascii"))
 
 
-def cursor_decode(text, site, sha):
-    def bad(why):
-        return Fail(22, "invalid_request", "cursor_invalid",
-                    "the cursor is not valid (%s); restart without --cursor" % why)
+def cursor_bad(why):
+    return invalid("cursor_invalid", "the cursor is not valid (%s); restart without --cursor" % why)
 
+
+def cursor_decode(text):
+    """The shape checks of the real decoder; returns (site, digest, offset)."""
+    if not text or len(text) > 4096:
+        raise cursor_bad("empty or longer than 4096 bytes")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", text):
+        raise cursor_bad("not base64url")
+    bare = text.rstrip("=")
+    padded = bare + "=" * (-len(bare) % 4)
     try:
-        raw = base64.b64decode(
-            text.replace("-", "+").replace("_", "/") + "=" * (-len(text) % 4), validate=True
-        )
-    except Exception:
-        raise bad("not base64url")
+        raw = base64.b64decode(padded.replace("-", "+").replace("_", "/"), validate=True)
+    except (binascii.Error, ValueError):
+        raise cursor_bad("not base64url") from None
+    if b64(raw) != bare or (len(text) != len(bare) and text != padded):
+        raise cursor_bad("not canonical base64url")
     try:
-        doc = json.loads(raw)
-        ok = doc["v"] == 1 and doc["site"] == site and doc["jql_sha256"] == sha
-        offset = int(doc["page_token"])
-    except Exception:
-        raise bad("not a cursor")
-    if not ok or offset < 0:
-        raise bad("another site or query")
-    return offset
+        doc = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise cursor_bad("not JSON") from None
+    if not isinstance(doc, dict) or set(doc) != {"v", "site", "jql_sha256", "page_token"}:
+        raise cursor_bad("wrong fields")
+    if type(doc["v"]) is not int or doc["v"] != 1:
+        raise cursor_bad("unknown version")
+    if not all(isinstance(doc[k], str) for k in ("site", "jql_sha256", "page_token")):
+        raise cursor_bad("wrong field types")
+    if not re.fullmatch(r"[0-9]{1,9}", doc["page_token"]):
+        raise cursor_bad("wrong field types")
+    if cursor_encode(doc["site"], doc["jql_sha256"], doc["page_token"]) != bare:
+        raise cursor_bad("not canonical")
+    return doc["site"], doc["jql_sha256"], int(doc["page_token"])
 
 
-def matches(t, args, account):
-    def cat(t):
-        return (t.get("status") or {}).get("category")
+def parse_since(flag, value):
+    """A ``--*-since`` value as an aware datetime, or exit 1 for the forms the fake cannot model."""
+    if SINCE_TS.fullmatch(value):
+        text = value[:-1] + "+00:00" if value.endswith("Z") else value
+        try:
+            when = datetime.datetime.fromisoformat(text)
+        except ValueError:
+            raise invalid("invalid_value", "%s: not a time" % flag) from None
+        return when if when.tzinfo else when.replace(tzinfo=datetime.timezone.utc)
+    if SINCE_DATE.fullmatch(value):
+        try:
+            day = datetime.date.fromisoformat(value)
+        except ValueError:
+            raise invalid("invalid_value", "%s: not a date" % flag) from None
+        return datetime.datetime(day.year, day.month, day.day, tzinfo=datetime.timezone.utc)
+    if SINCE_DURATION.fullmatch(value):
+        raise not_implemented(flag + " with a duration")
+    raise invalid("invalid_value", "%s: not a duration, a date or a timestamp" % flag)
 
-    if args.project and t["key"].split("-")[0] not in [p.upper() for p in args.project]:
+
+def when(text):
+    try:
+        return datetime.datetime.fromisoformat((text or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def folded(values):
+    return {v.casefold() for v in values or []}
+
+
+def matches(t, a, account, since):
+    def cat(x):
+        return (x.get("status") or {}).get("category")
+
+    if a.project and t["key"].split("-")[0] not in [p.upper() for p in a.project]:
         return False
-    if args.status_category and cat(t) not in args.status_category:
+    if a.status_category and cat(t) not in a.status_category:
         return False
-    if args.status and (t.get("status") or {}).get("name") not in args.status:
+    name = (t.get("status") or {}).get("name", "")
+    if a.status and name.casefold() not in folded(a.status):
         return False
-    if args.label and not set(args.label) <= set(t.get("labels", [])):
+    if a.not_status and name.casefold() in folded(a.not_status):
         return False
-    if args.type and (t.get("type") or {}).get("name") not in args.type:
+    labels = {x.casefold() for x in t.get("labels", [])}
+    if a.label and not folded(a.label) <= labels:
         return False
-    if args.key and t["key"] not in [k.upper() for k in args.key]:
+    if a.not_label and folded(a.not_label) & labels:
         return False
-    if args.assignee:
+    kind = (t.get("type") or {}).get("name", "").casefold()
+    if a.type and kind not in folded(a.type):
+        return False
+    if a.not_type and kind in folded(a.not_type):
+        return False
+    if a.key and t["key"] not in [k.upper() for k in a.key]:
+        return False
+    prio = (t.get("priority") or {}).get("name", "").casefold()
+    if a.priority and prio not in folded(a.priority):
+        return False
+    parent = ((t.get("parent") or {}).get("key") or "").upper()
+    if a.parent and parent not in [p.upper() for p in a.parent]:
+        return False
+    if a.not_parent and parent in [p.upper() for p in a.not_parent]:
+        return False
+    if a.sprint:
+        sprints = t.get("sprints") or []
+
+        def in_sprint(want):
+            if want == "open":
+                return any(s.get("state") == "active" for s in sprints)
+            if want == "next":
+                return any(s.get("state") == "future" for s in sprints)
+            return any(str(s.get("id")) == want or s.get("name", "").casefold() == want.casefold() for s in sprints)
+
+        if not any(in_sprint(w) for w in a.sprint):
+            return False
+    if a.assignee:
         who = (t.get("assignee") or {}).get("account_id")
-        want = {account if a == "me" else a for a in args.assignee if a != "none"}
-        if not ((who is None and "none" in args.assignee) or who in want):
+        want = {account if x == "me" else x for x in a.assignee if x != "none"}
+        if not ((who is None and "none" in a.assignee) or who in want):
             return False
-    if args.updated_since and re.match(r"^\d{4}-", args.updated_since):
-        if (t.get("updated") or "") < args.updated_since:
-            return False
+    for flag, field in (("updated_since", "updated"), ("created_since", "created")):
+        if since.get(flag) is not None:
+            moment = when(t.get(field))
+            if moment is None or moment < since[flag]:
+                return False
     return True
 
 
-def cmd_search(args, sc):
-    site = pick_site(args, sc)
-    raw = [args.jql, args.jql_file]
-    structured = any([args.project, args.status, args.status_category, args.assignee, args.sprint,
-                      args.label, args.parent, args.type, args.priority, args.key, args.text,
-                      args.text_file, args.updated_since, args.created_since])
-    if not (args.query or any(raw) or structured):
-        raise usage("search needs a query or a filter flag", "missing_option")
-    if any(raw) and (structured or args.query or args.order_by):
+def sort_value(t, field):
+    value = t.get(field)
+    if isinstance(value, dict):
+        value = value.get("rank", value.get("name", value.get("key")))
+    return "" if value is None else str(value)
+
+
+def cmd_search(g, a, sc):
+    # 1. offline rules, in the real order
+    if a.jql is not None and a.jql_file is not None:
+        raise usage("exactly one of --jql and --jql-file is allowed", "invalid_combination")
+    if a.text is not None and a.text_file is not None:
+        raise usage("exactly one of --text and --text-file is allowed", "invalid_combination")
+    structured = any(getattr(a, n) for n in SEQUENCES) or any(
+        x is not None for x in (a.updated_since, a.created_since, a.text, a.text_file, a.order_by)
+    )
+    raw = a.jql is not None or a.jql_file is not None
+    if raw and (a.query is not None or structured):
         raise usage(
             "a raw query (--jql, --jql-file) cannot be given with a structured flag, --text, "
             "--text-file, --order-by or --query",
             "invalid_combination",
         )
-    for c in args.status_category:
-        if c not in STATUS_CATEGORIES:
-            raise usage("invalid --status-category: " + c)
-    if args.limit > 500:
-        raise Fail(22, "invalid_request", "invalid_value", "--limit is at most 500")
-    if args.limit < 0 or (args.limit == 0 and not args.count):
-        raise Fail(22, "invalid_request", "invalid_value", "--limit 0 is only allowed with --count")
-    fields = parse_fields(args.fields, sc)
+    limit = 50 if a.limit is None else a.limit
+    if limit > 500:
+        raise invalid("invalid_value", "--limit is at most 500")
+    if limit == 0 and not a.count:
+        raise invalid("invalid_value", "--limit 0 is only allowed with --count")
+    names, _ = parse_properties(a.fields, "search", sc)
+    without_order = any(getattr(a, n) for n in SEQUENCES) or any(
+        x is not None for x in (a.updated_since, a.created_since, a.text, a.text_file)
+    )
+    if not raw and a.query is None and not without_order:
+        raise usage("search needs a query or a filter flag", "missing_option")
+    # 2. the cursor, the site, the compilation
+    cursor = cursor_decode(a.cursor) if a.cursor is not None else None
+    site, _ = select_site(sc, g.site, refs=a.key or [], projects=a.project or [])
+    for flag in ("query", "text", "text_file"):
+        if getattr(a, flag) is not None:
+            raise not_implemented("--" + flag.replace("_", "-"))
+    order = order_clause(a.order_by) if a.order_by is not None else None
+    since = {f: parse_since("--" + f.replace("_", "-"), getattr(a, f))
+             for f in ("updated_since", "created_since") if getattr(a, f) is not None}
+    sha = hashlib.sha256(json.dumps(
+        [site, a.jql, a.jql_file] + [getattr(a, n) for n in SEQUENCES]
+        + [a.updated_since, a.created_since, a.order_by], sort_keys=True).encode()).hexdigest()
+    offset = 0
+    if cursor is not None:
+        if cursor[0] != site:
+            raise cursor_bad("it belongs to another site")
+        if cursor[1] != sha:
+            raise cursor_bad("it belongs to another query")
+        offset = cursor[2]
     account = sc.get("account", {"account_id": "acct-me"})["account_id"]
-    sha = hashlib.sha256(json.dumps([site, args.query, args.project, args.status_category,
-                                     args.label, args.assignee, args.key, args.type, args.status,
-                                     args.updated_since, args.order_by],
-                                    sort_keys=True).encode()).hexdigest()
-    offset = cursor_decode(args.cursor, site, sha) if args.cursor else 0
     pool = [dict(t, site=t.get("site", site)) for t in sc.get("tickets", [])
-            if t.get("site", site) == site and matches(t, args, account)]
-    if args.order_by:
-        field, _, direction = args.order_by.partition(":")
-        pool.sort(key=lambda t: str(t.get(field) or ""), reverse=direction == "desc")
-    page = pool[offset: offset + args.limit]
-    more = offset + args.limit < len(pool)
-    out = {"tickets": [project(t, fields) for t in page], "truncated": more,
-           "next": cursor_encode(site, sha, str(offset + args.limit)) if more else None}
-    if args.count:
+            if t.get("site", site) == site and matches(t, a, account, since)]
+    if order:
+        pool.sort(key=lambda t: sort_value(t, order[0]), reverse=order[1] == "desc")
+    page = pool[offset: offset + limit]
+    more = offset + limit < len(pool)
+    out = {"tickets": [project(t, names) for t in page], "truncated": more,
+           "next": cursor_encode(site, sha, str(offset + limit)) if more and limit else None}
+    if a.count:
         out["count"] = len(pool)
     return out, 0
 
@@ -373,44 +864,52 @@ def play(rule):
     return rule.get("exit", 0)
 
 
-def main(argv):
-    log_call(argv)
-    sc = load_scenario()
-    json_mode = "--json" in argv
+def run(argv, sc):
+    g, rest = extract_globals(argv, sc.get("version", VERSION))
+    try:
+        a = build_parser().parse_args(rest)
+    except ArgError as exc:
+        raise usage(str(exc)) from None
+    command = a.command
+    if command in IMPLEMENTED:  # all four are reads: the write-only globals are refused
+        present = [f for f in WRITE_ONLY if f in g.given]
+        if present:
+            raise usage("%s is only valid on a write command, not on %s" % (present[0], command))
+    if g.verbose and g.quiet:
+        raise usage("--verbose and --quiet cannot be combined", "invalid_combination")
+    if g.run_hooks and not g.dry_run:
+        raise usage("--run-hooks needs --dry-run", "invalid_combination")
+    if command == "whoami":
+        return cmd_whoami(g, a, sc)
+    if command == "get":
+        return cmd_get(g, a, sc)
+    if command == "search":
+        return cmd_search(g, a, sc)
+    if command == "fields":
+        return cmd_fields_check(g, a, sc)
+    raise not_implemented(command)
 
+
+def main(argv):
     def interrupted(*_):
         sys.stderr.write("ticketctl: interrupted\n")
         os._exit(130)
 
-    signal.signal(signal.SIGINT, interrupted)
+    signal.signal(signal.SIGINT, interrupted)  # before anything slow: tests signal after ready
+    log_call(argv)
+    mark_ready()
+    sc = load_scenario()
     rule = canned(argv, sc)
     if rule is not None:
         return play(rule)
+    json_mode = wants_json(argv)
     try:
-        args = build_parser().parse_args(argv)
-        if args.version:
-            print("ticketctl " + sc.get("version", "0.42.2"))
-            return 0
-        if args.command is None:
-            raise usage("the following arguments are required: <command>")
-        if args.quiet and args.verbose:
-            raise usage("--verbose and --quiet cannot be combined", "invalid_combination")
-        if args.command == "whoami":
-            out, code = cmd_whoami(args, sc)
-        elif args.command == "get":
-            out, code = cmd_get(args, sc)
-        elif args.command == "search":
-            out, code = cmd_search(args, sc)
-        elif args.command == "fields" and args.fields_command == "check":
-            out, code = cmd_fields_check(args, sc)
-        elif args.command == "fields":
-            raise usage("the following arguments are required: <subcommand>")
-        else:
-            raise Fail(1, "internal", None, "the fake ticketctl does not implement " + args.command)
+        out, code = run(argv, sc)
     except Fail as fail:
         if json_mode:
             emit({"error": fail.body}, fail.exit_code)
-        sys.stderr.write("ticketctl: error: %s [%s]: %s\n" % (fail.body["code"], fail.body["reason"], fail.body["message"]))
+        detail = " [%s]" % fail.body["reason"] if fail.body["reason"] else ""
+        sys.stderr.write("ticketctl: error: %s%s: %s\n" % (fail.body["code"], detail, fail.body["message"]))
         return fail.exit_code
     if json_mode:
         return emit(out, code)

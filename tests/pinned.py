@@ -40,6 +40,11 @@ def registry() -> Registry[Any]:
     return Registry().with_resources(resources)
 
 
+def format_checker() -> Any:
+    """The draft 2020-12 format checker (``date-time`` and ``uri`` need the dev dependencies)."""
+    return Draft202012Validator.FORMAT_CHECKER
+
+
 def validate(instance: Any, schema_id: str) -> None:
     """Raise ``jsonschema.ValidationError`` unless ``instance`` matches ``schema_id``.
 
@@ -47,6 +52,6 @@ def validate(instance: Any, schema_id: str) -> None:
     ``ticketctl/defs.json#/$defs/ticket``.
     """
     schema: Any = {"$ref": schema_id}
-    Draft202012Validator(
-        schema, registry=registry(), format_checker=Draft202012Validator.FORMAT_CHECKER
-    ).validate(instance)
+    Draft202012Validator(schema, registry=registry(), format_checker=format_checker()).validate(
+        instance
+    )
