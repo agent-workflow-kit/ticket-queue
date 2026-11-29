@@ -6,11 +6,11 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -642,18 +642,34 @@ SRC = Path(__file__).parent.parent / "src" / "ticket_queue"
 # Only the tables this module owns are guarded. pins, skips, claims, ticket_state and
 # rerank_results belong to later modules (and are merged here when a key moves), so they are not.
 _MUTATION = re.compile(
-    r"\b(INSERT\s+(OR\s+\w+\s+)?INTO|UPDATE|DELETE\s+FROM|REPLACE\s+INTO)\s+"
+    r"\b(?:(?:INSERT|UPDATE)(?:\s+OR\s+\w+)?(?:\s+INTO)?|DELETE\s+FROM|REPLACE\s+INTO)\s+"
     r"""(?:\\?["`\[]?\w+\\?["`\]]?\s*\.\s*)?\\?["`\[]?(tickets|aliases|board_members)\b""",
+    re.IGNORECASE,
+)
+# A mutating statement whose table name is an f-string placeholder cannot be checked by name, so it
+# is suspicious wherever it appears. Files that may legitimately do this go here, each with a
+# reason. None does today.
+_DYNAMIC_TABLE_ALLOWED: dict[str, str] = {}
+_DYNAMIC_MUTATION = re.compile(
+    r"\b(?:(?:INSERT|UPDATE)(?:\s+OR\s+\w+)?(?:\s+INTO)?|DELETE\s+FROM|REPLACE\s+INTO)\s+"
+    r"(?:\w+\s*\.\s*)?\{",
     re.IGNORECASE,
 )
 
 
+def _flatten(text: str) -> str:
+    flat = re.sub(r"\s+", " ", text)
+    return re.sub(r"""["']\s*\\?\s*f?["']""", "", flat)  # adjacent string literals "a" f"b"
+
+
 def mutations_in(text: str) -> list[str]:
     """Mutating statements on the guarded tables in ``text`` (whitespace-normalized, so SQL split
-    across lines or string pieces is seen; a quoted name or a schema prefix does not hide it)."""
-    flat = re.sub(r"\s+", " ", text)
-    flat = re.sub(r"[\"']\s*\\?\s*[\"']", "", flat)  # adjacent string literals "a" "b"
-    return [m.group(0) for m in _MUTATION.finditer(flat)]
+    across lines or string pieces is seen; a quoted name or a schema prefix does not hide it), and
+    mutating statements whose table name is an f-string placeholder (unverifiable)."""
+    flat = _flatten(text)
+    return [m.group(0) for m in _MUTATION.finditer(flat)] + [
+        m.group(0) for m in _DYNAMIC_MUTATION.finditer(flat)
+    ]
 
 
 def test_the_scanner_flags_split_quoted_and_prefixed_mutations() -> None:
@@ -666,10 +682,37 @@ def test_the_scanner_flags_split_quoted_and_prefixed_mutations() -> None:
     assert not mutations_in('execute("SELECT * FROM tickets")')
 
 
+@pytest.mark.parametrize(
+    "sample",
+    [
+        'execute("UPDATE OR IGNORE tickets SET x=1")',
+        'execute("UPDATE OR REPLACE main.tickets SET x=1")',
+        'execute("UPDATE OR ABORT \\"tickets\\" SET x=1")',
+        'execute("INSERT OR IGNORE INTO aliases VALUES (1)")',
+        'execute("INSERT OR REPLACE INTO tickets VALUES (1)")',
+        'execute("REPLACE INTO board_members VALUES (1)")',
+        'execute("UPDATE " f"tickets SET x=1")',
+        'execute("UPDATE " f"\\"tickets\\" SET x=1")',
+        'execute(f"UPDATE {tbl} SET x=1")',
+        'execute(f"UPDATE OR IGNORE {tbl} SET x=1")',
+        'execute(f"INSERT INTO main.{tbl} VALUES (1)")',
+        'execute(f"DELETE FROM {tbl} WHERE 1")',
+        'execute(f"REPLACE INTO {tbl} VALUES (1)")',
+    ],
+)
+def test_the_scanner_flags_or_clauses_joined_literals_and_dynamic_tables(sample: str) -> None:
+    assert mutations_in(sample)
+
+
+def test_the_scanner_ignores_placeholders_that_are_not_the_table() -> None:
+    assert not mutations_in("execute(f\"INSERT INTO pins VALUES ('{x}')\")")
+    assert not mutations_in('execute(f"UPDATE pins SET a={a}")')
+
+
 def test_only_the_writer_module_mutates_the_ticket_tables() -> None:
     offenders = []
     for path in sorted(SRC.rglob("*.py")):
-        if path.name == "ticketstore.py":
+        if path.name == "ticketstore.py" or path.name in _DYNAMIC_TABLE_ALLOWED:
             continue
         if mutations_in(path.read_text()):
             offenders.append(path.name)
@@ -767,17 +810,50 @@ def test_up_to_ticketctls_label_limit_is_stored_whole(store: Store) -> None:
     assert got is not None and got.fields["labels"] == labels and not got.degraded
 
 
-def test_over_cap_labels_are_invalid_not_cut_but_still_hide(store: Store) -> None:
+class _CountingRules(HiddenRules):
+    """A rules double that records every ``hides`` call and the number of labels it was given."""
+
+    calls: ClassVar[list[int]] = []
+
+    def hides(self, key: str, labels: Iterable[str]) -> bool:
+        labels = list(labels)
+        type(self).calls.append(len(labels))
+        return super().hides(key, labels)
+
+
+def test_over_cap_labels_with_hidden_labels_fail_closed_without_evaluating_them(
+    store: Store,
+) -> None:
     labels = [f"l{i:04d}" for i in range(1000)] + ["secret"]  # 1001: above ticketctl's limit
     put(store, ticket("A-1", labels=["ok"]), at=T0)
-    res = put(store, ticket("A-1", labels=labels), at=T1)
-    got = load(store, "A-1")
-    assert not res.tombstoned and got is not None
-    assert got.fields["labels"] == ["ok"] and got.degraded and "labels" in got.fields["incomplete"]
-    res = put(store, ticket("A-1", labels=labels), at=NOW, hidden=HIDE_X)
+    _CountingRules.calls.clear()
+    rules = _CountingRules(projects=(), labels=("secret",))
+    res = put(store, ticket("A-1", labels=labels), at=T1, hidden=rules)
     assert res.tombstoned
     got = load(store, "A-1")
-    assert got is not None and got.tombstone and "labels" in got.fields  # kept stored labels
+    assert got is not None and got.tombstone and "labels" not in got.fields  # unknown, R8
+    assert all(n <= 1 for n in _CountingRules.calls)  # the over-cap list never reaches hides
+
+
+def test_over_cap_labels_stay_unknown_on_a_later_incomplete_read(store: Store) -> None:
+    labels = [f"l{i:04d}" for i in range(1001)]
+    put(store, ticket("A-1", labels=labels), hidden=HIDE_X)
+    res = put(store, ticket("A-1", labels=[], incomplete=["labels"]), at=T1, hidden=HIDE_X)
+    assert res.tombstoned
+
+
+def test_over_cap_labels_without_hidden_labels_are_invalid_degraded_and_not_evaluated(
+    store: Store,
+) -> None:
+    labels = [f"l{i:04d}" for i in range(1000)] + ["secret"]
+    put(store, ticket("A-1", labels=["ok"]), at=T0)
+    _CountingRules.calls.clear()
+    rules = _CountingRules(projects=(), labels=())
+    res = put(store, ticket("A-1", labels=labels), at=T1, hidden=rules)
+    got = load(store, "A-1")
+    assert not res.tombstoned and got is not None and not got.tombstone
+    assert got.fields["labels"] == ["ok"] and got.degraded and "labels" in got.fields["incomplete"]
+    assert all(n <= 1 for n in _CountingRules.calls)  # only the stored ("ok") labels
 
 
 @pytest.mark.parametrize(

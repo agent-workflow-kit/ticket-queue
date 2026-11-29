@@ -254,9 +254,11 @@ class CanonicalRead:
     invalid: list[str] = field(default_factory=list)  # fields that had the wrong shape
     has_description: bool = False
     description: str | None = None
-    # every label string the read carried (cut to 256), even when ``labels`` is invalid or over
-    # its cap: ``hidden`` is evaluated on these too, so a long or odd list never hides a label
+    # every label string the read carried (cut to 256), even when ``labels`` is invalid: ``hidden``
+    # is evaluated on these too. Empty when the list is over its cap (``labels_over_cap``): that
+    # list is never evaluated (bounded work); the writer fails closed when ``hidden.labels`` is set.
     seen_labels: tuple[str, ...] = ()
+    labels_over_cap: bool = False
 
     @property
     def degraded(self) -> bool:
@@ -301,8 +303,12 @@ def canonicalize(raw: Mapping[str, Any]) -> CanonicalRead:
     elif "incomplete" in raw:
         invalid.append("incomplete")
     seen_labels: tuple[str, ...] = ()
+    labels_over_cap = False
     if isinstance(raw.get("labels"), list):
-        seen_labels = tuple(sorted({v[:256] for v in raw["labels"] if isinstance(v, str)}))
+        if len(raw["labels"]) > MAX_LABELS:
+            labels_over_cap = True  # never walked: at most MAX_LABELS elements are ever processed
+        else:
+            seen_labels = tuple(sorted({v[:256] for v in raw["labels"] if isinstance(v, str)}))
     has_description = "description" in raw
     description: str | None = None
     if has_description:
@@ -321,6 +327,7 @@ def canonicalize(raw: Mapping[str, Any]) -> CanonicalRead:
         has_description,
         description,
         seen_labels,
+        labels_over_cap,
     )
 
 
@@ -739,6 +746,9 @@ def write_ticket(
     labels: list[str] = list(fields.get("labels", []))
     # also every label string this read carried, even from a list that is invalid or over its cap
     evidence = sorted(set(labels) | set(read.seen_labels))
+    # an over-cap list is not evaluated: with ``hidden.labels`` the row fails closed (R8), without
+    # it nothing depends on labels and the stored value is kept
+    labels_unknown = labels_unknown or (bool(hidden.labels) and read.labels_over_cap)
     fail_closed = bool(hidden.labels) and labels_unknown
     if fail_closed or hidden.hides(key, evidence):
         res.tombstoned = True
