@@ -541,3 +541,46 @@ def test_raw_text_is_sanitized_for_display() -> None:
 def test_raw_text_is_bounded() -> None:
     t = stored(raw={"priority": {"name": "x" * 100_000, "rank": None}})
     assert len(terms(t)["priority"].raw or "") <= 300
+
+
+def test_random_hostile_stored_values_never_raise_and_stay_in_range() -> None:
+    import random
+
+    rng = random.Random(7)
+    junk: list[Any] = [
+        None,
+        True,
+        0,
+        -1,
+        10**30,
+        1.5,
+        math.nan,
+        math.inf,
+        "",
+        "x" * 5000,
+        "2026-11-29",
+        [],
+        {},
+        [None],
+        {"name": None},
+        {"key": []},
+        ["a"] * 3000,
+    ]
+    st = settings(prioritized_epics=["EP-1"], signals={"label_bonus": {"a": 0.5}})
+    names = (
+        "priority",
+        "sprints",
+        "epic",
+        "parent",
+        "due_date",
+        "assignee",
+        "created",
+        "labels",
+        "estimate",
+        "incomplete",
+    )
+    for _ in range(300):
+        raw = {n: rng.choice(junk) for n in names if rng.random() < 0.8}
+        score = score_ticket(stored(raw=raw), st, account_id=rng.choice([None, ME]), now=NOW)
+        assert Decimal(0) <= score.total <= Decimal(8000)
+        assert all(Fraction(0) <= t.contribution <= t.weight for t in score.terms)

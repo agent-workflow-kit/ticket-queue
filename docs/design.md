@@ -126,7 +126,9 @@ Still to verify (conservative defaults in place):
 | `leases.py` | per-board leases for `refresh` and `rerank`: identity, heartbeat thread, compare-and-swap takeover, release |
 | `model.py` | normalized ticket and result objects, verdicts, claim and skip records |
 | `rules.py` | the eligibility rules and verdicts |
-| `scoring.py` | signals, weights, effective scores, ordering |
+| `scoring.py` | signals, weights and the deterministic score (pure; exact `Fraction` terms, one half-up rounding) |
+| `ordering.py` | the order of a candidate set: pin tier, effective score, tie-breaks, positions, the `--all` tail; `make_candidate` |
+| `ticketfields.py` | the query engine's `TicketFields` adapter over a stored ticket and its joined facts |
 | `query/` | grammar, parser, evaluator, sort keys, the field table (UI-free; shared by the CLI and the TUI) |
 | `refresh.py` | board fetch, incremental and full, departures, the one failure-mapping table |
 | `claims.py` | claims, releases, auto-skip, claim state |

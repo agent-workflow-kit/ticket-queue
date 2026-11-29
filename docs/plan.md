@@ -26,7 +26,9 @@ Implements [interface.md](interface.md) (the single normative source) and [desig
 | `query/` | 1 | grammar, parser, evaluator, sort keys, the field table (UI-free) |
 | `rules.py` | 2 | eligibility rules and verdicts |
 | `refresh.py` | 2 | fetch and commit phases, membership, watermark, departures, failure mapping |
-| `scoring.py` | 3 | signals, weights, effective scores, ordering |
+| `scoring.py` | 3 | signals, weights, the deterministic score |
+| `ordering.py` | 3 | candidate order, positions |
+| `ticketfields.py` | 3 | the query accessor over a stored ticket |
 | `claims.py`, `manual.py` | 4 | claims, releases, auto-skip, pins, moves, skips |
 | `hooks.py`, `cron.py` | 5 | hook execution, outbox delivery, the crontab block |
 | `rerank/` | 6 | input and output documents, validation, the custom command runner, the bundled claude-session run, process-group runner, sweeps |

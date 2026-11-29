@@ -220,7 +220,13 @@ def test_order_never_depends_on_the_input_order() -> None:
         )
         for i in range(60)
     ]
-    base.extend([cand("P-1", pin=2), cand("P-2", pin=0), cand("P-3", pin=1, eligible=False, pinned_blocked=True)])
+    base.extend(
+        [
+            cand("P-1", pin=2),
+            cand("P-2", pin=0),
+            cand("P-3", pin=1, eligible=False, pinned_blocked=True),
+        ]
+    )
 
     def view(items: list[Candidate]) -> list[tuple[str, str, int | None]]:
         return [(r.candidate.ticket.site, r.candidate.ticket.key, r.position) for r in rank(items)]
@@ -265,7 +271,9 @@ class _Fields:
 
 
 def test_sort_ranked_default_keeps_the_ranked_order_including_the_ineligible_tail() -> None:
-    ranked = rank([cand("A-1", "1", eligible=False), cand("A-2", "50", eligible=False), cand("A-3", "9")])
+    ranked = rank(
+        [cand("A-1", "1", eligible=False), cand("A-2", "50", eligible=False), cand("A-3", "9")]
+    )
     subset = [ranked[2], ranked[0]]  # a filtered, scrambled subset
     out = sort_ranked(subset, parse(""), fields=_Fields)
     assert keys(out) == ["main:A-3", "main:A-1"]
@@ -310,7 +318,9 @@ def test_make_candidate_pin_index_counts_only_for_a_live_pin() -> None:
 
 
 def test_cross_board_order_follows_each_owner_boards_weights() -> None:
-    heavy = ScoreSettings.from_board(Board.model_validate({"source": {"projects": ["AB"]}, "weights": {"priority": 100}}))
+    heavy = ScoreSettings.from_board(
+        Board.model_validate({"source": {"projects": ["AB"]}, "weights": {"priority": 100}})
+    )
     light = ScoreSettings.default()
     t1 = stored("AB-1", sprints=[ACTIVE], priority={"name": "High", "rank": 1})
     t2 = stored("AB-2", sprints=[ACTIVE], priority={"name": "High", "rank": 1})
@@ -323,6 +333,11 @@ def test_cross_board_order_follows_each_owner_boards_weights() -> None:
 def test_a_naive_now_is_refused_by_make_candidate() -> None:
     with pytest.raises(ValueError, match="timezone"):
         make_candidate(
-            stored(), board="b", inputs=_inputs(), facts=StoreFacts(),
-            settings=ScoreSettings.default(), account_id=None, now=datetime(2026, 1, 1),
+            stored(),
+            board="b",
+            inputs=_inputs(),
+            facts=StoreFacts(),
+            settings=ScoreSettings.default(),
+            account_id=None,
+            now=datetime(2026, 1, 1),
         )
