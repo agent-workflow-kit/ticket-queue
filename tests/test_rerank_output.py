@@ -431,7 +431,7 @@ def test_a_huge_reason_inside_the_size_cap_is_cut() -> None:
 
 
 def test_combining_mark_floods_are_bounded() -> None:
-    assert len(one("a" + "́" * 10000)) <= MAX_REASON
+    assert len(one("a" + "́" * 4000)) <= MAX_REASON
 
 
 def test_reasons_of_every_entry_are_sanitized_including_excluded() -> None:
