@@ -721,6 +721,124 @@ def test_another_process_closing_its_store_leaves_the_wal_of_an_open_store(tmp_p
         assert store.get_meta(conn, "seq") == "3"
 
 
+def _child_write(d: Path, tmp_path: Path) -> None:
+    child = run_child(ONE_WRITE, str(d), home=tmp_path)
+    try:
+        _, err = child.communicate(timeout=120)
+        assert child.returncode == 0, err
+    finally:
+        if child.poll() is None:
+            child.kill()  # exactly the process this test started
+            child.wait(timeout=30)
+
+
+def test_closing_another_store_in_this_process_leaves_the_wal_of_an_open_store(
+    tmp_path: Path,
+) -> None:
+    # B's descriptor close would drop A's POSIX locks too (they belong to the process)
+    d = state(tmp_path)
+    with Store.open(d, now=NOW) as a:
+        with a.write() as tx:
+            assert tx.next_seq() == 1
+        Store.open(d, now=NOW).close()
+        _child_write(d, tmp_path)
+        assert (d / "state.db-wal").exists()
+        with a.write() as tx:
+            assert tx.next_seq() == 3
+    with Store.open(d, now=NOW) as s, s.read() as conn:
+        assert store.get_meta(conn, "seq") == "3"
+
+
+def _held_for(d: Path) -> list[Any]:
+    st = os.stat(d / "state.db")
+    entry = store._HELD.get((st.st_dev, st.st_ino))
+    return [] if entry is None else [entry]
+
+
+def test_stores_on_one_file_share_one_descriptor_closed_with_the_last(tmp_path: Path) -> None:
+    d = state(tmp_path)
+    a = Store.open(d, now=NOW)
+    b = Store.open(d, now=NOW)
+    (entry,) = _held_for(d)
+    assert entry.refs == 2
+    fd = entry.fd
+    a.close()
+    (entry,) = _held_for(d)
+    assert entry.refs == 1
+    os.fstat(fd)  # still open
+    b.close()
+    assert _held_for(d) == []
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc/self/fd")
+def test_no_descriptor_of_ours_stays_on_state_db_after_every_store_closes(tmp_path: Path) -> None:
+    d = state(tmp_path)
+    Store.open(d, now=NOW).close()
+    target = os.path.realpath(d / "state.db")
+
+    def ours() -> list[str]:
+        found = []
+        for name in os.listdir("/proc/self/fd"):
+            try:
+                found.append(os.path.realpath(f"/proc/self/fd/{name}"))
+            except OSError:
+                pass
+        return [p for p in found if p == target]
+
+    assert ours() == []
+    with Store.open(d, now=NOW), Store.open(d, now=NOW):
+        assert ours()
+    assert ours() == []
+
+
+def test_a_failed_open_leaves_another_open_store_and_the_registry_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = state(tmp_path)
+    with Store.open(d, now=NOW) as a:
+        with a.write() as tx:
+            assert tx.next_seq() == 1
+        (entry,) = _held_for(d)
+        assert entry.refs == 1
+
+        def boom(*args: object, **kwargs: object) -> None:
+            raise RuntimeError("boom")
+
+        with monkeypatch.context() as m:
+            m.setattr(store, "_prepare_retrying", boom)
+            with pytest.raises(RuntimeError):
+                Store.open(d, now=NOW)
+        (entry,) = _held_for(d)
+        assert entry.refs == 1
+        _child_write(d, tmp_path)
+        assert (d / "state.db-wal").exists()
+        with a.write() as tx:
+            assert tx.next_seq() == 3
+
+
+def test_close_on_another_thread_still_releases_the_reference(tmp_path: Path) -> None:
+    import threading
+
+    d = state(tmp_path)
+    s = Store.open(d, now=NOW)
+    errors: list[BaseException] = []
+
+    def closer() -> None:
+        try:
+            s.close()  # sqlite3 refuses a close from a thread other than the opener's
+        except BaseException as exc:
+            errors.append(exc)
+
+    t = threading.Thread(target=closer)
+    t.start()
+    t.join(timeout=30)
+    assert len(errors) == 1 and isinstance(errors[0], sqlite3.ProgrammingError)
+    assert _held_for(d) == []
+    s.close()  # idempotent
+
+
 # --- the seq counter and the log ------------------------------------------------------------------
 
 
