@@ -507,3 +507,32 @@ def test_gateway_errors_other_than_tool_failures_still_propagate(
     config = write_config(tmp_path, ONE_BOARD)
     code, _, _ = run(capsys, config, "validate", "--json")
     assert code == 1
+
+
+def test_exact_distinguishes_sums_differing_beyond_400_digits() -> None:
+    from fractions import Fraction
+
+    from ticket_queue.cmd_validate import _exact
+
+    assert _exact(Fraction(3)) != _exact(Fraction(3) + Fraction(1, 10**500))
+
+
+def test_exact_renders_every_digit_of_a_tiny_fraction() -> None:
+    from fractions import Fraction
+
+    from ticket_queue.cmd_validate import _exact
+
+    value = Fraction(1, 2**1074)
+    assert Fraction(_exact(value)) == value
+
+
+@pytest.mark.parametrize(
+    ("numerator", "denominator", "expected"),
+    [(0, 1, "0"), (-3, 1, "-3"), (1, 10**7, "0.0000001"), (83, 1, "83"), (-1, 8, "-0.125")],
+)
+def test_exact_keeps_its_output_format(numerator: int, denominator: int, expected: str) -> None:
+    from fractions import Fraction
+
+    from ticket_queue.cmd_validate import _exact
+
+    assert _exact(Fraction(numerator, denominator)) == expected

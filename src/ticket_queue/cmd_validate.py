@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import os
 import re
-from decimal import Decimal, localcontext
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -162,11 +161,22 @@ def _claude_session_needed(cfg: Config) -> bool:
 
 def _exact(value: Fraction) -> str:
     """The exact decimal of ``value`` (denominator 2^a*5^b); no exponent, no trailing zeros."""
-    with localcontext() as dctx:
-        dctx.prec = 400
-        number = Decimal(value.numerator) / Decimal(value.denominator)
-    text = format(number, "f")
-    return text.rstrip("0").rstrip(".") if "." in text else text
+    denominator = value.denominator
+    twos = fives = 0
+    while denominator % 2 == 0:
+        denominator //= 2
+        twos += 1
+    while denominator % 5 == 0:
+        denominator //= 5
+        fives += 1
+    if denominator != 1:
+        raise ValueError(f"not a terminating decimal: {value}")
+    digits = max(twos, fives)
+    scaled = abs(value.numerator) * 10**digits // value.denominator
+    text = str(scaled).rjust(digits + 1, "0")
+    if digits:
+        text = f"{text[:-digits]}.{text[-digits:]}".rstrip("0").rstrip(".")
+    return f"-{text}" if value < 0 else text
 
 
 def _weights_warning(cfg: Config) -> list[dict[str, str]]:
