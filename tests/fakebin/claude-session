@@ -1,0 +1,881 @@
+#!/usr/bin/env python3
+# TICKET_QUEUE_FAKE_BINARY claude-session
+"""Fake claude-session for ticket-queue's tests.
+
+Pinned to claude-session v0.45.4 (tests/pinned/MANIFEST.json). It implements ``--version``,
+``start``, ``exec --session-id``, ``status``, ``list``, ``stop`` and ``forget`` with the real argv
+grammar and flag rules (copied from the real parser: no option abbreviations, repeatable flags
+append, ``--tools`` extends, ids are prefixes), exit codes (outcome table: done 0, blocked and
+needs-input 13, exited-unreported 14, killed 15, timeout 16, failed 18, launch failure and
+not-started 12, unknown session 10, ambiguous 21, refused 20, usage 2) and ``--json`` output shapes
+(one line; the error envelope is printed on stdout and the message on stderr). Any other command,
+and ``exec`` of a new session, ``--dry-run`` and ``--resume``, exits 1 with an ``internal``
+envelope. The fake models 0.45.4; ``FLOOR_ABSENT_FLAGS`` lists what the 0.37.0 floor lacks
+(see ``tests/fakes.py``: handler tests call ``assert_no_floor_absent_flags``).
+
+State lives next to this script: ``fake-<tool>.json`` (the scenario the test wrote),
+``sessions.json`` (the sessions this fake created, forgotten ones included, so ids are never
+reused), ``invocations.jsonl`` (argv, the whole environment, stdin when an argument is ``-``, cwd)
+and ``ready-claude-session`` (a line per ``exec`` once its signal handlers are installed and the run
+is adopted). ``tests/fakes.py`` owns them.
+
+Scenario keys (all optional): ``version``, ``start_failure`` (``{end_reason, message, hint}``),
+``outcome`` (``done``, ``blocked``, ``needs-input``, ``failed``, ``timeout``, ``killed``,
+``exited-unreported``; default ``done``), ``artifact`` (``{name, path, sha256, size}``),
+``summary``, ``reason``, ``warnings``, ``sandbox_active`` (false: no ``bwrap``; ``--sandbox
+required`` then fails and ``preferred`` warns), ``exec_hold`` (seconds an adopted ``exec`` stays
+running, so a test can signal it: SIGTERM, SIGHUP and SIGINT end it ``killed`` with
+``forwarded_term``, ``forwarded_hup`` and ``forwarded_int``, exit 15, as the real supervisor does)
+and ``responses`` (canned replies ``{"match", "exit", "stdout", "stderr", "sleep", "flood_bytes",
+"ignore_term", "times"}``).
+"""
+
+import argparse
+import base64
+import datetime
+import json
+import os
+import re
+import signal
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SCENARIO = os.path.join(HERE, "fake-claude-session.json")
+LOG = os.path.join(HERE, "invocations.jsonl")
+SESSIONS = os.path.join(HERE, "sessions.json")
+READY = os.path.join(HERE, "ready-claude-session")
+PROG = "claude-session"
+VERSION = "0.45.4"
+COMMANDS = ("exec start resume stop wait report status list kinds label transcript forget "
+            "reconcile export cron verify-secret").split()
+IMPLEMENTED = ("exec", "start", "stop", "status", "list", "forget")
+# Flags newer than the 0.37.0 floor of docs/design.md (the fake models 0.45.4): --implicit-done
+# (absent in 0.37.0), --tools (0.45), forget --purge (0.42, with retention), and the num_turns
+# output field (0.39, not a flag). Handlers must not pass these; tests call
+# assert_no_floor_absent_flags on the invocation log.
+FLOOR_ABSENT_FLAGS = ("--implicit-done", "--no-implicit-done", "--tools", "--purge")
+OUTCOMES = {  # outcome: (state, end_reason, exit code, report status)
+    "done": ("exited", "normal", 0, "done"),
+    "blocked": ("exited", "normal", 13, "blocked"),
+    "needs-input": ("exited", "normal", 13, "needs-input"),
+    "failed": ("exited", "normal", 18, "failed"),
+    "exited-unreported": ("exited-unreported", "no_session_start", 14, None),
+    "killed": ("killed", "stopped", 15, None),
+    "timeout": ("timeout", "timeout", 16, None),
+    "not-started": ("not-started", "canceled", 12, None),
+}
+FORWARDED = {signal.SIGTERM: "forwarded_term", signal.SIGHUP: "forwarded_hup", signal.SIGINT: "forwarded_int"}
+STATES = ("starting working idle needs-input reported exited exited-unreported killed timeout lost "
+          "not-started").split()
+REPORT_STATUSES = ("done", "blocked", "failed", "needs-input")
+HOOK_NAMES = ("pre-launch", "post-state-change")
+SETTING_SOURCES = ("user", "project", "local")
+RESETTABLE = {
+    "model": "model", "plugin-dir": "plugin_dir", "env-allow": "env_allow",
+    "env-allowlist-only": "env_allowlist_only", "setting-sources": "setting_sources",
+    "sandbox": "sandbox", "timeout": "timeout", "max-turns": "max_turns",
+    "permission-profile": "permission_profile", "auto-exit": "auto_exit",
+    "implicit-done": "implicit_done", "tools": "tools",
+}  # fmt: skip
+BOOLEAN_FLAGS = frozenset({"auto_exit", "implicit_done"})
+ADOPTION_FLAGS = {"json", "dry_run", "outcome_file", "verbose", "quiet", "yes", "run"}
+MAX_INTEGER = (1 << 53) - 1
+RETENTION_DAYS = 30
+INSTALL_HINT = "install bubblewrap and socat (for example: sudo apt install bubblewrap socat)"
+SANDBOX_WARNING = (
+    "sandbox 'preferred' but unavailable (bwrap not found): the run is not sandboxed; " + INSTALL_HINT
+)
+BUILTIN_TOOLS = frozenset(
+    "Agent AskUserQuestion Bash BashOutput Edit EnterPlanMode ExitPlanMode Glob Grep KillShell LSP "
+    "Monitor MultiEdit NotebookEdit NotebookRead PowerShell Read Skill Task TaskOutput TaskStop "
+    "TodoWrite ToolSearch WebFetch WebSearch Write".split()
+)
+KIND_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+SKILL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9:._-]{0,127}")
+ARTIFACT_NAME = re.compile(r"[A-Za-z0-9._-]{1,128}")
+LABEL_KEY = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
+LABEL_VALUE = re.compile(r"[A-Za-z0-9._:/#@+=,-]{0,256}")
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+REPO_ID = re.compile(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?(/(?!\.\.?(/|$))[A-Za-z0-9._-]+)+$")
+ID_BODY = re.compile(r"[a-z2-7]{4,8}")
+DURATION_UNIT = re.compile(r"([0-9]+(?:\.[0-9]+)?)(ms|s|m|h|d)")
+DURATION_BARE = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+UNITS = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+MAX_SECONDS = 36500 * 86400.0
+
+
+def now(delta=0):
+    t = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=delta)
+    return t.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def load(path, default):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return default
+
+
+def save(path, value):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(value, fh)
+    os.replace(tmp, path)
+
+
+def log_call(argv):
+    entry = {"tool": "claude-session", "argv": argv, "env": dict(os.environ), "cwd": os.getcwd(), "stdin": None}
+    if "-" in argv:
+        entry["stdin"] = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
+    with open(LOG, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=True) + "\n")
+
+
+def mark_ready():
+    with open(READY, "a", encoding="utf-8") as fh:
+        fh.write(f"{os.getpid()}\n")
+
+
+def emit(obj, code):
+    sys.stdout.write((obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=True)) + "\n")
+    sys.stdout.flush()
+    return code
+
+
+class Fail(Exception):
+    def __init__(self, exit_code, body):
+        self.exit_code = exit_code
+        self.body = body
+
+
+def usage(message):
+    return Fail(2, {"code": "usage", "message": message})
+
+
+def internal(message):
+    return Fail(1, {"code": "internal", "message": message})
+
+
+def refused(message, reason):
+    return Fail(20, {"code": "refused", "message": message, "reason": reason})
+
+
+def unquote_choices(message):
+    """Newer CPython patch releases quote each name in "(choose from ...)"; the real tool's
+    recorded text does not, so print the older form on every interpreter."""
+    head, sep, tail = message.partition(" (choose from ")
+    return head + sep + tail.replace("'", "") if sep else message
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise usage(unquote_choices(message))
+
+
+def global_flags(version):
+    flags = Parser(add_help=False, allow_abbrev=False)
+    flags.add_argument("--json", action="store_true")
+    flags.add_argument("--config", metavar="PATH")
+    flags.add_argument("--verbose", action="store_true")
+    flags.add_argument("--quiet", action="store_true")
+    flags.add_argument("--yes", action="store_true")
+    flags.add_argument("--version", action="version", version="%s %s" % (PROG, version))
+    return flags
+
+
+def add_audit_flags(p):
+    p.add_argument("--actor", metavar="ACTOR")
+    p.add_argument("--decision-id", action="append", metavar="ID")
+
+
+def add_launch_flags(p, resumable):
+    p.add_argument("--kind", metavar="NAME")
+    p.add_argument("--mode", choices=("interactive", "headless"))
+    p.add_argument("--skill", metavar="NAME")
+    p.add_argument("--prompt-file", metavar="PATH")
+    p.add_argument("--input-file", action="append", metavar="PATH")
+    p.add_argument("--plugin-dir", action="append", metavar="DIR")
+    p.add_argument("--repo", metavar="REPO_ID")
+    p.add_argument("--label", action="append", metavar="KEY=VALUE")
+    p.add_argument("--hook", action="append", metavar="NAME=CMD")
+    p.add_argument("--hook-timeout", action="append", metavar="NAME=DURATION")
+    p.add_argument("--cwd", metavar="PATH")
+    p.add_argument("--timeout", metavar="DURATION")
+    p.add_argument("--max-turns", type=int, metavar="N")
+    p.add_argument("--model", metavar="NAME")
+    p.add_argument("--permission-profile", metavar="NAME_OR_FILE")
+    p.add_argument("--sandbox", choices=("required", "preferred", "off"))
+    p.add_argument("--setting-sources", metavar="LIST")
+    p.add_argument("--reads-third-party", action="store_true", default=None)
+    p.add_argument("--auto-exit", action=argparse.BooleanOptionalAction)
+    p.add_argument("--implicit-done", action=argparse.BooleanOptionalAction)
+    p.add_argument("--tools", action="extend", nargs="+", metavar="NAME")
+    p.add_argument("--env-allow", action="append", metavar="VAR")
+    p.add_argument("--env-allowlist-only", action="append", metavar="VAR")
+    p.add_argument("--outcome-file", metavar="PATH")
+    add_audit_flags(p)
+    p.add_argument("--dry-run", action="store_true")
+    if resumable:
+        p.add_argument("--fork", action="store_true")
+        p.add_argument("--reset", action="append", choices=tuple(RESETTABLE))
+        p.add_argument("--allow-tainted", action="store_true")
+        p.add_argument("--override-escalation", action="store_true")
+
+
+def build_parser(version):
+    parser = Parser(prog=PROG, allow_abbrev=False)
+    parser.add_argument("--version", action="version", version="%s %s" % (PROG, version))
+    commands = parser.add_subparsers(dest="command", metavar="<command>", parser_class=Parser)
+    commands.required = True
+    leaves = {}
+    for name in COMMANDS:  # the real order, so "invalid choice" lists the same names
+        if name in IMPLEMENTED:
+            leaf = commands.add_parser(name, parents=[global_flags(version)], allow_abbrev=False)
+        else:
+            leaf = commands.add_parser(name, add_help=False, allow_abbrev=False)
+            leaf.add_argument("rest", nargs=argparse.REMAINDER)
+        leaf.set_defaults(handler=name)
+        leaves[name] = leaf
+    p = leaves["exec"]
+    add_launch_flags(p, False)
+    p.add_argument("--session-id", metavar="ID")
+    p.add_argument("--run", type=int, metavar="N")
+    p = leaves["start"]
+    add_launch_flags(p, True)
+    p.add_argument("--resume", metavar="ID")
+    p = leaves["stop"]
+    p.add_argument("id")
+    p.add_argument("--grace", metavar="DURATION")
+    add_audit_flags(p)
+    p.add_argument("--dry-run", action="store_true")
+    p = leaves["status"]
+    p.add_argument("id")
+    p.add_argument("--run", type=int, metavar="N")
+    p = leaves["list"]
+    p.add_argument("--label", action="append", metavar="KEY=VALUE")
+    p.add_argument("--state", action="append", choices=STATES)
+    p.add_argument("--kind", metavar="KIND")
+    p.add_argument("--launch-kind", metavar="KIND")
+    p.add_argument("--run-kind", metavar="KIND")
+    p.add_argument("--mode", choices=("interactive", "headless"))
+    p.add_argument("--needs-input", action="store_true")
+    p.add_argument("--pending", action="store_true")
+    p.add_argument("--repo", metavar="REPO_ID")
+    p.add_argument("--since", metavar="TIME")
+    p.add_argument("--limit", type=int, metavar="N")
+    p.add_argument("--forked-from", metavar="ID")
+    p.add_argument("--report-status", action="append", choices=(*REPORT_STATUSES, "none"))
+    p.add_argument("--live", action="store_true")
+    p.add_argument("--tainted", action="store_true")
+    p = leaves["forget"]
+    p.add_argument("id", nargs="?")
+    p.add_argument("--older-than", metavar="DURATION")
+    p.add_argument("--state", action="append", choices=STATES)
+    p.add_argument("--kind", metavar="KIND")
+    p.add_argument("--label", action="append", metavar="KEY=VALUE")
+    p.add_argument("--purge", action="store_true")
+    add_audit_flags(p)
+    p.add_argument("--dry-run", action="store_true")
+    parser.leaves = leaves
+    return parser
+
+
+def parse(parser, argv):
+    args, extras = parser.parse_known_args(argv)
+    if extras:
+        raise usage("unrecognized arguments: " + " ".join(extras))
+    return args
+
+
+# --- argv-only flag rules (cli.py check_flag_rules) -----------------------------------------
+
+
+def flag_name(dest):
+    if dest in BOOLEAN_FLAGS:
+        return "--[no-]" + dest.replace("_", "-")
+    return "--" + dest.replace("_", "-")
+
+
+def parse_duration(text):
+    match = DURATION_UNIT.fullmatch(text)
+    if match:
+        seconds = float(match.group(1)) * UNITS[match.group(2)]
+    elif DURATION_BARE.fullmatch(text):
+        seconds = float(text)
+    else:
+        raise ValueError("invalid duration: expected seconds or <number><unit> with unit ms, s, m, h or d")
+    if seconds > MAX_SECONDS:
+        raise ValueError("invalid duration: must be at most 36500d")
+    return seconds
+
+
+def check_duration(flag, text, bound=False, positive=False):
+    if bound and text == "none":
+        return
+    try:
+        seconds = parse_duration(text)
+    except ValueError as exc:
+        raise usage("%s: %s" % (flag, exc)) from None
+    if seconds <= 0 and (bound or positive):
+        hint = " (use 'none')" if bound else ""
+        raise usage("%s must be positive, got %r%s" % (flag, text, hint))
+
+
+def parse_label(text):
+    key, sep, value = text.partition("=")
+    if not sep:
+        raise ValueError("expected key=value")
+    if not LABEL_KEY.fullmatch(key):
+        raise ValueError("key must match ^%s$" % LABEL_KEY.pattern)
+    if not LABEL_VALUE.fullmatch(value):
+        raise ValueError("value must match ^%s$" % LABEL_VALUE.pattern)
+    return key, value
+
+
+def split_hook(flag, entry):
+    name, sep, _ = entry.partition("=")
+    if not sep:
+        raise usage("%s expects <name>=<value>, got %r" % (flag, entry))
+    if name not in HOOK_NAMES:
+        raise usage("%s: unknown hook name %r (one of %s)" % (flag, name, ", ".join(HOOK_NAMES)))
+    return name
+
+
+def check_launch_flags(a):
+    hooks = {split_hook("--hook", e) for e in a.hook or []}
+    for entry in a.hook_timeout or []:
+        name = split_hook("--hook-timeout", entry)
+        if name not in hooks:
+            raise usage("--hook-timeout %s=... needs a --hook %s=... too" % (name, name))
+        check_duration("--hook-timeout " + name, entry.partition("=")[2], positive=True)
+    if a.timeout is not None:
+        check_duration("--timeout", a.timeout, bound=True)
+    if a.max_turns is not None and not 1 <= a.max_turns <= MAX_INTEGER:
+        raise usage("--max-turns must be between 1 and %d" % MAX_INTEGER)
+    if a.model is not None and a.model.startswith("-"):
+        raise usage("--model must not start with '-'")
+    seen = set()
+    for path in a.input_file or []:
+        if path == "-":
+            raise usage("--input-file - is not supported; pass a file")
+        name = os.path.basename(path)
+        if name in (".", "..") or not ARTIFACT_NAME.fullmatch(name):
+            raise usage("--input-file name %r must match ^%s$, not . or .." % (name, ARTIFACT_NAME.pattern))
+        if name in seen:
+            raise usage("duplicate --input-file name %r" % name)
+        seen.add(name)
+    for dest in ("env_allow", "env_allowlist_only"):
+        for name in getattr(a, dest) or []:
+            if name == "" and dest == "env_allowlist_only":
+                continue
+            if not ENV_NAME.fullmatch(name):
+                raise usage("%s: invalid variable name %r (^%s$)" % (flag_name(dest), name, ENV_NAME.pattern))
+    for name in a.tools or []:
+        if name not in BUILTIN_TOOLS:
+            raise usage("--tools: unknown tool %r (a Claude Code built-in tool name, one of %s)"
+                        % (name, ", ".join(sorted(BUILTIN_TOOLS))))
+    if a.setting_sources:
+        for source in a.setting_sources.split(","):
+            if source not in SETTING_SOURCES:
+                raise usage("--setting-sources: unknown source %r (one of %s, or '' for none)"
+                            % (source, ", ".join(SETTING_SOURCES)))
+    for setting in getattr(a, "reset", None) or []:
+        if getattr(a, RESETTABLE[setting]) is not None:
+            raise usage("--reset %s cannot be combined with %s" % (setting, flag_name(RESETTABLE[setting])))
+    if getattr(a, "fork", False) and getattr(a, "override_escalation", False):
+        raise usage("--override-escalation cannot be combined with --fork")
+
+
+def check_new_headless(a):
+    if a.mode == "headless" and not a.skill and not a.prompt_file:
+        raise usage("a headless new session needs --skill or --prompt-file")
+
+
+def check_exec(a, parser):
+    if a.run is not None:
+        if a.session_id is None:
+            raise usage("--run requires --session-id")
+        if not 1 <= a.run <= MAX_INTEGER:
+            raise usage("--run must be a positive integer (at most %d)" % MAX_INTEGER)
+    if a.session_id is not None:
+        defaults = vars(parser.leaves["exec"].parse_args([]))
+        for dest, value in vars(a).items():
+            if dest in ADOPTION_FLAGS or dest in ("command", "handler", "session_id"):
+                continue
+            if value != defaults[dest]:
+                raise usage("%s cannot be used with --session-id" % flag_name(dest))
+        return
+    check_launch_flags(a)
+    check_new_headless(a)
+
+
+def check_start(a):
+    if not a.json:
+        raise usage("start requires --json")
+    if a.resume is None:
+        for dest in ("fork", "reset", "allow_tainted", "override_escalation"):
+            if getattr(a, dest):
+                raise usage("%s requires --resume" % flag_name(dest))
+        check_new_headless(a)
+    check_launch_flags(a)
+
+
+def since_threshold(text):
+    try:
+        seconds = parse_duration(text)
+    except ValueError:
+        pass
+    else:
+        return datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=seconds)
+    try:
+        when = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        raise usage("--since: expected an ISO 8601 time or a duration (seconds or <number><unit> "
+                    "with unit ms, s, m, h or d)") from None
+    return when if when.tzinfo else when.replace(tzinfo=datetime.timezone.utc)
+
+
+def check_forget(a):
+    bulk = [d for d in ("older_than", "state", "kind", "label") if getattr(a, d)]
+    if a.id is not None and bulk:
+        raise usage("%s is for bulk mode and cannot be used with an id" % flag_name(bulk[0]))
+    if a.id is None and a.older_than is None:
+        raise usage("forget needs a session id or --older-than")
+    if a.older_than is not None:
+        check_duration("--older-than", a.older_than)
+
+
+def check_identifiers(a):
+    for dest, flag in (("id", None), ("session_id", "--session-id"), ("resume", "--resume"),
+                       ("forked_from", "--forked-from")):
+        value = getattr(a, dest, None)
+        if value is not None:
+            session_id_prefix(value, flag)
+    for dest in ("kind", "launch_kind", "run_kind"):
+        value = getattr(a, dest, None)
+        if value is not None and not KIND_NAME.fullmatch(value):
+            raise usage("%s: invalid kind name %r (^%s$)" % (flag_name(dest), value, KIND_NAME.pattern))
+    skill = getattr(a, "skill", None)
+    if skill is not None and not SKILL_NAME.fullmatch(skill):
+        raise usage("--skill: invalid skill name %r (^%s$)" % (skill, SKILL_NAME.pattern))
+    repo = getattr(a, "repo", None)
+    if repo is not None and not REPO_ID.fullmatch(repo):
+        raise usage("--repo: invalid repo id %r (expected host[:port]/path)" % repo)
+    for text in getattr(a, "label", None) or []:
+        try:
+            parse_label(text)
+        except ValueError as exc:
+            raise usage("--label: invalid label %r: %s" % (text, exc)) from None
+
+
+def check_flag_rules(a, parser):
+    if a.verbose and a.quiet:
+        raise usage("--verbose and --quiet are mutually exclusive")
+    check_identifiers(a)
+    if a.handler == "exec":
+        check_exec(a, parser)
+    elif a.handler == "start":
+        check_start(a)
+    elif a.handler == "stop" and a.grace is not None:
+        check_duration("--grace", a.grace)
+    elif a.handler == "list":
+        if a.limit is not None and a.limit < 1:
+            raise usage("--limit must be at least 1")
+        if a.since is not None:
+            since_threshold(a.since)
+    elif a.handler == "forget":
+        check_forget(a)
+
+
+# --- sessions -------------------------------------------------------------------------------
+
+
+def session_id_prefix(text, flag=None):
+    folded = text.translate({ord(c): ord(c) + 32 for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"})
+    body = folded.removeprefix("cs-")
+    if len(body) < 4:
+        where = "%s: " % flag if flag else ""
+        raise usage("%ssession id %r is too short: give at least 4 characters after cs-" % (where, text))
+    return "cs-" + body
+
+
+def new_id(n):
+    return "cs-" + base64.b32encode(n.to_bytes(5, "big")).decode().lower()
+
+
+def find(sessions, text):
+    """The one non-forgotten session whose id starts with ``text`` (``cs-`` optional)."""
+    prefix = session_id_prefix(text)
+    if not ID_BODY.fullmatch(prefix[3:]):
+        raise Fail(10, {"code": "not_found", "message": "unknown session: " + text})
+    hits = sorted({s["csession_id"] for s in sessions
+                   if not s.get("forgotten") and s["csession_id"].startswith(prefix)})
+    if not hits:
+        raise Fail(10, {"code": "not_found", "message": "unknown session: " + text})
+    if len(hits) > 1:
+        raise Fail(21, {"code": "ambiguous", "message": "ambiguous session id: " + text, "matches": hits})
+    return next(s for s in sessions if s["csession_id"] == hits[0])
+
+
+def is_live(s):
+    return s["state"] in ("starting", "working")
+
+
+def update_session(sid, **fields):
+    """Re-read the store (another call may have written meanwhile) and change one session."""
+    sessions = load(SESSIONS, [])
+    for s in sessions:
+        if s["csession_id"] == sid:
+            s.update(fields)
+            s["updated_at"] = now()
+    save(SESSIONS, sessions)
+    return next(s for s in sessions if s["csession_id"] == sid)
+
+
+def view(sc, s):
+    """The status/list common fields of a stored session."""
+    return {
+        "csession_id": s["csession_id"], "created_at": s["created_at"], "launch_kind": s["kind"],
+        "run_kind": s["kind"], "state": s["state"], "activity": None, "needs_input_reason": None,
+        "live": is_live(s), "tainted": False, "tainted_at": None, "tainted_by_run": None,
+        "forked_from": None, "labels": s["labels"], "repo": None, "mode": s["mode"],
+        "current_run": 1, "pending": s["state"] == "starting",
+        "expires_at": s["expires_at"] if s["state"] == "starting" else None,
+        "updated_at": s["updated_at"],
+    }
+
+
+def session_warnings(sc, s):
+    return list(s.get("warnings", [])) + list(sc.get("warnings", []))
+
+
+def outcome_doc(sc, s):
+    report = None
+    if s.get("report_status"):
+        report = {"status": s["report_status"], "implicit": False,
+                  "summary": sc.get("summary", "done"), "reason": sc.get("reason"),
+                  "artifact": sc.get("artifact"), "reported_at": s["updated_at"]}
+    return {
+        "csession_id": s["csession_id"], "run": 1, "forked_from": None, "claude_session_id": None,
+        "phase": s.get("phase", "session"), "outcome": s["outcome"], "end_reason": s["end_reason"],
+        "exit_code": s["exit_code"], "state": s["state"], "report": report,
+        "session_started_at": None if s.get("phase") == "launch" else s["updated_at"],
+        "cost_usd": 0.0, "num_turns": 1, "message": s.get("message"),
+        "warnings": session_warnings(sc, s),
+    }
+
+
+def required_env_names(a):
+    names = []
+    for name in (a.env_allowlist_only or []) + (a.env_allow or []):
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def cmd_start(a, sc, sessions):
+    if a.dry_run:
+        raise internal("the fake claude-session does not implement start --dry-run")
+    if a.resume is not None:
+        raise internal("the fake claude-session does not implement start --resume")
+    kind = a.kind or "implement"
+    labels = ["kind=" + kind] + (a.label or [])
+    sid = new_id(len(sessions) + 1)  # forgotten and failed sessions stay: an id is never reused
+    failure = sc.get("start_failure")
+    sandbox = a.sandbox or "preferred"
+    if failure is None and sandbox == "required" and sc.get("sandbox_active") is False:
+        failure = {"end_reason": "sandbox_unavailable",
+                   "message": "sandbox unavailable: bwrap not found", "hint": INSTALL_HINT}
+    if failure is not None:
+        message = failure.get("message", "launch failed")
+        sessions.append({
+            "csession_id": sid, "kind": kind, "mode": a.mode or "interactive", "created_at": now(),
+            "updated_at": now(), "expires_at": None, "state": "not-started", "labels": labels,
+            "input_files": [], "warnings": [], "outcome": "not-started", "phase": "launch",
+            "end_reason": failure.get("end_reason", "claude_not_found"), "exit_code": 12,
+            "report_status": None, "message": message,
+        })
+        save(SESSIONS, sessions)
+        raise Fail(12, {"code": "launch_failed", "message": message, "csession_id": sid, "run": 1,
+                        "end_reason": failure.get("end_reason", "claude_not_found"),
+                        "hint": failure.get("hint")})
+    warnings = []
+    if sandbox == "preferred" and sc.get("sandbox_active") is False:
+        warnings.append(SANDBOX_WARNING)
+    sess = {
+        "csession_id": sid, "kind": kind, "mode": a.mode or "interactive", "created_at": now(),
+        "updated_at": now(), "expires_at": now(600), "state": "starting", "labels": labels,
+        "input_files": [os.path.basename(p) for p in a.input_file or []], "warnings": warnings,
+        "sandbox": sandbox,
+    }
+    sessions.append(sess)
+    save(SESSIONS, sessions)
+    return {
+        "csession_id": sid, "csession_dir": os.path.join(HERE, "state", "sessions", sid),
+        "argv": [os.path.realpath(__file__), "exec", "--session-id", sid, "--run", "1"],
+        "run": 1, "forked_from": None, "expires_at": sess["expires_at"],
+        "required_env_names": required_env_names(a),
+        "env_inherit": False, "warnings": session_warnings(sc, sess),
+    }, 0
+
+
+def cmd_exec(a, sc, sessions):
+    if a.session_id is None:
+        raise internal("the fake claude-session does not implement exec of a new session; use start")
+    if a.dry_run:
+        raise internal("the fake claude-session does not implement exec --dry-run")
+    got = []
+
+    def on_signal(signum, _frame):
+        got.append(signum)
+
+    for sig in FORWARDED:  # before the run is adopted, as the real exec does
+        if signal.getsignal(sig) != signal.SIG_IGN:
+            signal.signal(sig, on_signal)
+    s = find(sessions, a.session_id)
+    sid = s["csession_id"]
+    if a.run is not None and a.run != 1:
+        raise refused("cannot adopt run %d of %s: expired (the current run is 1)" % (a.run, sid), "expired")
+    if s["state"] != "starting":
+        reason = "already_adopted" if s["state"] == "working" else "expired"
+        raise refused("cannot adopt %s: %s" % (sid, reason.replace("_", " ")), reason)
+    if s.get("expires_at") and s["expires_at"] < now():
+        update_session(sid, state="not-started", outcome="not-started", phase="launch",
+                       end_reason="never_adopted", exit_code=12)
+        raise refused("cannot adopt %s: expired" % sid, "expired")
+    s = update_session(sid, state="working", wrapper_pid=os.getpid())
+    mark_ready()
+    hold = float(sc.get("exec_hold", 0))
+    end = time.monotonic() + hold
+    while not got and time.monotonic() < end:
+        time.sleep(0.02)
+    if got:
+        name = "killed"
+        state, _, code, report = OUTCOMES[name]
+        end_reason = FORWARDED[got[0]]
+    else:
+        name = sc.get("outcome", "done")
+        state, end_reason, code, report = OUTCOMES[name]
+    s = update_session(sid, state=state, end_reason=end_reason, exit_code=code, report_status=report,
+                       outcome=name, wrapper_pid=None)
+    doc = outcome_doc(sc, s)
+    if a.outcome_file:
+        with open(a.outcome_file, "x", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+    return doc, code
+
+
+def cmd_status(a, sc, sessions):
+    s = find(sessions, a.id)
+    if a.run is not None and a.run != 1:
+        raise Fail(10, {"code": "not_found", "message": "session %s has no run %d" % (s["csession_id"], a.run)})
+    doc = view(sc, s)
+    final = not is_live(s)
+    working = s["state"] == "working"
+    run = {
+        "run": 1, "run_kind": s["kind"], "reads_third_party": False, "implicit_done": False,
+        "mode": s["mode"], "cwd": os.path.join(HERE, "state", "sessions", s["csession_id"], "work"),
+        "repo": None, "model": None, "skill": None, "has_prompt": False,
+        "sandbox": s.get("sandbox", "preferred"),
+        "sandbox_active": sc.get("sandbox_active", True), "permission_profile": "readonly",
+        "decision_ids": [], "input_files": list(s.get("input_files", [])), "pending": s["state"] == "starting",
+        "expires_at": s["expires_at"] if s["state"] == "starting" else None,
+        "started_at": s["updated_at"] if final or working else None,
+        "session_started_at": s["updated_at"] if (final or working) and s.get("phase") != "launch" else None,
+        "ended_at": s["updated_at"] if final else None, "state": s["state"],
+        "phase": s.get("phase", "session") if (final or working) else "launch",
+        "message": s.get("message"), "stop_requested_at": None,
+        "warnings": session_warnings(sc, s), "state_since": s["updated_at"],
+        "wrapper_pid": s.get("wrapper_pid"), "wrapper_alive": working, "child_pid": None,
+        "child_alive": False, "backstop_used": False,
+        "report": None, "outcome": s.get("outcome"), "end_reason": s.get("end_reason"),
+        "session_end_reason": None, "exit_code": s.get("exit_code"), "result_path": None,
+        "cost_usd": None, "num_turns": None, "is_error": None,
+    }
+    if final and s.get("outcome"):
+        run["report"] = outcome_doc(sc, s)["report"]
+    doc.update({
+        "csession_dir": os.path.join(HERE, "state", "sessions", s["csession_id"]),
+        "claude_session_id": None, "claude_session_ids": [], "run": run, "runs": 1,
+        "recent_events": [], "warnings": [],
+    })
+    return doc, 0
+
+
+def cmd_list(a, sc, sessions):
+    since = since_threshold(a.since) if a.since else None
+    out = []
+    for s in sessions:
+        if s.get("forgotten"):
+            continue
+        if a.state and s["state"] not in a.state:
+            continue
+        if a.kind and a.kind not in (s["kind"],):
+            continue
+        if a.launch_kind and s["kind"] != a.launch_kind:
+            continue
+        if a.run_kind and s["kind"] != a.run_kind:
+            continue
+        if a.mode and s["mode"] != a.mode:
+            continue
+        if any(label not in s["labels"] for label in a.label or []):
+            continue
+        if a.pending and s["state"] != "starting":
+            continue
+        if a.live and not is_live(s):
+            continue
+        if a.needs_input and s["state"] != "needs-input":
+            continue
+        if a.tainted or a.repo or a.forked_from:
+            continue  # the fake has no tainted, repo-bound or forked session
+        if a.report_status:
+            wanted = [None if x == "none" else x for x in a.report_status]
+            if s.get("report_status") not in wanted:
+                continue
+        if since is not None:
+            when = datetime.datetime.fromisoformat(s["updated_at"].replace("Z", "+00:00"))
+            if when < since:
+                continue
+        row = view(sc, s)
+        row.update({"phase": s.get("phase", "session") if not is_live(s) or s["state"] == "working" else "launch",
+                    "last_outcome": s.get("outcome"), "last_end_reason": s.get("end_reason"),
+                    "exit_code": s.get("exit_code"), "report_status": s.get("report_status")})
+        out.append(row)
+    out.sort(key=lambda r: r["updated_at"], reverse=True)
+    if a.limit:
+        out = out[: a.limit]
+    return {"sessions": out}, 0
+
+
+def cmd_stop(a, sc, sessions):
+    s = find(sessions, a.id)
+    state = s["state"]
+    already = not is_live(s)
+    canceled = False
+    if state == "working":
+        raise internal("the fake claude-session does not implement stop of a running exec; signal the exec")
+    if state == "starting" and not a.dry_run:  # a pending run: the cancel ends it not-started
+        s = update_session(s["csession_id"], state="not-started", outcome="not-started", phase="launch",
+                           end_reason="canceled", exit_code=12, report_status=None,
+                           message="the pending run was canceled by stop")
+        canceled = True
+    elif state == "starting":
+        canceled = True
+    shown = ("not-started", "not-started", "canceled", 12) if (canceled and a.dry_run) else (
+        s["state"], s.get("outcome"), s.get("end_reason"), s.get("exit_code"))
+    return {
+        "csession_id": s["csession_id"], "run": 1, "already_final": already, "canceled": canceled,
+        "dry_run": bool(a.dry_run), "ended": already or canceled, "run_exit_code": shown[3],
+        "signals": [], "state": shown[0], "outcome": shown[1], "end_reason": shown[2],
+        "recorded_by_stop": False,
+    }, 0
+
+
+def forget_entry(sid):
+    return {"csession_id": sid, "forgotten_at": now(), "delete_after": now(86400 * RETENTION_DAYS)}
+
+
+def cmd_forget(a, sc, sessions):
+    done, skipped = [], []
+    if a.id is not None:
+        s = find(sessions, a.id)
+        if is_live(s):
+            raise refused("%s is live or has a pending run; end it with stop first" % s["csession_id"], "live")
+        targets = [s]
+    else:
+        threshold = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=parse_duration(a.older_than))
+        wanted = [parse_label(x) for x in a.label or []]
+        targets = []
+        for s in sessions:
+            when = datetime.datetime.fromisoformat(s["updated_at"].replace("Z", "+00:00"))
+            if s.get("forgotten") or when > threshold or (a.kind and s["kind"] != a.kind):
+                continue
+            if any("%s=%s" % pair not in s["labels"] for pair in wanted):
+                continue
+            if a.state and s["state"] not in a.state:
+                continue
+            targets.append(s)
+    for s in targets:
+        if is_live(s):
+            skipped.append({"csession_id": s["csession_id"], "reason": "live"})
+            continue
+        entry = forget_entry(s["csession_id"])
+        if a.purge:
+            entry["purged"] = True
+        if not a.dry_run:
+            s["forgotten"] = True
+        done.append(entry)
+    save(SESSIONS, sessions)
+    return {"dry_run": bool(a.dry_run), "forgotten": done, "skipped": skipped}, 0
+
+
+def canned(argv, sc):
+    path = os.path.join(HERE, "responses-used-claude-session.json")
+    used = load(path, {})
+    for i, rule in enumerate(sc.get("responses", [])):
+        if all(tok in argv for tok in rule.get("match", [])):
+            times = rule.get("times")
+            if times is not None and used.get(str(i), 0) >= times:
+                continue
+            used[str(i)] = used.get(str(i), 0) + 1
+            save(path, used)
+            return rule
+    return None
+
+
+def play(rule):
+    if rule.get("ignore_term"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if rule.get("sleep"):
+        time.sleep(rule["sleep"])
+    flood = rule.get("flood_bytes", 0)
+    while flood > 0:
+        sys.stdout.buffer.write(b"x" * min(flood, 65536))
+        sys.stdout.buffer.flush()
+        flood -= 65536
+    if rule.get("stderr"):
+        sys.stderr.write(rule["stderr"])
+    if "stdout" in rule:
+        emit(rule["stdout"], rule.get("exit", 0))
+    return rule.get("exit", 0)
+
+
+def given(argv, flag):
+    for token in argv:
+        if token == "--":
+            return False
+        if token == flag or token.startswith(flag + "="):
+            return True
+    return False
+
+
+def main(argv):
+    log_call(argv)
+    sc = load(SCENARIO, {})
+    rule = canned(argv, sc)
+    if rule is not None:
+        return play(rule)
+    sessions = load(SESSIONS, [])
+    json_mode = given(argv, "--json")
+    try:
+        parser = build_parser(sc.get("version", VERSION))
+        args = parse(parser, argv)
+        handler = {"start": cmd_start, "exec": cmd_exec, "status": cmd_status, "list": cmd_list,
+                   "stop": cmd_stop, "forget": cmd_forget}.get(args.handler)
+        if handler is None:
+            raise internal("the fake claude-session does not implement " + args.handler)
+        json_mode = args.json
+        check_flag_rules(args, parser)
+        out, code = handler(args, sc, sessions)
+    except Fail as fail:
+        sys.stderr.write("claude-session: error: %s\n" % fail.body["message"])
+        if json_mode:
+            emit({"error": fail.body}, fail.exit_code)
+        return fail.exit_code
+    return emit(out, code) if json_mode else emit(json.dumps(out, indent=2), code)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

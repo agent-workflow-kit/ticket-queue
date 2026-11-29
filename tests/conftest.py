@@ -1,6 +1,11 @@
+import os
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+
+from . import procguard
+from .fakes import FakeBins
 
 TESTS_DIR = Path(__file__).parent
 
@@ -18,14 +23,44 @@ def _isolated_home(
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(home / "state"))
-    import os
-
     for name in [n for n in os.environ if n.startswith("TICKET_QUEUE_")]:
         monkeypatch.delenv(name)
     return home
 
 
+@pytest.fixture(autouse=True)
+def process_launches(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[procguard.Launches]:
+    """No test starts a real sibling binary, ``crontab`` or a browser opener; no test leaks a child.
+
+    ``Popen`` is wrapped (see ``procguard``): a launch of a blocked program that is not one of the
+    fakes raises, and every launch is recorded. A first ``PATH`` entry holds stubs for the blocked
+    names, so a shell started by a test cannot reach the real ones either. At teardown whatever a
+    test left running is killed (by recorded pid, group and session, never by pattern) and the
+    test fails.
+    """
+    poison = tmp_path_factory.mktemp("poison")
+    for name in sorted(procguard.BLOCKED):
+        stub = poison / name
+        stub.write_text(
+            "#!/bin/sh\necho 'blocked: a test must not run the real program' >&2\nexit 97\n"
+        )
+        stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{poison}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}")
+    launches = procguard.Launches()
+    undo = procguard.install(launches, str(poison))
+    try:
+        yield launches
+    finally:
+        undo()
+        killed = launches.reap()
+    assert not killed, f"the test left child processes running (killed pids: {killed})"
+
+
 @pytest.fixture
-def fakebin() -> Path:
-    """Directory of fake sibling binaries (ticketctl, claude-session); put it first on PATH."""
-    return TESTS_DIR / "fakebin"
+def fakebin(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> FakeBins:
+    """Private copies of the fake ``ticketctl`` and ``claude-session``, first on ``PATH``."""
+    fakes = FakeBins(tmp_path_factory.mktemp("fakebin"))
+    monkeypatch.setenv("PATH", f"{fakes.path}{os.pathsep}{os.environ['PATH']}")
+    return fakes

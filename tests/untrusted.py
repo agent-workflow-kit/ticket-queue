@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -35,9 +35,16 @@ class GatewayRecorder:
     returncode: int = 0
 
     def run(
-        self, argv: list[str], *, stdin: str | None = None, timeout: float | None = None
+        self,
+        argv: Sequence[str],
+        *,
+        stdin: str | None = None,
+        timeout: float | None = None,
+        env: Mapping[str, str] | None = None,
+        **_options: Any,
     ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(Call(list(argv), stdin, dict(os.environ)))
+        # The environment recorded is the child's (what ``gateway`` built), else the process's.
+        self.calls.append(Call(list(argv), stdin, dict(os.environ if env is None else env)))
         return subprocess.CompletedProcess(argv, self.returncode, self.stdout, "")
 
 
