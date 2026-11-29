@@ -11,6 +11,7 @@ import hashlib
 import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 
 TEXT_MAX = 256
 
@@ -21,8 +22,11 @@ def _fold(text: str) -> str:
 
 def glob_match(pattern: str, text: str) -> bool:
     """Whether ``pattern`` matches all of ``text`` (two-pointer scan with one backtrack point)."""
-    p = _fold(pattern)
-    t = _fold(text[:TEXT_MAX])
+    return _match_folded(_fold(pattern), _fold(text[:TEXT_MAX]))
+
+
+def _match_folded(p: str, t: str) -> bool:
+    """``glob_match`` on a pattern and a text that are already folded (and cut)."""
     pi = ti = 0
     star = -1
     mark = 0
@@ -70,14 +74,31 @@ class HiddenRules:
         )
         return hashlib.sha256(doc.encode("ascii")).hexdigest()
 
+    @cached_property
+    def _folded_projects(self) -> tuple[str, ...]:
+        return tuple(_fold(p) for p in self.projects)
+
+    @cached_property
+    def _folded_labels(self) -> tuple[str, ...]:
+        return tuple(_fold(p) for p in self.labels)
+
     def hides(self, key: str, labels: Iterable[str]) -> bool:
-        """Whether a ticket with this key (project = its prefix) and these labels is hidden."""
-        project = key.rsplit("-", 1)[0]
-        if any(glob_match(p, project) for p in self.projects):
+        """Whether a ticket with this key (project = its prefix) and these labels is hidden.
+
+        Each pattern and each text is folded once (the cost is patterns x labels matches, not
+        that many folds).
+        """
+        project = _fold(key.rsplit("-", 1)[0][:TEXT_MAX])
+        if any(_match_folded(p, project) for p in self._folded_projects):
             return True
-        if not self.labels:
+        patterns = self._folded_labels
+        if not patterns:
             return False
-        return any(glob_match(p, lab) for lab in labels for p in self.labels)
+        return any(
+            _match_folded(p, folded)
+            for folded in (_fold(lab[:TEXT_MAX]) for lab in labels)
+            for p in patterns
+        )
 
 
 NO_HIDDEN = HiddenRules()

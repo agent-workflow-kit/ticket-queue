@@ -20,7 +20,8 @@ Reading stored data: a field that is absent from the stored fields was never rea
 ``incomplete`` was cut off. Both are *unknown*. A rule with an unknown reason reports ``unknown``;
 a rule without one (``status``, ``parent``, ``hidden``) fails closed. ``done`` passes unless the
 category is known to be ``done``: the soft ``status`` rule is what excludes a ticket whose category
-is unknown (so a tombstone's reason stays ``hidden``).
+is unknown (so a tombstone, which has no ``gone_at``, reports ``hidden``; a row that carries both
+``hidden_at`` and ``gone_at`` reports ``gone``, the earlier rule).
 
 Query evaluation is not part of eligibility: ``eligible`` is computed here first and then offered
 to the query engine as a field, so a row that exhausts the query budget (``too_expensive``) has
@@ -113,22 +114,24 @@ class RuleInputs:
 class StoreFacts:
     """What the store says about the ticket at ``now`` (the caller applies ``is_live``).
 
-    ``pinned`` is true for a live pin, and also for a named claim (it overrides the soft rules the
-    same way). The module does not know about the claims, pins or skips tables.
+    ``pinned`` is true for a live pin only. ``named_claim`` is true when a named claim holds the
+    ticket: it overrides the soft rules like a pin does but is not a pin (it is never
+    ``pinned_blocked``). The module does not know about the claims, pins or skips tables.
     """
 
     claimed: bool = False
     skipped: bool = False
     pinned: bool = False
+    named_claim: bool = False
 
 
 @dataclass(frozen=True)
 class Eligibility:
     verdicts: dict[Rule, Verdict]
-    eligible: bool  # every rule passes (pinned: every hard rule passes)
+    eligible: bool  # every rule passes (pinned or named claim: every hard rule passes)
     reason: str | None  # first non-pass verdict's reason in table order; None when eligible
     pinned_blocked: bool  # pinned and a hard rule does not pass
-    overridden: tuple[Rule, ...]  # soft rules a pin overrode (non-pass), in table order
+    overridden: tuple[Rule, ...]  # non-pass soft rules a pin or named claim overrode
 
     def to_json(self) -> dict[str, dict[str, Any]]:
         return {
@@ -145,8 +148,10 @@ def is_live(expires_at: str | None, now: datetime) -> bool:
     """Whether a claim, pin or skip ending at ``expires_at`` is live at ``now``.
 
     No end means live until removed. A claim ends at the instant (not live at ``now == end``).
-    An unreadable value fails closed: it stays live.
+    An unreadable value fails closed: it stays live. ``now`` must be timezone-aware (ValueError).
     """
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
     if expires_at is None:
         return True
     try:
@@ -173,6 +178,8 @@ class _View:
     def __init__(self, ticket: StoredTicket) -> None:
         self.fields: Mapping[str, Any] = ticket.fields if isinstance(ticket.fields, dict) else {}
         inc = self.fields.get("incomplete")
+        # A present but malformed ``incomplete`` cannot say what was read: everything is unknown.
+        self.all_unknown = inc is not None and not isinstance(inc, list)
         self.incomplete: frozenset[str] = (
             frozenset(x for x in inc if isinstance(x, str))
             if isinstance(inc, list)
@@ -182,7 +189,8 @@ class _View:
     def known(self, name: str, *also: str) -> bool:
         """Whether ``name`` was read and is not named in ``incomplete`` (nor any ``also``)."""
         return (
-            name in self.fields
+            not self.all_unknown
+            and name in self.fields
             and name not in self.incomplete
             and not any(a in self.incomplete for a in also)
         )
@@ -190,6 +198,7 @@ class _View:
 
 def _done(v: _View) -> Verdict:
     status = v.fields.get("status")
+    # Reads the stored category even when ``incomplete`` names ``status``: a known done stays done.
     if isinstance(status, dict) and status.get("category") == "done":
         return _fail("done")
     return _PASS
@@ -235,10 +244,11 @@ def _sprint(v: _View, ri: RuleInputs) -> Verdict:
     if setting is False or setting == "any":
         return _PASS
     sprints = v.fields.get("sprints")
-    if not v.known("sprints", "sprint") or not isinstance(sprints, list):
+    if not v.known("sprints") or not isinstance(sprints, list):
         return _unknown("sprint_unknown")
     wanted = {"active"} if setting == "open" else {"active", "future"}
-    if any(isinstance(s, dict) and s.get("state") in wanted for s in sprints):
+    states = [s.get("state") for s in sprints if isinstance(s, dict)]
+    if any(isinstance(st, str) and st in wanted for st in states):
         return _PASS
     return _fail("sprint")
 
@@ -268,10 +278,12 @@ def _assignee(v: _View, ri: RuleInputs) -> Verdict:
         return _fail("assignee") if setting == "me" else _PASS
     if setting == "none":
         return _fail("assignee")
-    if ri.account_id is None:
+    if not ri.account_id:
         return _unknown("me_unknown")
     their = who.get("account_id")
-    return _PASS if isinstance(their, str) and their == ri.account_id else _fail("assignee")
+    if isinstance(their, str) and their and their == ri.account_id:
+        return _PASS
+    return _fail("assignee")
 
 
 def _parent(v: _View, ri: RuleInputs) -> Verdict:
@@ -283,8 +295,11 @@ def _parent(v: _View, ri: RuleInputs) -> Verdict:
         value = v.fields.get(name)
         if not v.known(name) or not (value is None or isinstance(value, dict)):
             unreadable = True
-        elif value is not None and isinstance(value.get("key"), str):
-            keys.append(value["key"])
+        elif value is not None:
+            if isinstance(value.get("key"), str):
+                keys.append(value["key"])
+            else:
+                unreadable = True
     if any(k in ri.parent_deny for k in keys):
         return _fail("parent")
     if unreadable:
@@ -311,22 +326,21 @@ def evaluate(ticket: StoredTicket, inputs: RuleInputs, facts: StoreFacts) -> Eli
         "parent": lambda: _parent(v, inputs),
     }
     raw = {rule: checks[rule]() for rule in RULES}
+    overrides = facts.pinned or facts.named_claim
     verdicts: dict[Rule, Verdict] = {}
     overridden: list[Rule] = []
     for rule in RULES:
         verdict = raw[rule]
-        if facts.pinned and rule not in HARD and verdict.result != "pass":
+        if overrides and rule not in HARD and verdict.result != "pass":
             verdict = Verdict(verdict.result, verdict.reason, True)
             overridden.append(rule)
         verdicts[rule] = verdict
-    blocking = [
-        r for r in RULES if raw[r].result != "pass" and not (facts.pinned and r not in HARD)
-    ]
+    blocking = [r for r in RULES if raw[r].result != "pass" and not (overrides and r not in HARD)]
     first = raw[blocking[0]] if blocking else None
     return Eligibility(
         verdicts=verdicts,
         eligible=not blocking,
         reason=None if first is None else first.reason,
-        pinned_blocked=facts.pinned and bool(blocking),
+        pinned_blocked=facts.pinned and any(r in HARD for r in blocking),
         overridden=tuple(overridden),
     )

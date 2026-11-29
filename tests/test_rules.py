@@ -250,6 +250,12 @@ def test_assignee_unknown_when_incomplete_or_not_read() -> None:
     assert run(stored(incomplete=["assignee"]), ri).verdicts["assignee"].result == "pass"
 
 
+def rawfields(**over: Any) -> model.StoredTicket:
+    """A stored ticket whose fields bypass canonicalization (wrong shapes kept as stored)."""
+    t = stored()
+    return replace(t, fields={**t.fields, **over})
+
+
 def par(key: str) -> dict[str, Any]:
     return {"key": key, "type": "Epic", "title": None}
 
@@ -323,7 +329,10 @@ def test_a_pinned_ticket_failing_a_hard_rule_is_pinned_blocked() -> None:
 
 def test_default_rules_are_the_config_defaults() -> None:
     ri = RuleInputs.default(HiddenRules(), None)
-    assert ri.rules == Rules() and ri.parent_allow == () and ri.parent_deny == ()
+    r = ri.rules
+    assert r.status_category == ["new"] and r.pointed is True and r.sprint == "open"
+    assert r.unblocked is True and r.assignee == "me_or_none"
+    assert ri.parent_allow == () and ri.parent_deny == ()
 
 
 def test_inputs_for_a_board() -> None:
@@ -374,12 +383,21 @@ def test_garbage_shaped_stored_fields_never_crash() -> None:
     )
     ri = inputs(parent_allow=("EP-1",), hidden=HiddenRules(labels=["a"]))
     e = run(t, ri)
-    assert not e.eligible
-    assert all(
-        v.result in ("fail", "unknown")
-        for r, v in e.verdicts.items()
-        if r not in ("done", "gone", "claimed", "skipped")
-    )
+    got = {r: (v.result, v.reason) for r, v in e.verdicts.items()}
+    assert got == {
+        "done": ("pass", None),
+        "gone": ("pass", None),
+        "hidden": ("fail", "hidden"),  # labels unreadable with label patterns set
+        "claimed": ("pass", None),
+        "skipped": ("pass", None),
+        "status": ("fail", "status"),
+        "pointed": ("unknown", "estimate_unknown"),
+        "sprint": ("unknown", "sprint_unknown"),
+        "unblocked": ("unknown", "blocked_unknown"),
+        "assignee": ("unknown", "assignee_unknown"),
+        "parent": ("fail", "parent"),
+    }
+    assert not e.eligible and e.reason == "hidden"
 
 
 def test_huge_label_list_with_max_patterns_stays_bounded() -> None:
@@ -393,3 +411,170 @@ def test_huge_label_list_with_max_patterns_stays_bounded() -> None:
 def test_evaluation_is_deterministic_and_pure() -> None:
     t = stored(estimate=None)
     assert run(t) == run(t)
+
+
+# -- review round 1 ---------------------------------------------------------------------------
+
+
+def test_named_claim_is_not_a_pin() -> None:
+    e = run(stored(), named_claim=True, claimed=True)
+    assert not e.eligible and e.reason == "claimed" and not e.pinned_blocked
+    e = run(stored(estimate=None, blocked={"value": None, "by": []}), named_claim=True)
+    assert e.eligible and e.reason is None and not e.pinned_blocked
+    assert e.verdicts["pointed"].overridden_by_pin and e.verdicts["unblocked"].overridden_by_pin
+    assert e.overridden == ("pointed", "unblocked")
+    e = run(stored(), pinned=True, claimed=True)
+    assert e.pinned_blocked
+
+
+@pytest.mark.parametrize("state", [["active"], {"a": 1}, None, 5])
+def test_sprint_state_of_the_wrong_type_never_raises(state: Any) -> None:
+    s = {"id": 1, "name": "S", "state": state}
+    v = run(rawfields(sprints=[s])).verdicts["sprint"]
+    assert (v.result, v.reason) == ("fail", "sprint")
+
+
+@pytest.mark.parametrize("inc", ["estimate", {"estimate": 1}, 5])
+def test_incomplete_of_the_wrong_type_makes_every_field_unknown(inc: Any) -> None:
+    t = replace(stored(estimate=3), fields={**stored(estimate=3).fields, "incomplete": inc})
+    v = run(t).verdicts["pointed"]
+    assert (v.result, v.reason) == ("unknown", "estimate_unknown")
+    assert run(t).verdicts["sprint"].reason == "sprint_unknown"
+    assert run(t).verdicts["unblocked"].reason == "blocked_unknown"
+    assert run(t).verdicts["assignee"].reason == "assignee_unknown"
+
+
+def test_non_string_entries_in_incomplete_are_skipped() -> None:
+    t = stored(estimate=3, incomplete=["estimate"])
+    t = replace(t, fields={**t.fields, "incomplete": [5, None, "labels"]})
+    assert run(t).verdicts["pointed"].result == "pass"
+
+
+def test_done_fails_on_a_stored_done_category_even_when_status_is_incomplete() -> None:
+    e = run(stored(status={"name": "Done", "category": "done"}, incomplete=["status"]))
+    assert e.verdicts["done"].result == "fail" and e.reason == "done"
+
+
+@pytest.mark.parametrize(
+    ("setting", "stored_id", "mine", "expected"),
+    [
+        ("me_or_none", "", "", ("unknown", "me_unknown")),
+        ("me_or_none", "", ME, ("fail", "assignee")),
+        ("me", ME, "", ("unknown", "me_unknown")),
+        ("me", "", "", ("unknown", "me_unknown")),
+    ],
+)
+def test_empty_account_ids_never_match(
+    setting: str, stored_id: str, mine: str, expected: tuple[str, str | None]
+) -> None:
+    ri = inputs(rules=Rules(assignee=setting), account_id=mine)
+    v = run(rawfields(assignee=acct(stored_id)), ri).verdicts["assignee"]
+    assert (v.result, v.reason) == expected
+
+
+def test_non_string_stored_account_id_never_matches() -> None:
+    t = stored()
+    t = replace(t, fields={**t.fields, "assignee": {"account_id": 5, "display_name": "N"}})
+    v = run(t).verdicts["assignee"]
+    assert (v.result, v.reason) == ("fail", "assignee")
+
+
+def test_assignee_without_a_stored_account_fails_when_the_site_account_is_known() -> None:
+    for t in (stored(assignee=acct(None)), replace(stored(), fields=_without_account(stored()))):
+        for setting in ("me", "me_or_none"):
+            ri = inputs(rules=Rules(assignee=setting), account_id=ME)
+            v = run(t, ri).verdicts["assignee"]
+            assert (v.result, v.reason) == ("fail", "assignee")
+
+
+def _without_account(t: model.StoredTicket) -> dict[str, Any]:
+    return {**t.fields, "assignee": {"display_name": "N"}}
+
+
+@pytest.mark.parametrize("link", [{}, {"key": 5}, {"key": None}])
+def test_parent_link_without_a_string_key_is_unreadable(link: Any) -> None:
+    deny = inputs(parent_deny=("EP-1",))
+    base = stored()
+    for name in ("epic", "parent"):
+        t = replace(base, fields={**base.fields, name: link})
+        assert run(t, deny).verdicts["parent"].result == "fail"
+        assert run(t).verdicts["parent"].result == "pass"  # no list configured: no rule
+
+
+def test_a_tombstone_that_also_carries_gone_at_reports_gone_first() -> None:
+    tomb = replace(
+        stored(),
+        fields={"site": "main", "key": "AB-1"},
+        hidden_at="2026-11-29T09:00:00Z",
+        gone_at="2026-11-29T09:30:00Z",
+    )
+    e = run(tomb)
+    assert e.verdicts["gone"].result == "fail" and e.verdicts["hidden"].result == "fail"
+    assert e.reason == "gone"  # table order: gone comes before hidden
+
+
+def test_is_live_rejects_a_naive_now() -> None:
+    with pytest.raises(ValueError, match="timezone-aware"):
+        is_live("2026-11-29T12:00:01Z", datetime(2026, 11, 29, 12, 0, 0))
+
+
+# Every rule at pass, fail and (where defined) unknown: (rule, ticket kwargs, inputs kwargs,
+# facts kwargs, expected).
+_TABLE: list[tuple[str, dict[str, Any], dict[str, Any], dict[str, Any], tuple[str, str | None]]] = [
+    ("done", {}, {}, {}, ("pass", None)),
+    ("done", {"status": {"name": "D", "category": "done"}}, {}, {}, ("fail", "done")),
+    ("gone", {}, {}, {}, ("pass", None)),
+    ("hidden", {}, {}, {}, ("pass", None)),
+    ("hidden", {"labels": ["x"]}, {"hidden": HiddenRules(labels=["x"])}, {}, ("fail", "hidden")),
+    ("claimed", {}, {}, {}, ("pass", None)),
+    ("claimed", {}, {}, {"claimed": True}, ("fail", "claimed")),
+    ("skipped", {}, {}, {}, ("pass", None)),
+    ("skipped", {}, {}, {"skipped": True}, ("fail", "skipped")),
+    ("status", {}, {}, {}, ("pass", None)),
+    ("status", {"status": {"name": "S", "category": "indeterminate"}}, {}, {}, ("fail", "status")),
+    ("pointed", {}, {}, {}, ("pass", None)),
+    ("pointed", {"estimate": None}, {}, {}, ("fail", "pointed")),
+    ("pointed", {"incomplete": ["estimate"]}, {}, {}, ("unknown", "estimate_unknown")),
+    ("sprint", {}, {}, {}, ("pass", None)),
+    ("sprint", {"sprints": [CLOSED]}, {}, {}, ("fail", "sprint")),
+    ("sprint", {"incomplete": ["sprints"]}, {}, {}, ("unknown", "sprint_unknown")),
+    ("unblocked", {}, {}, {}, ("pass", None)),
+    ("unblocked", {"blocked": {"value": True, "by": []}}, {}, {}, ("fail", "unblocked")),
+    ("unblocked", {"incomplete": ["blocked"]}, {}, {}, ("unknown", "blocked_unknown")),
+    ("assignee", {}, {}, {}, ("pass", None)),
+    ("assignee", {"assignee": acct("other")}, {}, {}, ("fail", "assignee")),
+    ("assignee", {"incomplete": ["assignee"]}, {}, {}, ("unknown", "assignee_unknown")),
+    ("parent", {}, {"parent_deny": ("EP-1",)}, {}, ("pass", None)),
+    ("parent", {"epic": par("EP-1")}, {"parent_deny": ("EP-1",)}, {}, ("fail", "parent")),
+    ("parent", {"incomplete": ["epic"]}, {"parent_deny": ("EP-1",)}, {}, ("fail", "parent")),
+    ("parent", {"incomplete": ["epic"]}, {"parent_allow": ("EP-1",)}, {}, ("fail", "parent")),
+]
+
+
+@pytest.mark.parametrize(
+    ("rule", "over", "ri_over", "facts", "expected"),
+    _TABLE,
+    ids=[f"{r}-{i}" for i, (r, *_) in enumerate(_TABLE)],
+)
+def test_every_rule_at_pass_fail_and_unknown(
+    rule: str,
+    over: dict[str, Any],
+    ri_over: dict[str, Any],
+    facts: dict[str, Any],
+    expected: tuple[str, str | None],
+) -> None:
+    v = run(stored(**over), inputs(**ri_over), **facts).verdicts[rule]  # type: ignore[index]
+    assert (v.result, v.reason) == expected
+
+
+def test_gone_fails_with_its_own_reason() -> None:
+    v = run(replace(stored(), gone_at="2026-11-29T11:00:00Z")).verdicts["gone"]
+    assert (v.result, v.reason) == ("fail", "gone")
+
+
+def test_epic_only_incomplete_leaves_parent_known() -> None:
+    allow = inputs(parent_allow=("EP-1",))
+    t = stored(parent=par("EP-1"), epic=par("EP-1"), incomplete=["epic"])
+    assert run(t, allow).verdicts["parent"].result == "fail"  # epic cut off: fails closed
+    t = stored(parent=par("EP-1"), incomplete=["epic"])
+    assert run(t, inputs()).verdicts["parent"].result == "pass"  # no list configured
