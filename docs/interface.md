@@ -52,7 +52,7 @@ A hidden ticket is never printed by `list`, `show`, `why`, `next` or the TUI and
 
 The pool, membership, claims, pins, skips, re-rank results and the hook outbox live in ticket-queue's private state database. Its only readers are ticket-queue's own commands. `list`, `show`, `why`, `claims`, `next` without `--claim` and `browse` read the store and never contact ticketctl.
 
-Verdicts, signals, scores and the order are computed when read, from the stored ticket, the claims, pins, skips, membership and account tables, the current config and one `now` taken at the start of the command. Every read command reads the store inside one read transaction, so its output is one snapshot. A claim, pin or skip past its end is not live from that instant, whether or not a writer has removed it yet. A board's `refreshed_at` is the commit time of its last complete or truncated fetch, null before the first. `stale` is true for a board whose `refreshed_at` is null or older than `refresh.stale_after`; the top-level `stale` is true when any selected board is stale. `list`, `show`, `why`, `next`, `claims` and `boards` carry `refreshed_at` (a map of board to that time or null) and `stale`; state-changing outputs do not. The files and records are specified in [Files](#files).
+Verdicts, signals, scores and the order are computed when read, from the stored ticket, the claims, pins, skips, membership and account tables, the current config and one `now` taken at the start of the command. Every read command reads the store inside one read transaction, so its output is one snapshot. A claim, pin or skip past its end is not live from that instant, whether or not a writer has removed it yet. A board's `refreshed_at` is the commit time of its last complete or truncated fetch, null before the first. `stale` is true for a board whose `refreshed_at` is null or older than `refresh.stale_after`; the top-level `stale` is true when any selected board is stale. `list`, `show`, `why`, `next`, `claims` and `boards` carry `refreshed_at` (a map of board to that time or null) and `stale`; state-changing outputs do not. The files and records are specified in [Files](#files). Every command, a read command included, creates and migrates an empty store on its first run in a new state directory: there is no read-only mode.
 
 **Housekeeping sweep.** Every command that changes local state (`refresh`, `claim`, `next --claim`, `release`, `pin`, `unpin`, `move`, `skip`, `unskip`, `rerank`, `prune`) first runs one sweep inside its own transaction: it ends lapsed claims (`release` record, reason `lapsed`, `post-release`); drops pins that expired or whose ticket is `done` or `gone` (`pin_dropped`, reason `expired`, `done` or `gone`); deletes skips past `until` (no record); and, only when the stored hash of the normalized `hidden.*` lists (kept on the `boards` data or a meta row) differs from the current one, replaces every stored row that the current config hides with a tombstone and deletes the `rerank_results` rows that name a tombstoned key, then stores the new hash. A pin of a ticket in no enabled board's pool is dormant and is not touched by the sweep (see [Manual order](#manual-order)). With `--dry-run` it reports and writes nothing. Read commands apply the same tests without writing: an expired pin is not pinned, and a done or gone one is `pinned_blocked`.
 
@@ -421,7 +421,7 @@ Files read from user-supplied paths (`--query-file`, `--reason-file`, `goals_fil
 
 ## Files
 
-State is under `~/.local/state/ticket-queue/` (respecting `XDG_STATE_HOME`).
+State is under `~/.local/state/ticket-queue/` (respecting `XDG_STATE_HOME`). The directory is created with mode 0700 and every file in it with mode 0600. A directory or file that is a link, is owned by another user, has another mode, is a hard-linked or non-regular `state.db`, or whose `-wal`, `-shm` or `-journal` file is not private is refused with exit 2 `invalid_argument` (reason `unsafe_path`); ticket-queue never loosens or repairs a mode.
 
 | File | Public | Content |
 |---|---|---|
@@ -495,7 +495,7 @@ The TUI runs correctly as a foreground child of another TUI, respects the termin
 
 ## Upgrades
 
-The state database is versioned; migrations are additive only, so a newer tool can read an older store, and an older tool reading a newer store exits 12 (`schema_newer`). `--json` outputs and hook payloads gain fields additively. Unimplemented commands in a release exit 12 `not_implemented`.
+The state database is versioned; migrations are additive only, so a newer tool can read an older store, and an older tool reading a newer store exits 12 (`schema_newer`). The version is `PRAGMA user_version`; each migration runs in one transaction with its version bump, so a crash leaves the old version. A `state.db` that SQLite cannot read, or that is not a ticket-queue store, exits 12 (`unavailable`, no reason) with a hint to move it aside and run `refresh`; the message never contains file content. `--json` outputs and hook payloads gain fields additively. Unimplemented commands in a release exit 12 `not_implemented`.
 
 ## Residual risks
 
