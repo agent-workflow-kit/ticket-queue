@@ -24,7 +24,7 @@ class Field:
     name: str
     kind: Kind
     multi: bool = False  # a TEXT field whose accessor value is a collection (``sprint``)
-    orderable: bool = True  # False for the fields ORDER BY refuses (issue #15)
+    orderable: bool = True  # False for the fields ORDER BY refuses (it takes scalar fields only)
     derived: bool = (
         False  # ``mine`` and ``overdue``: rewritten by the parser, never asked of the accessor
     )
@@ -50,8 +50,9 @@ _FIELDS: list[Field] = [
         "board",
         "holder",
     ),  # fmt: skip
-    # todo(#15): decide how a multi-valued sprint sorts (or set orderable False)
-    Field("sprint", Kind.TEXT, multi=True),
+    # A ticket in several sprints has no single sort value, so ORDER BY refuses it (interface.md:
+    # ORDER BY accepts scalar fields only).
+    Field("sprint", Kind.TEXT, multi=True, orderable=False),
     Field("labels", Kind.SET, orderable=False),
     Field("claim_label", Kind.SET, orderable=False),
     Field("text", Kind.FREE_TEXT, orderable=False),

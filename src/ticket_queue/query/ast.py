@@ -1,6 +1,6 @@
 """The query AST. Nodes are frozen and hold only parsed data, never query text.
 
-Issue #15 (ORDER BY) extends ``Query.order_by``; the ``where`` tree does not change.
+``Query.order_by`` holds the ORDER BY keys (empty when the text has none).
 """
 
 from __future__ import annotations
@@ -80,12 +80,30 @@ Node = Cmp | In | IsNull | Like | BoolField | Not | And | Or
 
 
 @dataclass(frozen=True, slots=True)
+class OrderKey:
+    field: str
+    desc: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class Query:
-    # None: no filter (matches every ticket). A caller that joins two queries must drop a side whose
-    # ``where`` is None before ``And((a, b))``, and take ``order_by`` from one side only.
-    # TODO(#15): define the join together with ORDER BY.
+    # ``where`` None: no filter (matches every ticket). ``order_by`` empty: the named order
+    # ``position`` (``effective_order``); it stays empty so a caller can tell that the text had no
+    # ORDER BY (``order_by_allowed``).
     where: Node | None
-    order_by: tuple[()] = ()  # TODO(#15): the ORDER BY keys
+    order_by: tuple[OrderKey, ...] = ()
+
+
+def join(first: Query, second: Query) -> Query:
+    """Both filters must hold (a side without one is dropped); the ORDER BY of ``second`` wins
+    when it has one, else ``first``'s stays. For a default query joined with a user query."""
+    if first.where is None:
+        where = second.where
+    elif second.where is None:
+        where = first.where
+    else:
+        where = And((first.where, second.where))
+    return Query(where, second.order_by or first.order_by)
 
 
 _LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")

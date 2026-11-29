@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import timedelta
 from decimal import Decimal
 
+from ..exitcodes import TqError
 from .ast import (
     ME,
     And,
@@ -22,6 +23,7 @@ from .ast import (
     Not,
     Op,
     Or,
+    OrderKey,
     Query,
     Value,
     compile_like,
@@ -34,6 +36,7 @@ MAX_CONDITIONS = 50
 MAX_IN_LIST = 50
 MAX_LIKE_PATTERN = 64
 MAX_LIKE_PERCENT = 4
+MAX_ORDER_KEYS = 8
 
 _KEYWORDS = frozenset(
     {
@@ -98,12 +101,45 @@ class _Parser:
         where: Node | None = None
         if self.tok.kind != "end" and not self.is_word("order"):
             where = self.or_expr()
+        order_by: tuple[OrderKey, ...] = ()
         if self.is_word("order"):
-            # TODO(#15): parse ORDER BY key [ASC|DESC] (',' ...)* into Query.order_by.
-            fail("ORDER BY is not supported yet", self.tok.pos)
+            order_by = self.order_by()
         if self.tok.kind != "end":
             self.unexpected("expected AND, OR or the end of the query")
-        return Query(where)
+        return Query(where, order_by)
+
+    def order_by(self) -> tuple[OrderKey, ...]:
+        """``ORDER BY key [ASC|DESC] (',' key [ASC|DESC])*``: at most 8 keys, none repeated."""
+        self.advance()
+        self.expect_word("by")
+        keys: list[OrderKey] = []
+        while True:
+            t = self.tok
+            if t.kind != "word":
+                self.unexpected("expected a sort key")
+            name = str(t.value)
+            field = FIELDS.get(name)
+            if field is None:
+                raise TqError(
+                    "invalid_argument",
+                    f"'{snippet(name)}' is not a field (position {t.pos})",
+                    reason="unknown_field",
+                    details={"position": t.pos},
+                )
+            if len(keys) >= MAX_ORDER_KEYS:
+                fail(f"ORDER BY takes at most {MAX_ORDER_KEYS} keys", t.pos)
+            if not field.orderable:
+                fail(f"ORDER BY cannot sort by '{field.name}'", t.pos)
+            if any(k.field == name for k in keys):
+                fail(f"ORDER BY names '{name}' twice", t.pos)
+            self.advance()
+            desc = False
+            if self.is_word("asc", "desc"):
+                desc = self.advance().value == "desc"
+            keys.append(OrderKey(name, desc))
+            if self.tok.kind != ",":
+                return tuple(keys)
+            self.advance()
 
     def or_expr(self) -> Node:
         items = [self.and_expr()]
