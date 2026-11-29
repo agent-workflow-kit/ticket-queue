@@ -9,7 +9,8 @@
   infinite float counts as unknown;
 - DURATION: ``datetime.timedelta`` (``due`` is the whole days to the due date, negative when
   overdue), ``None`` when known absent;
-- BOOL: ``bool`` (``None`` reads as false).
+- BOOL: ``bool``; ``None`` is a known value that reads as false (``IS NULL`` is false on it; a BOOL
+  is null only when ``UNKNOWN``).
 
 Any field may instead return ``UNKNOWN`` (named in ``incomplete``, or not loaded). ``mine`` and
 ``overdue`` are never asked for: the parser rewrites them to ``assignee = me`` and ``due < 0d``.
@@ -19,7 +20,15 @@ Any field may instead return ``UNKNOWN`` (named in ``incomplete``, or not loaded
 person is the account id of the ticket's own site, False when it is someone else or absent,
 ``None`` (unknown) when the site has no stored account or the field is unknown.
 
-A value of the wrong type is a programming error and raises ``TypeError`` in the evaluator.
+Adapter duties:
+
+- A tombstone or degraded row returns ``UNKNOWN`` for every field, never ``None``; so does every
+  field named in the ticket's ``incomplete`` set.
+- The adapter closes over one per-run ``now`` and ``today`` for the duration fields, so every row of
+  one command is measured against the same instant.
+- A value of the wrong type is a programming error and raises ``TypeError`` in the evaluator, so
+  the adapter must coerce (dates to ``timedelta``, counts to ``int``) before returning.
+- ``mine`` and ``overdue`` are never read from the accessor (the parser rewrites them).
 """
 
 from __future__ import annotations

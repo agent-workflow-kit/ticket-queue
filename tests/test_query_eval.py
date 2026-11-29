@@ -302,6 +302,22 @@ def test_budget_is_per_row_and_summed_over_like_conditions() -> None:
     assert evaluate(q, cheap) is False  # the next row starts with a fresh budget
 
 
+def _assert_budget_exact(q: Any, t: FakeTicket, limit: int) -> None:
+    """Compare a limited run with an unlimited one: the budget trips exactly when it is spent."""
+    probe = Budget(limit=10**9)
+    evaluate(q, t, probe)  # an independent count of the steps this row really needs
+    needed = probe.used
+    budget = Budget(limit=limit)
+    if needed <= limit:
+        evaluate(q, t, budget)
+        assert budget.used == needed
+    else:
+        with pytest.raises(TqError) as info:
+            evaluate(q, t, budget)
+        assert info.value.reason == "too_expensive"
+        assert budget.used == limit  # exhausted: one more step would have gone over
+
+
 def test_budget_never_exceeded_property() -> None:
     rng = random.Random(1234)
     alphabet = "ab%_\\"
@@ -312,13 +328,8 @@ def test_budget_never_exceeded_property() -> None:
         except TqError:
             continue
         text = "".join(rng.choice("ab") for _ in range(rng.randint(0, 600)))
-        budget = Budget(limit=rng.choice([10, 1000, LIKE_BUDGET]))
         t = FakeTicket(title=text, labels=frozenset(text[i : i + 5] for i in range(0, 40, 5)))
-        try:
-            evaluate(q, t, budget)
-        except TqError as e:
-            assert e.reason == "too_expensive"
-        assert budget.used <= budget.limit
+        _assert_budget_exact(q, t, rng.choice([10, 1000, LIKE_BUDGET]))
 
 
 def test_budget_never_exceeded_with_many_conditions() -> None:
@@ -337,12 +348,7 @@ def test_budget_never_exceeded_with_many_conditions() -> None:
             key="a" * 30,
             labels=frozenset("a" * n for n in range(1, 40)),
         )
-        b = Budget()
-        try:
-            evaluate(q, t, b)
-        except TqError as e:
-            assert e.reason == "too_expensive"
-        assert b.used <= LIKE_BUDGET
+        _assert_budget_exact(q, t, rng.choice([1000, 20_000, LIKE_BUDGET]))
 
 
 # ---- accessor contract ----
@@ -379,6 +385,19 @@ def test_boolean_unknown_and_absent() -> None:
     assert ev("NOT blocked", FakeTicket(blocked=UNKNOWN)) is None
     assert ev("blocked IS NULL", FakeTicket(blocked=UNKNOWN)) is True
     assert ev("eligible", FakeTicket(eligible=True)) is True
+
+
+_BOOL_FIELDS = ("pointed", "blocked", "claimed", "pinned", "skipped", "eligible")
+
+
+@pytest.mark.parametrize("field", _BOOL_FIELDS)
+@pytest.mark.parametrize(
+    ("value", "is_null"), [(True, False), (False, False), (None, False), (UNKNOWN, True)]
+)
+def test_bool_is_null_is_true_only_for_unknown(field: str, value: Any, is_null: bool) -> None:
+    t = FakeTicket(**{field: value})
+    assert ev(f"{field} IS NULL", t) is is_null
+    assert ev(f"{field} IS NOT NULL", t) is (not is_null)
 
 
 def test_deep_nesting_at_cap_evaluates() -> None:

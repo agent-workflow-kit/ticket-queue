@@ -50,6 +50,7 @@ _FIELDS: list[Field] = [
         "board",
         "holder",
     ),  # fmt: skip
+    # todo(#15): decide how a multi-valued sprint sorts (or set orderable False)
     Field("sprint", Kind.TEXT, multi=True),
     Field("labels", Kind.SET, orderable=False),
     Field("claim_label", Kind.SET, orderable=False),

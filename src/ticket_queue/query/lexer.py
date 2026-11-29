@@ -15,7 +15,6 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Literal, NoReturn
 
-from .. import render
 from ..exitcodes import TqError
 
 MAX_QUERY_CHARS = 1000
@@ -46,7 +45,8 @@ def fail(message: str, pos: int | None = None) -> NoReturn:
 
 
 def snippet(text: str, limit: int = 20) -> str:
-    return render.sanitize_line(text[:limit], max_chars=limit * 8)
+    """The first ``limit`` characters, printable ASCII as is and every other one as ``<U+XXXX>``."""
+    return "".join(ch if " " <= ch <= "~" else f"<U+{ord(ch):04X}>" for ch in text[:limit])
 
 
 def check_text(text: str) -> None:

@@ -12,6 +12,7 @@ import math
 from collections.abc import Callable
 from datetime import timedelta
 from decimal import Decimal
+from functools import lru_cache
 
 from ..exitcodes import TqError
 from .accessor import UNKNOWN, TicketFields
@@ -142,6 +143,9 @@ class _Eval:
             r = self.in_list(node)
             return _not(r) if node.negated else r
         if isinstance(node, IsNull):
+            if FIELDS[node.field].kind is Kind.BOOL:
+                null = self.bool_is_null(node.field)
+                return not null if node.negated else null
             vals = self.vals(node.field)
             null = vals is None or len(vals) == 0
             return not null if node.negated else null
@@ -157,6 +161,15 @@ class _Eval:
         if not isinstance(v, bool):
             raise TypeError(f"field {name!r} must be bool, got {type(v).__name__}")
         return v
+
+    def bool_is_null(self, name: str) -> bool:
+        """A BOOL is null only when unknown; ``None`` and either bool are known values."""
+        v = self.t.get(name)
+        if v is UNKNOWN:
+            return True
+        if v is not None and not isinstance(v, bool):
+            raise TypeError(f"field {name!r} must be bool, got {type(v).__name__}")
+        return False
 
     def vals(self, name: str) -> _Vals:
         """Normalized present values: lowered text (first 512 chars), Decimals, timedeltas."""
@@ -196,7 +209,7 @@ class _Eval:
         if vals is None:
             return None
         if isinstance(lit, str):
-            lit = ascii_lower(lit)[:COMPARED_CHARS]
+            lit = _fold(lit)
         return any(v == lit for v in vals)
 
     def cmp(self, node: Cmp) -> Tri:
@@ -242,6 +255,12 @@ class _Eval:
                 break
         result: Tri = True if found else (None if unknown else False)
         return _not(result) if node.negated else result
+
+
+@lru_cache(maxsize=4096)
+def _fold(lit: str) -> str:
+    """A query literal lowered and cut once, not once per row."""
+    return ascii_lower(lit)[:COMPARED_CHARS]
 
 
 def _text(v: object, name: str) -> str:

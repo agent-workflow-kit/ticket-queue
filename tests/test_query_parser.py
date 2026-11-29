@@ -356,6 +356,15 @@ def test_error_messages_never_echo_unbounded_input() -> None:
     assert "U+202E" in err.message
 
 
+def test_snippet_quotes_only_printable_ascii() -> None:
+    err = bad("titl\u00e9 = 'x'")  # a precomposed letter is refused as a word character
+    assert "\u00e9" not in err.message
+    err = bad("title\u0301 = 'x'")  # a combining mark is never echoed raw
+    assert "\u0301" not in err.message
+    assert "<U+0301>" in err.message
+    assert all(" " <= c <= "~" for c in err.message)
+
+
 def test_error_messages_are_single_line_and_sanitized() -> None:
     err = bad("title = 'a\nb'")
     assert "\n" not in err.message

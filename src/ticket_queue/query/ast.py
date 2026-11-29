@@ -81,7 +81,10 @@ Node = Cmp | In | IsNull | Like | BoolField | Not | And | Or
 
 @dataclass(frozen=True, slots=True)
 class Query:
-    where: Node | None  # None: no filter (matches every ticket)
+    # None: no filter (matches every ticket). A caller that joins two queries must drop a side whose
+    # ``where`` is None before ``And((a, b))``, and take ``order_by`` from one side only.
+    # TODO(#15): define the join together with ORDER BY.
+    where: Node | None
     order_by: tuple[()] = ()  # TODO(#15): the ORDER BY keys
 
 
