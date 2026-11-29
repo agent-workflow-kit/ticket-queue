@@ -946,8 +946,9 @@ def test_move_anchor_same_ticket_rules(capsys: pytest.CaptureFixture[str]) -> No
     assert run_main(["move", "s1:A-1", "--after", "s1:a-1"], capsys)[0] == 2
     assert run_main(["move", "A-1", "--site", "s1", "--before", "s1:A-1"], capsys)[0] == 2
     # different sites: different tickets, so the parser lets them through to the handler
-    assert run_main(["move", "A-1", "--site", "s1", "--before", "s2:A-1"], capsys)[0] == 12
-    assert run_main(["move", "s1:A-1", "--before", "s2:A-1"], capsys)[0] == 12
+    # (which refuses: the store holds no such ticket, exit 20 not_in_pool)
+    assert run_main(["move", "A-1", "--site", "s1", "--before", "s2:A-1"], capsys)[0] == 20
+    assert run_main(["move", "s1:A-1", "--before", "s2:A-1"], capsys)[0] == 20
     # an unknown site on either side may resolve to the other side's site: same ticket
     assert run_main(["move", "A-1", "--before", "s2:A-1"], capsys)[0] == 2
     assert run_main(["move", "s1:A-1", "--before", "A-1"], capsys)[0] == 2

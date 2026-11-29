@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -45,7 +44,7 @@ class _DryRun(Exception):
     """Raised at the end of a ``--dry-run`` transaction so that it rolls back."""
 
 
-# --- helpers --------------------------------------------------------------------------------------
+# --- helpers -------------------------------------------------------------------------------------
 
 
 def _ceil(moment: datetime) -> datetime:
@@ -197,7 +196,7 @@ def _open() -> Store:
     return Store.open(now=_now(), busy_timeout_ms=BUSY_TIMEOUT_MS)
 
 
-# --- the pin and skip part of the housekeeping sweep ------------------------------------------------
+# --- the pin and skip part of the housekeeping sweep ---------------------------------------------
 
 
 def _pins(conn: sqlite3.Connection) -> list[tuple[str, str, str, str | None]]:
@@ -245,7 +244,7 @@ def _sweep(tx: Tx, ctx: Context, now: datetime) -> None:
             conn.execute("DELETE FROM skips WHERE site = ? AND key = ?", (site, key))
 
 
-# --- pin objects and output ------------------------------------------------------------------------
+# --- pin objects and output ----------------------------------------------------------------------
 
 
 def _pin_object(
@@ -295,12 +294,10 @@ def _line(ctx: Context, text: str) -> str:
     return render.sanitize_line(f"{prefix}{text}") + "\n"
 
 
-# --- pin and move ----------------------------------------------------------------------------------
+# --- pin and move --------------------------------------------------------------------------------
 
 
-def _locate_for_pin(
-    conn: sqlite3.Connection, ctx: Context, arg: str
-) -> tuple[StoredTicket, bool]:
+def _locate_for_pin(conn: sqlite3.Connection, ctx: Context, arg: str) -> tuple[StoredTicket, bool]:
     """The stored ticket an argument names, and whether the in-pool check applies.
 
     A key the store does not hold, like one in no enabled board's pool, is ``not_in_pool``. The
@@ -388,9 +385,7 @@ def pin(ctx: Context) -> Outcome:
             position = order.index((site, key)) + 1
             obj = _pin_object(conn, ctx, now, site, key, position)
             if changed and not ctx.dry_run:
-                _log(
-                    tx, ctx, "pin", site, key, pin_position=position, expires_at=obj["expires_at"]
-                )
+                _log(tx, ctx, "pin", site, key, pin_position=position, expires_at=obj["expires_at"])
                 # TODO(#30): enqueue a post-pin outbox event here when one exists.
             return {
                 "key": key,
@@ -436,7 +431,9 @@ def move(ctx: Context) -> Outcome:
                         f"the anchor {a_key} of move is not pinned",
                     )
                 if anchor == (site, key):
-                    raise TqError("invalid_argument", "the anchor of move must be a different ticket")
+                    raise TqError(
+                        "invalid_argument", "the anchor of move must be a different ticket"
+                    )
             if not pinned:
                 _check_pinnable(conn, ctx, ticket, now, False)
             rows = _pins(conn)
@@ -531,7 +528,7 @@ def unpin(ctx: Context) -> Outcome:
     return Outcome(data=data, text=_line(ctx, f"unpinned {data['key']}"))
 
 
-# --- skip and unskip -------------------------------------------------------------------------------
+# --- skip and unskip -----------------------------------------------------------------------------
 
 
 def _skip_object(
@@ -545,7 +542,9 @@ def _skip_object(
         "source": source,
         "until": until,
         "created_at": created,
-        "reason": None if reason is None else render.sanitize_line(reason, max_chars=REASON_MAX_CHARS),
+        "reason": (
+            None if reason is None else render.sanitize_line(reason, max_chars=REASON_MAX_CHARS)
+        ),
     }
 
 
@@ -614,15 +613,14 @@ def skip(ctx: Context) -> Outcome:
                 t_site, t_key = found
             ticket = load_ticket(conn, t_site, t_key)
             if ticket is None or ticket.tombstone:
-                raise TqError(
-                    "refused", f"{key} is hidden", reason="hidden", details={"key": key}
-                )
+                raise TqError("refused", f"{key} is hidden", reason="hidden", details={"key": key})
             until_ts = None if until is None else _ts(until)
             conn.execute(
-                "INSERT INTO skips(site, key, source, reason, \"until\", created_at, actor) "
+                'INSERT INTO skips(site, key, source, reason, "until", created_at, actor) '
                 "VALUES (?, ?, 'human', ?, ?, ?, ?) ON CONFLICT(site, key) DO UPDATE SET "
-                "source = excluded.source, reason = excluded.reason, \"until\" = excluded.\"until\", "
-                "created_at = excluded.created_at, actor = excluded.actor",
+                "source = excluded.source, reason = excluded.reason, "
+                '"until" = excluded."until", created_at = excluded.created_at, '
+                "actor = excluded.actor",
                 (t_site, t_key, reason, until_ts, _ts(now), ctx.actor),
             )
             if not ctx.dry_run:

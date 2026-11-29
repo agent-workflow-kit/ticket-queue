@@ -337,9 +337,7 @@ def test_move_pins_first_when_needed(capsys: pytest.CaptureFixture[str], cfg: Pa
     assert pin_keys()[-1] == "AB-7"
 
 
-def test_a_pinning_move_has_the_pin_refusals(
-    capsys: pytest.CaptureFixture[str], cfg: Path
-) -> None:
+def test_a_pinning_move_has_the_pin_refusals(capsys: pytest.CaptureFixture[str], cfg: Path) -> None:
     seed("AB-1", board=None)
     fails(capsys, cfg, "move", "AB-1", "--top", code=20, error="refused", reason="not_in_pool")
     fails(capsys, cfg, "move", "ZZ-1", "--top", code=20, error="refused", reason="not_in_pool")
@@ -387,7 +385,12 @@ def test_skip_without_a_time_lasts_until_unskip(
     rows = sql('SELECT source, reason, "until", actor FROM skips')
     assert rows == [("human", None, None, "auto:unknown")]
     rec = events("skip")[0]
-    assert (rec["source"], rec["until"], rec["reason_bytes"], rec["tty"]) == ("human", None, 0, False)
+    assert (rec["source"], rec["until"], rec["reason_bytes"], rec["tty"]) == (
+        "human",
+        None,
+        0,
+        False,
+    )
 
 
 def test_skip_for_and_until(capsys: pytest.CaptureFixture[str], cfg: Path) -> None:
@@ -493,18 +496,16 @@ def test_skip_replaces_a_skip_and_leaves_the_failure_count(
     capsys: pytest.CaptureFixture[str], cfg: Path, tmp_path: Path
 ) -> None:
     seed("AB-1")
+    sql("INSERT INTO ticket_state(site, key, consecutive_failures) VALUES ('main','AB-1', 3)")
     sql(
-        "INSERT INTO ticket_state(site, key, consecutive_failures) VALUES ('main','AB-1', 3)"
-    )
-    sql(
-        "INSERT INTO skips(site, key, source, reason, \"until\", created_at, actor) "
+        'INSERT INTO skips(site, key, source, reason, "until", created_at, actor) '
         "VALUES ('main','AB-1','auto', NULL, NULL, '2026-01-01T00:00:00Z', 'auto:ticket-queue')"
     )
     r = tmp_path / "r.txt"
     r.write_text("later", encoding="utf-8")
     body = skip(capsys, cfg, "AB-1", "--for", "1h", "--reason-file", str(r), "--actor", "human:a")
     assert body["unchanged"] is False and body["skip"]["source"] == "human"
-    assert sql('SELECT source, reason, actor FROM skips') == [("human", "later", "human:a")]
+    assert sql("SELECT source, reason, actor FROM skips") == [("human", "later", "human:a")]
     assert sql("SELECT consecutive_failures FROM ticket_state") == [(3,)]
 
 
@@ -554,9 +555,7 @@ def test_skip_live_read_not_found_and_hidden(
 ) -> None:
     fakebin.scenario("ticketctl", sites=["main"], default_site="main", tickets=[])
     fails(capsys, cfg, "skip", "NO-1", code=10, error="not_found")
-    fakebin.scenario(
-        "ticketctl", sites=["main"], default_site="main", tickets=[ticket("SEC-1")]
-    )
+    fakebin.scenario("ticketctl", sites=["main"], default_site="main", tickets=[ticket("SEC-1")])
     hidden = config_file(tmp_path, "ticketctl: {default_site: main}\nhidden: {projects: [SEC]}\n"
                          "boards:\n  zeta: {source: {query: q}}\n")  # fmt: skip
     fails(capsys, hidden, "skip", "SEC-1", code=20, error="refused", reason="hidden")
@@ -619,7 +618,7 @@ def test_unskip_without_a_live_skip_is_unchanged_and_keeps_the_count(
     assert body["unchanged"] is True and body["ended"] is None and body["site"] is None
     assert sql("SELECT consecutive_failures FROM ticket_state") == [(2,)]
     sql(
-        "INSERT INTO skips(site, key, source, \"until\", created_at) "
+        'INSERT INTO skips(site, key, source, "until", created_at) '
         "VALUES ('main','AB-1','human','2020-01-01T00:00:00Z','2019-01-01T00:00:00Z')"
     )
     body = ok(capsys, cfg, "unskip", "AB-1", schema="unskip")  # an expired skip is not live
@@ -651,7 +650,7 @@ def test_unskip_through_an_alias_and_dry_run(capsys: pytest.CaptureFixture[str],
 def test_expired_skip_is_replaced_by_skip(capsys: pytest.CaptureFixture[str], cfg: Path) -> None:
     seed("AB-1")
     sql(
-        "INSERT INTO skips(site, key, source, \"until\", created_at) "
+        'INSERT INTO skips(site, key, source, "until", created_at) '
         "VALUES ('main','AB-1','auto','2020-01-01T00:00:00Z','2019-01-01T00:00:00Z')"
     )
     assert skip(capsys, cfg, "AB-1")["skip"]["source"] == "human"

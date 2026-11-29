@@ -57,9 +57,7 @@ def seed(
         raw["requested_key"] = requested_key
     at = datetime.now(UTC) - timedelta(hours=1)
     with Store.open() as store, store.write() as tx:
-        ticketstore.write_ticket(
-            tx, raw, read_at=at, board=board, requested_key=requested_key
-        )
+        ticketstore.write_ticket(tx, raw, read_at=at, board=board, requested_key=requested_key)
 
 
 def sql(statement: str, *args: Any) -> list[tuple[Any, ...]]:
@@ -106,9 +104,7 @@ def events(*names: str) -> list[dict[str, Any]]:
     return [r for r in log_records() if r["event"] in names]
 
 
-def ok(
-    capsys: pytest.CaptureFixture[str], config: Path, *argv: str, schema: str
-) -> dict[str, Any]:
+def ok(capsys: pytest.CaptureFixture[str], config: Path, *argv: str, schema: str) -> dict[str, Any]:
     """Run a command that must exit 0 and print an object of ``schema``."""
     code, body = run_json(capsys, config, *argv)
     assert code == 0, body
