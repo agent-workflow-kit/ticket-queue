@@ -385,8 +385,12 @@ def _newer(version: int) -> TqError:
 
 
 def _probe_failure(exc: sqlite3.Error, directory: Path) -> TqError:
-    """A failed header or table probe: busy stays busy, anything else is an unreadable store
-    (the message never carries file text)."""
+    """A failed header or table probe: busy stays busy, a non-database error is a bug (re-raised),
+    anything else is an unreadable store (the message never carries file text)."""
+    if not isinstance(exc, sqlite3.DatabaseError) or isinstance(
+        exc, (sqlite3.ProgrammingError, sqlite3.NotSupportedError)
+    ):
+        raise exc  # API misuse is a bug, not a damaged store
     if (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF in _BUSY:
         raise exc
     return _unreadable(directory)

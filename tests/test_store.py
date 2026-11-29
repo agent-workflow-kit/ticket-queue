@@ -818,7 +818,7 @@ def test_a_path_swapped_for_a_link_during_open_is_refused_and_nothing_is_written
         if how == "rename":
             os.rename(db, d / "moved.db")
         else:
-            os.unlink(db)  # the freed inode must not be recyclable while the checked fd is open
+            os.unlink(db)
         os.symlink(victim, db)
         return real_connect(database, *args, **kwargs)  # type: ignore[arg-type]
 
@@ -827,6 +827,30 @@ def test_a_path_swapped_for_a_link_during_open_is_refused_and_nothing_is_written
         Store.open(d, now=NOW)
     assert e.value.reason == "unsafe_path"
     _assert_untouched(victim)
+
+
+def test_a_path_unlinked_and_recreated_as_a_regular_file_during_open_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the checked fd keeps the old inode allocated, so the new file cannot reuse its dev/ino
+    d = state(tmp_path)
+    with Store.open(d, now=NOW):
+        pass
+    real_connect = sqlite3.connect
+
+    def swapping(database: object, *args: object, **kwargs: object) -> sqlite3.Connection:
+        db = d / "state.db"
+        os.unlink(db)
+        db.write_bytes(b"different content")
+        os.chmod(db, 0o600)
+        return real_connect(database, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sqlite3, "connect", swapping)
+    with pytest.raises(TqError) as e:
+        Store.open(d, now=NOW)
+    assert e.value.reason == "unsafe_path"
+    assert (d / "state.db").read_bytes() == b"different content"
+    assert not (d / "state.db-wal").exists()
 
 
 def test_a_path_swapped_for_another_regular_file_during_open_is_refused(
@@ -931,14 +955,26 @@ def test_the_busy_wait_per_attempt_never_exceeds_the_time_left(
     proxy = ConnProxy(conn, {"PRAGMA application_id": _busy_error()})
     try:
         with pytest.raises(sqlite3.OperationalError):
-            store._prepare_retrying(proxy, tmp_path, 5.0)  # type: ignore[arg-type]
+            store._prepare_retrying(proxy, tmp_path, 5000)  # type: ignore[arg-type]
     finally:
         conn.close()
     waits = proxy.busy
-    assert waits and waits[0] <= 5000
-    assert waits == sorted(waits, reverse=True)  # each attempt waits at most what is left
-    assert waits[-1] < 50
+    assert len(waits) > 3  # the busy error persisted over many attempts
+    assert 4900 <= waits[0] <= 5000  # the first attempt may wait the whole budget
+    # strictly less time is left each attempt, down to the 5 ms floor
+    assert all(a > b or b == 5 for a, b in zip(waits, waits[1:], strict=False))
+    assert waits[-1] <= 20  # the last attempt waits only what is left
     assert clock.now - 1000.0 <= 5.0 + 0.1  # the whole wait stays inside the budget
+
+
+def test_a_probe_that_raises_a_non_database_sqlite_error_is_re_raised(tmp_path: Path) -> None:
+    conn = sqlite3.connect(tmp_path / "x.db", isolation_level=None)
+    proxy = ConnProxy(conn, {"PRAGMA application_id": sqlite3.ProgrammingError("bug")})
+    try:
+        with pytest.raises(sqlite3.ProgrammingError):
+            store._classify(proxy, tmp_path)  # type: ignore[arg-type]
+    finally:
+        conn.close()
 
 
 def test_a_journal_mode_that_stays_put_is_unavailable_not_contended(
