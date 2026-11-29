@@ -1,4 +1,7 @@
 import importlib
+import os
+import re
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -36,12 +39,35 @@ def test_module_map_module_imports(name: str) -> None:
     importlib.import_module(f"ticket_queue.{name}")
 
 
-def test_importing_everything_never_imports_textual() -> None:
+_TEXTUAL_GUARD = """
+import importlib.abc, sys
+
+attempts = []
+
+class Recorder(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name == "textual" or name.startswith("textual."):
+            attempts.append(name)
+        return None
+
+sys.meta_path.insert(0, Recorder())
+
+# The recorder itself must work: a probe import is recorded.
+try:
+    import textual  # noqa: F401
+except ImportError:
+    pass
+assert attempts, "recorder did not see a probe import of textual"
+del attempts[:]
+"""
+
+
+def test_importing_everything_never_attempts_to_import_textual() -> None:
     code = (
-        "import sys\n"
-        f"for n in {MODULES!r}:\n"
-        "    __import__('ticket_queue.' + n)\n"
-        "assert 'textual' not in sys.modules, 'textual imported'\n"
+        _TEXTUAL_GUARD
+        + f"for n in {MODULES!r}:\n"
+        + "    __import__('ticket_queue.' + n)\n"
+        + "assert not attempts, f'textual import attempted: {attempts}'\n"
     )
     result = gateway.run([sys.executable, "-I", "-c", code])
     assert result.returncode == 0, result.stderr
@@ -63,13 +89,43 @@ def test_live_marker_registered_and_deselected_by_default() -> None:
     assert "not live" in opts["addopts"]
 
 
-def test_makefile_has_live_target_and_verify_never_selects_live() -> None:
+def _collect(tmp_path: Path, *extra: str) -> list[str]:
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "XDG_CONFIG_HOME": str(tmp_path / "xdg-config"),
+        "XDG_DATA_HOME": str(tmp_path / "xdg-data"),
+        "XDG_STATE_HOME": str(tmp_path / "xdg-state"),
+        "XDG_CACHE_HOME": str(tmp_path / "xdg-cache"),
+    }
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *extra],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return [line for line in result.stdout.splitlines() if "::" in line]
+
+
+def test_live_tests_are_deselected_by_default_and_selected_by_m_live(tmp_path: Path) -> None:
+    default = _collect(tmp_path)
+    live = _collect(tmp_path, "-m", "live")
+    assert default, "default collection selected nothing"
+    assert not any("test_live_marker_smoke" in item for item in default)
+    assert live, "-m live selected nothing"
+    assert any("test_live_marker_smoke" in item for item in live)
+    assert not set(default) & set(live)
+
+
+def test_verify_target_never_depends_on_live() -> None:
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
-    lines = makefile.splitlines()
-    assert "live:" in lines
-    live_recipe = lines[lines.index("live:") + 1]
-    assert "-m live" in live_recipe
-    assert "-m live" not in makefile.replace(live_recipe, "")
+    match = re.search(r"^verify:(.*)$", makefile, re.MULTILINE)
+    assert match, "no verify target"
+    assert "live" not in match.group(1).split()
+    assert "test" in match.group(1).split()
 
 
 def test_wheel_maps_schemas_and_plugin_as_package_data() -> None:
@@ -87,4 +143,10 @@ def test_fakebin_directory_exists(fakebin: Path) -> None:
 @pytest.mark.live
 def test_live_marker_smoke() -> None:
     """Runs only under `make live`; proves the marker selects something."""
-    assert True
+    assert sys.version_info >= (3, 12)
+
+
+def test_version_matches_pyproject() -> None:
+    import ticket_queue
+
+    assert ticket_queue.__version__ == pyproject()["project"]["version"]
