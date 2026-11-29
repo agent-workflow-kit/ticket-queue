@@ -119,7 +119,7 @@ hooks:
 
 log:
   max_bytes: 10MiB                # log.jsonl rotation size
-  keep: 3                         # rotated files kept
+  keep: 3                         # rotated files kept (default 3; 0 keeps none; effective cap 200)
 
 retention:
   tickets: 30d                    # prune: tickets in no pool, not claimed or pinned (counted from last_seen)
