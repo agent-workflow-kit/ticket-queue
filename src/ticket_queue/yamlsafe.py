@@ -58,14 +58,15 @@ class _CoreLoader(yaml.SafeLoader):
         value = str(self.construct_scalar(node))  # type: ignore[arg-type]
         sign = -1 if value.startswith("-") else 1
         digits = value.lstrip("+-")
-        if len(digits) > 40:  # far past INT_LIMIT in any radix; do not build the number
-            raise YamlRefused("an integer outside the 64-bit range is not allowed")
         if digits.startswith("0o"):
-            number = int(digits[2:], 8)
+            radix, body = 8, digits[2:]
         elif digits.startswith("0x"):
-            number = int(digits[2:], 16)
+            radix, body = 16, digits[2:]
         else:
-            number = int(digits, 10)
+            radix, body = 10, digits
+        if len(body.lstrip("0")) > 40:  # far past INT_LIMIT in any radix; do not build the number
+            raise YamlRefused("an integer outside the 64-bit range is not allowed")
+        number = int(body, radix)
         if number >= INT_LIMIT:
             raise YamlRefused("an integer outside the 64-bit range is not allowed")
         return sign * number

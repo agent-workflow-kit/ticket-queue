@@ -403,7 +403,7 @@ YAML at `~/.config/ticket-queue/config.yaml` (respecting `XDG_CONFIG_HOME`), plu
 | `log.max_bytes`, `log.keep` | `10MiB`, `3` | `log.jsonl` rotation (`^[0-9]{1,9}(B\|KiB\|MiB\|GiB)$`; `keep` 0 to 2147483647) |
 | `retention.tickets`, `retention.events` | `30d`, `14d` | `prune` ages |
 
-A durations value is a string such as `30m`, `24h` or `7d`. A duration is at most 100 years (`36500d`); a longer flag value exits 2 `invalid_argument`.
+A durations value is a string such as `30m`, `24h` or `7d`. A duration is at most 100 years (`36500d`); a longer flag value exits 2 `invalid_argument`, and a longer config duration (every duration field) is `invalid_config`.
 
 ## Environment variables
 

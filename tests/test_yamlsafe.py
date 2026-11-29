@@ -184,6 +184,29 @@ def test_numbers_follow_the_core_schema() -> None:
     }
 
 
+def test_long_zero_prefix_small_value_accepted() -> None:
+    zeros = "0" * 41
+    assert load_yaml(f"a: {zeros}5\nb: 0x{zeros}ff\nc: 0o{zeros}7\nd: 00\ne: 0\n") == {
+        "a": 5,
+        "b": 255,
+        "c": 7,
+        "d": 0,
+        "e": 0,
+    }
+
+
+@pytest.mark.parametrize("value", [str(2**63), hex(2**63), oct(2**63)])
+def test_long_zero_prefix_out_of_range_still_refused(value: str) -> None:
+    prefix, body = (value[:2], value[2:]) if value[:2] in ("0x", "0o") else ("", value)
+    with pytest.raises(YamlRefused):
+        load_yaml(f"a: {prefix}{'0' * 41}{body}\n")
+
+
+def test_huge_nonzero_decimal_refused() -> None:
+    with pytest.raises(YamlRefused):
+        load_yaml("a: " + "7" * 5000 + "\n")
+
+
 def test_booleans_and_null_spellings() -> None:
     assert load_yaml("a: [true, True, TRUE, false, null, Null, ~, '']\nb:\n") == {
         "a": [True, True, True, False, None, None, None, ""],
