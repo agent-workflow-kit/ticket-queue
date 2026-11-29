@@ -22,8 +22,10 @@ One JSON object per line (``schemas/log.json``). Rules (docs/interface.md, Audit
 The lock is a private ``log.lock`` file next to the log; every ``append`` takes it, whatever other
 lock the caller holds, so a reader's shared lock always keeps a rotation out.
 
-TODO(#11): the private state directory and the store's seq counter and write lock belong to the
-store; ``default_directory`` and the ``log.lock`` file are the minimal stand-ins until it lands.
+Lock order (the store, ``store.Tx.append_log``): the store's write lock (SQLite ``BEGIN
+IMMEDIATE``) is taken first and ``log.lock`` inside it, for the span of one ``append`` only. Nothing
+takes the store's write lock while holding ``log.lock`` (``export`` holds only ``log.lock``), so the
+two cannot deadlock.
 """
 
 from __future__ import annotations
@@ -42,7 +44,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import grammars, render
+from . import grammars, render, statedir
 from .exitcodes import TqError
 
 LOG_NAME = "log.jsonl"
@@ -121,15 +123,8 @@ def parse_size(raw: str) -> int:
 
 
 def default_directory(env: Mapping[str, str] | None = None) -> Path:
-    """``$XDG_STATE_HOME/ticket-queue`` (absolute), else ``~/.local/state/ticket-queue``."""
-    environ = os.environ if env is None else env
-    xdg = environ.get("XDG_STATE_HOME", "")
-    if xdg and os.path.isabs(xdg):
-        base = Path(xdg)
-    else:
-        home = environ.get("HOME") or os.path.expanduser("~")
-        base = Path(home) / ".local" / "state"
-    return base / "ticket-queue"
+    """The private state directory (``statedir.state_directory``), where ``log.jsonl`` lives."""
+    return statedir.state_directory(env)
 
 
 # --- record validation ----------------------------------------------------------------------------
@@ -407,7 +402,7 @@ def _io_error(what: str, exc: OSError) -> TqError:
     return TqError("internal", f"{what} cannot be opened ({exc.strerror or type(exc).__name__})")
 
 
-def _open_directory(path: Path, *, create: bool) -> int | None:
+def _open_directory(path: Path, *, create: bool, what: str = "the log directory") -> int | None:
     """A descriptor for the private state directory; ``None`` when absent and not ``create``."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     shown = render.sanitize_line(str(path), max_chars=120)
@@ -431,26 +426,25 @@ def _open_directory(path: Path, *, create: bool) -> int | None:
         except OSError as exc:
             if exc.errno in _UNSAFE_ERRNOS or exc.errno == errno.ENOTDIR:
                 raise _unsafe(
-                    f"the log directory {shown} cannot be opened; it must be a real directory"
+                    f"{what} {shown} cannot be opened; it must be a real directory"
                 ) from None
-            raise _io_error(f"the log directory {shown}", exc) from None
+            raise _io_error(f"{what} {shown}", exc) from None
     except OSError as exc:
         if exc.errno in _UNSAFE_ERRNOS or exc.errno == errno.ENOTDIR:
             raise _unsafe(
-                f"the log directory {shown} cannot be opened ({exc.strerror or 'error'}); "
+                f"{what} {shown} cannot be opened ({exc.strerror or 'error'}); "
                 "it must be a real directory, not a link"
             ) from None
-        raise _io_error(f"the log directory {shown}", exc) from None
+        raise _io_error(f"{what} {shown}", exc) from None
     try:
         if created:
             os.fchmod(fd, DIR_MODE)  # the umask must not make the directory we made unusable
         st = os.fstat(fd)
         if st.st_uid != os.geteuid():
-            raise _unsafe("the log directory is owned by another user")
+            raise _unsafe(f"{what} is owned by another user")
         if stat.S_IMODE(st.st_mode) != DIR_MODE:
             raise _unsafe(
-                f"the log directory is not private "
-                f"(mode {stat.S_IMODE(st.st_mode):04o}); it must be mode 0700"
+                f"{what} is not private (mode {stat.S_IMODE(st.st_mode):04o}); it must be mode 0700"
             )
     except BaseException:
         os.close(fd)
@@ -729,6 +723,16 @@ class LogFile:
             if fd >= 0:
                 os.close(fd)
         return rec
+
+    def tail_seq(self) -> int:
+        """The last valid ``seq`` in the log files (0 for none), read under ``log.lock``."""
+        dir_fd = _open_directory(self.directory, create=True)
+        assert dir_fd is not None
+        try:
+            with _flock(dir_fd, shared=True, create=True):
+                return self._tail_seq(dir_fd)
+        finally:
+            os.close(dir_fd)
 
     def _tail_seq(self, dir_fd: int) -> int:
         """The last valid ``seq`` in the newest file that has one (unsafe rotated files skipped)."""

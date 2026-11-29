@@ -132,7 +132,8 @@ Still to verify (conservative defaults in place):
 | `manual.py` | pins, moves, skips |
 | `rerank/` | the input and output documents, validation, the custom-command runner, the bundled claude-session run, the process-group runner |
 | `hooks.py` | hook execution and outbox delivery |
-| `logs.py` | `log.jsonl` with rotation (`log.keep` is capped at an effective 200 rotated files, `EFFECTIVE_KEEP_MAX`); `export`. The private state directory and `log.lock` (taken by every append, whatever lock the caller holds) are stand-ins until the store (#11) lands |
+| `logs.py` | `log.jsonl` with rotation (`log.keep` is capped at an effective 200 rotated files, `EFFECTIVE_KEEP_MAX`); `export`. `log.lock` is taken by every append, whatever lock the caller holds |
+| `statedir.py` | where the private state directory is (`$XDG_STATE_HOME/ticket-queue`, else `~/.local/state/ticket-queue`) |
 | `cron.py` | the managed crontab block |
 | `render.py` | human output, sanitizing of untrusted text, display width, `</untrusted` neutralization (imports nothing from the package) |
 | `grammars.py` | the identifier and duration grammars as `fullmatch` checks, usable as argparse `type=` functions |
@@ -155,14 +156,16 @@ Tables (private; the shapes are an implementation detail, only the rules in the 
 - `ticket_state(site, key, consecutive_failures, last_failure_at)`, kept across claims.
 - `pins(site, key, pin_position, created_at, expires_at)`; `skips(site, key, source, reason, until, created_at, actor)`.
 - `rerank_results(board, input_hash, run_id, result_json, validated_at, sandbox_active, duration_ms, cost_usd, expires_at)` and `rerank_runs` (a count of started runs per local day, for `rerank.daily_limit` and the backoff).
-- `events(event_id, seq, hook, entry_cmd_sha256, payload_json, created_at, attempts, next_attempt_at, lease_until, delivered_at)`.
+- `events(event_id, seq, hook, entry_cmd_sha256, payload_json, created_at, attempts, next_attempt_at, lease_until, delivered_at)`, primary key `(event_id, entry_cmd_sha256)` (one row per hook entry; the entries of one event share `event_id` and `seq`), with a non-unique index on `seq`.
 - `leases(object, holder_pid, holder_start, expires_at)`.
 
-Migrations are additive only.
+Migrations are additive only. The schema version is `PRAGMA user_version` (with a fixed `application_id` marking the file as ours); a migration is a numbered list of steps run with its version bump in one `BEGIN IMMEDIATE` transaction, and a released migration is never edited. `meta` holds the `seq` counter (shared by `log.jsonl` records and outbox events) and the `hidden.hash` row. Timestamps are stored as RFC 3339 UTC text.
 
 ## Concurrency
 
 Per-board leases for `refresh` and `rerank`; one `BEGIN IMMEDIATE` transaction per claim, with every check re-run inside it and the claim row unique per ticket; read commands never wait ([Concurrency](interface.md#concurrency)). The store uses WAL and a 5-second busy timeout. A lease expires 120 seconds after its last heartbeat (sent every 30 seconds), and a holder is dead when its PID is gone or its start time differs, so a long refresh (several pages and batches of `get`) is not taken over. A refresh holds its write transaction only for the commit, after the fetch is complete; no ticketctl or claude-session call is made inside a write transaction; an outbox event has its own lease so two processes never run one delivery at once. The re-rank run holds its board's lease for its whole duration, including the `exec` guard; the process-group runner kills the exact child group on expiry. `refresh`, `rerank`, `claim` and `next --claim` handle SIGINT and SIGTERM by stopping tracked children, cleaning up and releasing the lease.
+
+**Lock order.** The store's write lock (`BEGIN IMMEDIATE`) comes first; `log.lock` is taken inside it, only for the span of one `LogFile.append` (`Tx.append_log`, which passes the store's `seq` counter as `floor_seq`). Nothing waits for the store while holding `log.lock`, and `export` takes `log.lock` only, so the two cannot deadlock.
 
 ## Error handling
 
