@@ -28,7 +28,7 @@ from . import gateway, inputfile, render
 from .cli import Context, Outcome
 from .config import Config
 from .exitcodes import TqError
-from .plugin_check import bundled_plugin_dir, check_plugin_dir
+from .plugin_check import LaunchFailed, bundled_plugin_dir, check_plugin_dir, effective_marker
 from .profile_check import allows_skill, load_profile
 
 CLAUDE_SESSION_FLOOR = (0, 37, 0)
@@ -62,6 +62,10 @@ def _plugin_check(cfg: Config) -> Check:
     custom = cfg.rerank.plugin_dir is not None
     path = Path(cfg.rerank.plugin_dir) if cfg.rerank.plugin_dir else bundled_plugin_dir()
     problems = check_plugin_dir(path, cfg.rerank.skill, custom=custom)
+    try:
+        effective_marker(cfg.rerank)  # reads the bundled reference file when it is the default
+    except LaunchFailed as err:
+        problems.append(str(err))
     if problems:
         extra = f" (and {len(problems) - 1} more)" if len(problems) > 1 else ""
         return _check("plugin", False, problems[0] + extra)

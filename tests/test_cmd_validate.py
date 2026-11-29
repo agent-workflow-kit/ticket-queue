@@ -536,3 +536,70 @@ def test_exact_keeps_its_output_format(numerator: int, denominator: int, expecte
     from ticket_queue.cmd_validate import _exact
 
     assert _exact(Fraction(numerator, denominator)) == expected
+
+
+# --- the bundled plugin's marker and the placeholder regression (issue #37) ---------------------
+
+
+@pytest.mark.parametrize("name", [".mcp.json", "CLAUDE.md", "CLAUDE.local.md", ".claude"])
+def test_a_plugin_dir_without_a_placeholder_is_detected(
+    name: str,
+    tmp_path: Path,
+    copy_plugin: Path,
+    fakebin: FakeBins,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Spike A: without the four placeholders every sandboxed Bash call failed (exit 14)."""
+    target = copy_plugin / name
+    if target.is_dir():
+        shutil.rmtree(target)
+    else:
+        target.unlink()
+    config = write_config(tmp_path, ONE_BOARD + f"rerank: {{plugin_dir: {copy_plugin}}}\n")
+    code, body = run_json(capsys, config, "validate")
+    plugin = checks(body)["plugin"]
+    assert code == 12 and plugin["ok"] is False and name in plugin["message"]
+
+
+def _bundled_with_marker(
+    copy_plugin: Path, monkeypatch: pytest.MonkeyPatch, content: bytes
+) -> None:
+    (copy_plugin / "skills" / "rank-tickets" / "references" / "marker.md").write_bytes(content)
+    monkeypatch.setattr("ticket_queue.cmd_validate.bundled_plugin_dir", lambda: copy_plugin)
+    monkeypatch.setattr("ticket_queue.plugin_check.bundled_plugin_dir", lambda: copy_plugin)
+
+
+@pytest.mark.parametrize("content", [b"", b"\n", b"has space\n", b"x" * 300])
+def test_an_unusable_bundled_marker_fails_the_plugin_check(
+    content: bytes,
+    tmp_path: Path,
+    copy_plugin: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fakebin: FakeBins,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _bundled_with_marker(copy_plugin, monkeypatch, content)
+    code, body = run_json(capsys, write_config(tmp_path, ONE_BOARD), "validate")
+    plugin = checks(body)["plugin"]
+    assert code == 12 and plugin["ok"] is False and "marker.md" in plugin["message"]
+
+
+@pytest.mark.parametrize("rerank", ["rerank: {marker: null}\n", "rerank: {marker: custom-1}\n"])
+def test_an_unusable_bundled_marker_does_not_matter_when_the_marker_is_configured(
+    rerank: str,
+    tmp_path: Path,
+    copy_plugin: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fakebin: FakeBins,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _bundled_with_marker(copy_plugin, monkeypatch, b"")
+    code, body = run_json(capsys, write_config(tmp_path, ONE_BOARD + rerank), "validate")
+    assert code == 0 and checks(body)["plugin"]["ok"] is True
+
+
+def test_the_shipped_bundled_plugin_passes_the_marker_check(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, body = run_json(capsys, write_config(tmp_path, ONE_BOARD), "validate")
+    assert code == 0 and checks(body)["plugin"]["ok"] is True
