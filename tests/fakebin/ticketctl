@@ -7,9 +7,9 @@ grammar (the global flags are read from anywhere in argv first, exactly as the r
 no option abbreviations), exit codes, ``--json`` envelope and printing rules (one line, sorted
 keys, ASCII) for ``--version``, ``whoami``, ``get``, ``search`` and ``fields check``; every other
 real command exits 1 with an ``internal`` envelope so a stray write call fails loudly. Flags it
-cannot model faithfully (``--query``, ``--text``, ``--text-file``, a duration for ``--updated-since``
-or ``--created-since``) exit 1 ``internal`` ("the fake ticketctl does not implement <flag>"); a
-raw ``--jql`` or ``--jql-file`` is not evaluated and matches every ticket of the selected site.
+cannot model faithfully (``--query``, ``--text``, ``--text-file``, ``--jql``, ``--jql-file``, a duration for
+``--updated-since`` or ``--created-since``) exit 1 ``internal`` ("the fake ticketctl does not
+implement <flag>"), unless a canned ``responses`` rule answers the call first.
 The fake models 0.42.2; the 0.37.0 floor is checked only by live tests.
 
 State lives next to this script (the real child environment is scrubbed, so no variable can
@@ -795,7 +795,7 @@ def cmd_search(g, a, sc):
     # 2. the cursor, the site, the compilation
     cursor = cursor_decode(a.cursor) if a.cursor is not None else None
     site, _ = select_site(sc, g.site, refs=a.key or [], projects=a.project or [])
-    for flag in ("query", "text", "text_file"):
+    for flag in ("query", "text", "text_file", "jql", "jql_file"):
         if getattr(a, flag) is not None:
             raise not_implemented("--" + flag.replace("_", "-"))
     order = order_clause(a.order_by) if a.order_by is not None else None

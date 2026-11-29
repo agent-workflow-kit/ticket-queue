@@ -524,6 +524,8 @@ def test_the_cursor_belongs_to_every_filter_of_its_query(fakebin: FakeBins) -> N
         ["--query", "q"],
         ["--text", "t"],
         ["--text-file", "-"],
+        ["--jql", "project = ABC"],
+        ["--jql-file", "-"],
         ["--project", "ABC", "--created-since", "3d"],
         ["--project", "ABC", "--updated-since", "2w"],
     ],
@@ -533,6 +535,22 @@ def test_flags_the_fake_cannot_model_exit_1_internal(fakebin: FakeBins, args: li
     code, out = jtc("search", *args)
     assert code == 1 and out["error"]["code"] == "internal"
     assert "does not implement" in out["error"]["message"]
+
+
+def test_a_canned_rule_still_answers_a_raw_jql_search(fakebin: FakeBins) -> None:
+    fakebin.scenario(
+        "ticketctl",
+        tickets=FILTERED,
+        responses=[
+            {
+                "match": ["--jql"],
+                "stdout": {"tickets": [], "truncated": False, "next": None},
+                "schema": "ticketctl/cli/search.json",
+            }
+        ],
+    )
+    code, out = jtc("search", "--jql", "project = ABC")
+    assert code == 0 and out["tickets"] == []
 
 
 def test_since_timestamps_and_dates_filter(fakebin: FakeBins) -> None:
