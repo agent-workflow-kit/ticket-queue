@@ -25,7 +25,7 @@ from .evaluator import LIKE_BUDGET, Budget, evaluate, like_match, matches
 from .fields import FIELDS, Field, Kind
 from .lexer import MAX_QUERY_CHARS, check_text
 from .parser import parse
-from .sort import DEFAULT_ORDER, effective_order, order_by_allowed, sort_tickets
+from .sort import DEFAULT_ORDER, effective_order, ident_key, order_by_allowed, sort_tickets
 
 __all__ = [
     "DEFAULT_ORDER",
@@ -53,6 +53,7 @@ __all__ = [
     "check_text",
     "effective_order",
     "evaluate",
+    "ident_key",
     "join",
     "like_match",
     "matches",

@@ -22,8 +22,9 @@ person is the account id of the ticket's own site, False when it is someone else
 
 Adapter duties:
 
-- A tombstone or degraded row returns ``UNKNOWN`` for every field, never ``None``; so does every
-  field named in the ticket's ``incomplete`` set.
+- A tombstone or degraded row returns ``UNKNOWN`` for every content field, never ``None``; its
+  ``key``, ``project`` and the facts joined from the store stay known. So does every field named in
+  the ticket's ``incomplete`` set.
 - The adapter closes over one per-run ``now`` and ``today`` for the duration fields, so every row of
   one command is measured against the same instant.
 - A value of the wrong type is a programming error and raises ``TypeError`` in the evaluator, so
