@@ -8,6 +8,7 @@ import signal
 import stat
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -225,6 +226,25 @@ def test_an_orphan_holding_the_pipe_open_is_killed_and_output_returned(
     assert wait_gone(int(pids.read_text()))
 
 
+def test_an_orphan_is_killed_when_the_leader_can_only_be_polled_not_peeked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without ``os.waitid`` (macOS) ``poll`` reaps the leader; the group must still be killed."""
+    monkeypatch.delattr(os, "waitid", raising=False)
+    monkeypatch.setattr(gateway, "DRAIN_GRACE", 0.3)
+    pids = tmp_path / "pid"
+    code = (
+        "import subprocess, sys\n"
+        "g = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(60)'])\n"
+        "open(sys.argv[1], 'w').write(str(g.pid)); print('hello')\n"
+    )
+    started = time.monotonic()
+    done = gateway.run([PY, "-I", "-c", code, str(pids)], timeout=20)
+    assert time.monotonic() - started < 10
+    assert done.stdout == "hello\n" and done.returncode == 0
+    assert wait_gone(int(pids.read_text()))
+
+
 def test_a_child_that_closes_its_pipes_but_keeps_running_hits_the_deadline() -> None:
     code = "import os, time; os.close(1); os.close(2); time.sleep(60)"
     with pytest.raises(gateway.DeadlineExceeded):
@@ -276,11 +296,12 @@ class _Reaped:
     returncode = 0
 
 
-def test_a_reaped_leader_is_never_signalled(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_reaped_leader_is_never_signalled_by_stop_tracked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     sent: list[tuple[int, int]] = []
     monkeypatch.setattr(os, "killpg", lambda pgid, sig: sent.append((pgid, sig)))
     reaped: Any = _Reaped()
-    gateway._killpg(reaped, signal.SIGKILL)
     monkeypatch.setitem(gateway._live, reaped.pid, reaped)
     assert gateway.stop_tracked(term_grace=0.0) == 0
     assert sent == []

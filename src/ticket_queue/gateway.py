@@ -244,10 +244,9 @@ def _leader_exited(proc: subprocess.Popen[bytes]) -> bool:
 
 
 def _killpg(proc: subprocess.Popen[bytes], sig: int) -> None:
-    # The leader is not reaped yet (or its group still has members), so the group id is ours. A
-    # reaped leader (returncode set) means the id may be reused: never signal it then.
-    if proc.returncode is not None:
-        return
+    # Callers decide whether the group is still ours (``stop_tracked`` skips reaped leaders). A
+    # leader reaped by ``poll`` (no ``waitid``) may still have group members holding a pipe, and
+    # the group id cannot be reused while any member lives.
     try:
         os.killpg(proc.pid, sig)
     except (ProcessLookupError, PermissionError):

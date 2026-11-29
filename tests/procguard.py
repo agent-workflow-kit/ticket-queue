@@ -334,15 +334,24 @@ class Launches:
             if item.pidfd >= 0:
                 os.close(item.pidfd)
                 item.pidfd = -1
-        self._reap_orphans(recorded)
+        self._reap_orphans(recorded, self.baseline)
         return killed
 
     @staticmethod
-    def _reap_orphans(recorded: set[int]) -> None:
-        """Collect zombie children that no ``Popen`` object owns (reparented orphans)."""
+    def _reap_orphans(recorded: set[int], baseline: set[tuple[int, int]]) -> None:
+        """Collect zombie children that no ``Popen`` object owns (reparented orphans).
+
+        Children that already existed when the guard was installed belong to an older owner (a
+        longer-lived fixture) and are left for it to wait on.
+        """
         own = os.getpid()
         for pid, st in _all_stats().items():
-            if st.ppid == own and st.state == "Z" and pid not in recorded:
+            if (
+                st.ppid == own
+                and st.state == "Z"
+                and pid not in recorded
+                and (pid, st.start) not in baseline
+            ):
                 try:
                     os.waitpid(pid, os.WNOHANG)
                 except ChildProcessError:

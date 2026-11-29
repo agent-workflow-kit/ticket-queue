@@ -262,24 +262,79 @@ def test_reap_kills_a_background_job_of_a_shell_in_the_test_s_own_group(
     process_launches.items.clear()
 
 
-def test_a_finished_launch_whose_pid_is_now_someone_else_s_is_left_alone(
-    process_launches: procguard.Launches,
-) -> None:
-    other = subprocess.Popen(["sleep", "60"], start_new_session=True)
+def _reap_finished_launch_with_reused_pid(
+    process_launches: procguard.Launches, tmp_path: Path
+) -> tuple[list[int], int, int]:
+    """Reap a finished launch whose pid now belongs to an unrelated live group leader.
+
+    Returns ``(killed, other_pid, member_pid)``. The unrelated leader and its member are cleaned
+    up here by exact pid and start time.
+    """
+    fresh = procguard.Launches()  # built before the unrelated process exists
+    pids = tmp_path / "member"
+    other = subprocess.Popen(
+        ["sh", "-c", f"sleep 60 & echo $! > {pids}; wait"], start_new_session=True
+    )
+    member = 0
+    member_start = 0
+    other_start = 0
     try:
-        st = procguard._stat(other.pid)
-        assert st is not None
-        fresh = procguard.Launches()  # the unrelated process already exists: it is not a leak
+        member = int(_wait_for_text(pids)[0])
+        st_other = procguard._stat(other.pid)
+        st_member = procguard._stat(member)
+        assert st_other is not None and st_member is not None
+        other_start, member_start = st_other.start, st_member.start
+        # These two belong to someone else: the sweep of unknown descendants must skip them, so the
+        # only path that can touch them is the group-member kill that the start-time check guards.
+        fresh.baseline |= {(other.pid, other_start), (member, member_start)}
         finished = SimpleNamespace(returncode=0, poll=lambda: 0, pid=other.pid)
         fresh.items.append(
-            procguard.Launch(finished, other.pid, other.pid, st.sid, st.start - 1000)  # type: ignore[arg-type]
+            procguard.Launch(finished, other.pid, other.pid, st_other.sid, other_start - 1000)  # type: ignore[arg-type]
         )
-        assert fresh.reap() == []
-        assert procguard._stat(other.pid) is not None and procguard._stat(other.pid) != "Z"
+        killed = fresh.reap()
+        procguard.wait_gone(member, timeout=0.5)  # give a wrongful kill time to land
+        for pid in (member, other.pid):
+            now = procguard._stat(pid)
+            if now is None or now.state == "Z":
+                killed.append(-pid)  # marks "no longer alive" for the caller
+        return killed, other.pid, member
     finally:
-        other.kill()
+        for pid, start in ((member, member_start), (other.pid, other_start)):
+            if pid and start:
+                procguard._kill_exact(pid, start)
         other.wait(timeout=10)
         process_launches.items.clear()
+
+
+def test_a_finished_launch_whose_pid_is_now_someone_else_s_is_left_alone(
+    process_launches: procguard.Launches, tmp_path: Path
+) -> None:
+    killed, _other_pid, _member = _reap_finished_launch_with_reused_pid(process_launches, tmp_path)
+    assert killed == []  # nothing signalled, and neither -member nor -other_pid (both alive)
+
+
+def test_without_the_start_time_check_the_same_reap_kills_the_unrelated_member(
+    process_launches: procguard.Launches, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sensitivity: the test above would fail were ``_ours`` to trust a reused pid."""
+    monkeypatch.setattr(procguard.Launches, "_ours", staticmethod(lambda item, alive: True))
+    killed, _other_pid, member = _reap_finished_launch_with_reused_pid(process_launches, tmp_path)
+    assert member in killed
+
+
+def test_reap_leaves_a_zombie_child_owned_by_an_earlier_fixture_waitable(
+    process_launches: procguard.Launches,
+) -> None:
+    owned = subprocess.Popen(["sh", "-c", "exit 7"])  # an owner older than the guarded test body
+    for _ in range(400):
+        st = procguard._stat(owned.pid)
+        if st is not None and st.state == "Z":
+            break
+        time.sleep(0.02)
+    guard = procguard.Launches()  # installed after the child exists: it is in the baseline
+    guard.reap()
+    assert owned.wait(timeout=10) == 7  # the owner still sees the real status
+    process_launches.items.clear()
 
 
 def test_the_guard_never_signals_pid_one_or_itself() -> None:
