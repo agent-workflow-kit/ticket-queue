@@ -78,6 +78,8 @@ def test_registry_matches_the_interface_command_table() -> None:
 def test_unimplemented_command_exits_12_not_implemented(
     key: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    if not cli.HANDLERS[key].__qualname__.startswith("_not_implemented"):
+        pytest.skip("implemented by its own issue")
     code, out, err = run_main([*MINIMAL[key], "--json"], capsys)
     assert code == 12
     body = json.loads(out)
@@ -208,7 +210,6 @@ def test_verbose_and_quiet_together_are_refused(capsys: pytest.CaptureFixture[st
         ["validate", "--dry-run"],
         ["export", "--dry-run"],
         ["claims", "--dry-run"],
-        ["cron", "install", "--dry-run"],
         ["--dry-run", "list"],
         ["next", "--dry-run"],
     ],
@@ -234,6 +235,8 @@ def test_dry_run_only_where_the_command_changes_state(
         "unskip",
         "rerank",
         "prune",
+        "cron install",
+        "cron uninstall",
     ],
 )
 def test_dry_run_accepted_on_state_changing_commands(
@@ -686,16 +689,16 @@ def run_code(
 
 
 def test_cron_level_json_flag_prints_the_envelope(capsys: pytest.CaptureFixture[str]) -> None:
-    code, out, _ = run_main(["cron", "--json", "install"], capsys)
-    assert code == 12
-    assert json.loads(out)["error"]["code"] == "not_implemented"
+    code, out, _ = run_main(["cron", "--json", "install", "--interval", "7m"], capsys)
+    assert code == 2
+    assert json.loads(out)["error"]["code"] == "invalid_argument"
 
 
 @pytest.mark.parametrize("action", ["install", "uninstall"])
-def test_cron_level_dry_run_is_refused(action: str, capsys: pytest.CaptureFixture[str]) -> None:
-    code, out, _ = run_main(["cron", "--dry-run", action, "--json"], capsys)
-    assert code == 2
-    assert json.loads(out)["error"]["code"] == "invalid_argument"
+def test_cron_level_dry_run_is_accepted(action: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = seen_context(monkeypatch, f"cron {action}")
+    assert main(["cron", "--dry-run", action]) == 0
+    assert seen[0].dry_run is True
 
 
 def test_cron_level_flags_reach_the_context(monkeypatch: pytest.MonkeyPatch) -> None:

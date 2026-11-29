@@ -62,9 +62,7 @@ def env(
     return e
 
 
-def run(
-    argv: list[str], capsys: pytest.CaptureFixture[str]
-) -> tuple[int, dict[str, Any], str]:
+def run(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, dict[str, Any], str]:
     code = main([*argv, "--json"])
     out = capsys.readouterr()
     return code, (json.loads(out.out) if out.out.strip() else {}), out.err
@@ -107,7 +105,8 @@ def test_block_format_without_env_file() -> None:
 
 
 def test_block_format_with_env_file_guards_both_lines() -> None:
-    lines = cron.build_block("1h", "/opt/tq", ["/opt", "/usr/local/bin", "/usr/bin", "/bin"], "/h/e")
+    dirs = ["/opt", "/usr/local/bin", "/usr/bin", "/bin"]
+    lines = cron.build_block("1h", "/opt/tq", dirs, "/h/e")
     guard = (
         "{ [ -O '/h/e' ] && [ ! -L '/h/e' ] && . '/h/e'; } || "
         "{ echo 'ticket-queue: env file guard failed' >&2; exit 1; } && "
@@ -260,8 +259,9 @@ def test_install_replaces_an_unterminated_block_it_wrote(
     assert env.fake.get() == b"x\n" + env.text().encode() + b"mine\n"
 
 
-def test_install_with_env_file(env: Env, tmp_path: Path, capsys: pytest.CaptureFixture[str],
-                               monkeypatch: pytest.MonkeyPatch) -> None:
+def test_install_with_env_file(
+    env: Env, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     directory = private_dir(tmp_path / "cfg", 0o700)
     ef = directory / "env.sh"
     ef.write_text("export A=1\n")
@@ -423,7 +423,9 @@ def test_hostile_crontabs_are_refused_and_untouched(
     assert env.fake.get() == content and env.fake.writes() == []
 
 
-def test_dry_run_refuses_a_hostile_crontab_too(env: Env, capsys: pytest.CaptureFixture[str]) -> None:
+def test_dry_run_refuses_a_hostile_crontab_too(
+    env: Env, capsys: pytest.CaptureFixture[str]
+) -> None:
     env.fake.set(hostile()["foreign line inside"])
     code, body, _ = install(capsys, "--dry-run")
     assert code == 12 and error(body)[1] == "unsafe_block"
@@ -456,10 +458,13 @@ def test_every_accepted_interval_installs(
 
 @pytest.mark.parametrize(
     "name",
-    ["a b", "a'b", "a;b", "a$(x)b", "a`x`b", "a\nb", "a%b", "a\\b", "a\"b", "a*b", "é", "a#b"],
+    ["a b", "a'b", "a;b", "a$(x)b", "a`x`b", "a\nb", "a%b", "a\\b", 'a"b', "a*b", "é", "a#b"],
 )
 def test_a_ticket_queue_path_with_unsafe_characters_is_refused(
-    name: str, env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    env: Env,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     directory = private_dir(tmp_path / name)
