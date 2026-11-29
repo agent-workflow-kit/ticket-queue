@@ -13,4 +13,4 @@ def test_version_prints_version_and_exits_zero(capsys: pytest.CaptureFixture[str
 
 def test_no_arguments_returns_usage_error(capsys: pytest.CaptureFixture[str]) -> None:
     assert main([]) == 2
-    assert "usage:" in capsys.readouterr().err
+    assert "a command is required" in capsys.readouterr().err
