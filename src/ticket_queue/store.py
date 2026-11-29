@@ -118,7 +118,13 @@ _V1: tuple[str, ...] = (
 )
 
 # Forward-only and additive: a version is never edited once released; add a new one.
-MIGRATIONS: tuple[tuple[int, tuple[Step, ...]], ...] = ((1, _V1),)
+# v2 (leases, issue #13): the holder's random token (the compare-and-swap key) and the last beat.
+_V2: tuple[str, ...] = (
+    "ALTER TABLE leases ADD COLUMN token TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE leases ADD COLUMN heartbeat_at TEXT",
+)
+
+MIGRATIONS: tuple[tuple[int, tuple[Step, ...]], ...] = ((1, _V1), (2, _V2))
 SCHEMA_VERSION = len(MIGRATIONS)
 
 # SQLite primary result codes (the low byte of ``sqlite_errorcode``)
