@@ -21,6 +21,7 @@ from pydantic import (
     model_validator,
 )
 
+INT_MAX = 2**31 - 1  # the cap of every otherwise unbounded count
 DURATION_PATTERN = r"^[0-9]{1,6}(ms|s|m|h|d|w)$"
 _DURATION = re.compile(DURATION_PATTERN)
 
@@ -124,7 +125,7 @@ class ClaudeSession(Model):
 class Claim(Model):
     ttl: Duration = "72h"
     max_ttl: Duration = "30d"
-    max_failures: Annotated[int, Field(ge=1)] = 3
+    max_failures: Annotated[int, Field(ge=1, le=INT_MAX)] = 3
     dead_grace: Duration = "7d"
     scan_limit: Annotated[int, Field(ge=1, le=100)] = 20
 
@@ -150,7 +151,7 @@ class Rerank(Model):
     description_chars: Annotated[int, Field(ge=0, le=1000)] = 1000
     ttl: Duration = "24h"
     min_interval: Duration = "1h"
-    daily_limit: Annotated[int, Field(ge=1)] = 8
+    daily_limit: Annotated[int, Field(ge=1, le=INT_MAX)] = 8
     auto: bool = False
     permission_profile: Annotated[str, StringConstraints(min_length=1)] | None = None
     plugin_dir: Annotated[str, StringConstraints(min_length=1)] | None = None
@@ -161,7 +162,7 @@ class Rerank(Model):
     env_allowlist: Annotated[list[EnvName], AfterValidator(_unique)] = Field(
         default_factory=lambda: ["PATH"]
     )
-    max_turns: Annotated[int, Field(ge=1)] = 12
+    max_turns: Annotated[int, Field(ge=1, le=INT_MAX)] = 12
     timeout: Duration = "150s"
 
 
@@ -211,7 +212,7 @@ class Hooks(Model):
 
 class Log(Model):
     max_bytes: Annotated[str, StringConstraints(pattern=r"^[0-9]{1,9}(B|KiB|MiB|GiB)$")] = "10MiB"
-    keep: Annotated[int, Field(ge=0)] = 3
+    keep: Annotated[int, Field(ge=0, le=INT_MAX)] = 3
 
 
 class Retention(Model):

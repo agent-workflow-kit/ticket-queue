@@ -341,7 +341,27 @@ def test_symlinked_config_d_refused(cfg_dir: Path) -> None:
     target = cfg_dir / "elsewhere"
     target.mkdir(mode=0o700)
     (cfg_dir / "config.d").symlink_to(target)
-    assert refusal(cfg_dir / "config.yaml").reason == "unsafe_path"
+    err = refusal(cfg_dir / "config.yaml")
+    assert err.reason == "unsafe_path" and "symbolic link" in err.message
+
+
+def test_dangling_symlinked_config_d_refused(cfg_dir: Path) -> None:
+    write(cfg_dir / "config.yaml", "")
+    (cfg_dir / "config.d").symlink_to(cfg_dir / "nowhere")
+    err = refusal(cfg_dir / "config.yaml")
+    assert err.reason == "unsafe_path" and "symbolic link" in err.message
+
+
+def test_socket_dropin_refused_as_not_a_regular_file(cfg_dir: Path) -> None:
+    write(cfg_dir / "config.yaml", "")
+    (cfg_dir / "config.d").mkdir(mode=0o700)
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.bind(str(cfg_dir / "config.d" / "10-x.yaml"))
+        err = refusal(cfg_dir / "config.yaml")
+        assert err.reason == "unsafe_path" and "not a regular file" in err.message
+    finally:
+        s.close()
 
 
 def test_symlinked_parent_directory_is_fine(cfg_dir: Path, tmp_path: Path) -> None:
@@ -381,7 +401,8 @@ def test_socket_refused(tmp_path: Path) -> None:
     s = socket.socket(socket.AF_UNIX)
     try:
         s.bind(str(sock))
-        assert refusal(sock).code == "invalid_argument"
+        err = refusal(sock)
+        assert err.reason == "unsafe_path" and "not a regular file" in err.message
     finally:
         s.close()
 
@@ -569,6 +590,9 @@ def test_structured_config_cannot_come_from_the_environment(cfg_dir: Path, name:
         "TICKET_QUEUE_RERANK__MODEL__X",
         "TICKET_QUEUE_CLAIM____TTL",
         "TICKET_QUEUE_ME__NAME__",
+        "TICKET_QUEUE_\u212a",  # Kelvin sign lower-cases to an ASCII k
+        "TICKET_QUEUE_REFRESH__MA\u212a_PAGES",
+        "TICKET_QUEUE_\u0131",
     ],
 )
 def test_unknown_environment_names_are_refused(cfg_dir: Path, name: str) -> None:
@@ -737,3 +761,105 @@ def test_me_name_must_match_the_actor_grammar(cfg_dir: Path) -> None:
 
 def test_me_name_null_refused(cfg_dir: Path) -> None:
     assert "me.name" in refusal(write(cfg_dir / "config.yaml", "me: {name: ~}\n")).message
+
+
+# --- round 1 hardening ------------------------------------------------------------------
+
+SENTINEL = "TopSecretSentinel"
+HOSTILE_SCALARS = [f"!!bool {SENTINEL}", '!!float ""', f"!!int {SENTINEL}", "!!int 1_000"]
+
+
+@pytest.mark.parametrize("scalar", HOSTILE_SCALARS)
+def test_explicit_core_tag_in_a_file_is_invalid_config(cfg_dir: Path, scalar: str) -> None:
+    err = refusal(write(cfg_dir / "config.yaml", f"claim: {{max_failures: {scalar}}}\n"))
+    assert err.reason == "invalid_config" and err.exit_code == 2
+    assert SENTINEL.lower() not in err.message.lower()
+
+
+@pytest.mark.parametrize("scalar", HOSTILE_SCALARS)
+def test_explicit_core_tag_in_the_environment_is_invalid_config(cfg_dir: Path, scalar: str) -> None:
+    err = refusal(write(cfg_dir / "config.yaml", ""), {"TICKET_QUEUE_CLAIM__MAX_FAILURES": scalar})
+    assert err.reason == "invalid_config" and err.exit_code == 2
+    assert SENTINEL.lower() not in err.message.lower()
+
+
+def test_unexpected_parser_exception_becomes_the_generic_refusal(
+    cfg_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(self: object) -> object:
+        raise KeyError(SENTINEL.lower())
+
+    monkeypatch.setattr("ticket_queue.yamlsafe._CoreLoader.get_single_data", boom)
+    err = refusal(write(cfg_dir / "config.yaml", "a: 1\n"))
+    assert err.reason == "invalid_config"
+    assert SENTINEL.lower() not in err.message.lower()
+
+
+def test_golden_update_variable_is_outside_the_config_prefix() -> None:
+    from tests.golden import UPDATE_ENV
+
+    assert not UPDATE_ENV.startswith(config_module.ENV_PREFIX)
+
+
+def test_quoted_environment_values_keep_indicator_characters(cfg_dir: Path) -> None:
+    assert with_env(cfg_dir, "", {"TICKET_QUEUE_ME__NAME": "'@bob'"}).me.name == "@bob"
+    assert with_env(cfg_dir, "", {"TICKET_QUEUE_RERANK__MODEL": "'a: b'"}).rerank.model == "a: b"
+    assert with_env(cfg_dir, "", {"TICKET_QUEUE_RERANK__MODEL": '"123"'}).rerank.model == "123"
+
+
+def test_unquoted_indicator_environment_values_are_refused(cfg_dir: Path) -> None:
+    for value in ("@bob", "a: b", "123"):
+        err = refusal(write(cfg_dir / "config.yaml", ""), {"TICKET_QUEUE_ME__NAME": value})
+        assert err.reason == "invalid_config"
+
+
+BOARD_FILE = "boards:\n  main:\n    site: s\n    source: {query: q}\n    goals_file: g.md\n"
+
+
+def test_dropin_can_switch_goals_file_to_goals(cfg_dir: Path) -> None:
+    write(cfg_dir / "config.yaml", BOARD_FILE)
+    write(cfg_dir / "config.d" / "10.yaml", "boards:\n  main: {goals: hi, goals_file: null}\n")
+    b = load_config(cfg_dir / "config.yaml", env={}).boards["main"]
+    assert b.goals == "hi" and b.goals_file is None
+
+
+def test_dropin_can_switch_goals_to_goals_file(cfg_dir: Path) -> None:
+    write(cfg_dir / "config.yaml", BOARD.replace("source:", "goals: hi\n    source:"))
+    write(cfg_dir / "config.d" / "10.yaml", "boards:\n  main: {goals: null, goals_file: g.md}\n")
+    b = load_config(cfg_dir / "config.yaml", env={}).boards["main"]
+    assert b.goals == "" and b.goals_file == "g.md"
+
+
+def test_dropin_can_switch_source_query_to_projects_and_back(cfg_dir: Path) -> None:
+    write(cfg_dir / "config.yaml", BOARD)
+    write(
+        cfg_dir / "config.d" / "10.yaml",
+        "boards:\n  main:\n    source: {query: null, projects: [PRJ]}\n",
+    )
+    assert load_config(cfg_dir / "config.yaml", env={}).boards["main"].source.projects == ["PRJ"]
+    write(
+        cfg_dir / "config.d" / "20.yaml",
+        "boards:\n  main:\n    source: {projects: null, query: q2}\n",
+    )
+    source = load_config(cfg_dir / "config.yaml", env={}).boards["main"].source
+    assert source.query == "q2" and source.projects is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "claim: {ttl: null}\n",
+        "boards:\n  main: {site: null}\n",
+        "boards:\n  main: {weights: null}\n",
+        "me: {name: null}\n",
+    ],
+)
+def test_null_elsewhere_is_still_refused(cfg_dir: Path, text: str) -> None:
+    write(cfg_dir / "config.yaml", BOARD)
+    write(cfg_dir / "config.d" / "10.yaml", text)
+    assert refusal(cfg_dir / "config.yaml").reason == "invalid_config"
+
+
+def test_null_goals_in_the_main_file_is_a_reset_too(cfg_dir: Path) -> None:
+    write(cfg_dir / "config.yaml", BOARD.replace("source:", "goals: null\n    source:"))
+    assert load_config(cfg_dir / "config.yaml", env={}).boards["main"].goals == ""

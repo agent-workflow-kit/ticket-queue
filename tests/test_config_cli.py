@@ -132,3 +132,11 @@ def test_tests_never_read_the_real_home(_isolated_home: Path) -> None:
     assert os.environ["HOME"] == str(_isolated_home)
     assert os.environ["XDG_CONFIG_HOME"].startswith(str(_isolated_home))
     assert not [n for n in os.environ if n.startswith("TICKET_QUEUE_")]
+
+
+def test_hostile_tagged_scalar_is_invalid_config_even_with_verbose(tmp_path: Path) -> None:
+    write(tmp_path / "config" / "ticket-queue" / "config.yaml", "claim: {ttl: !!bool TopSecret}\n")
+    result = run_cli(["--json", "--verbose", "list"], tmp_path)
+    assert result.returncode == 2
+    assert json.loads(result.stdout or result.stderr)["error"]["reason"] == "invalid_config"
+    assert "topsecret" not in (result.stdout + result.stderr).lower()

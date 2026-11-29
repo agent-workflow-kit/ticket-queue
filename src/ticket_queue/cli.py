@@ -449,6 +449,8 @@ def _context(argv: Sequence[str]) -> Context:
     key = _command_key(args)
     flags = _merge_globals(args)
     _check_flags(key, flags, args)
+    # TODO(#31): let cron uninstall run without a valid config (lazy Context.cfg); a broken config
+    # blocks it today. Deferred: owned by the cron issue, outside the loader scope.
     cfg = load_config(flags["config"])
     actor, source = identity.resolve_actor(
         flags["actor"], stdin_is_tty=identity.stdin_is_tty(), me_name=cfg.me_name

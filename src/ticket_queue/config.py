@@ -12,6 +12,7 @@ from __future__ import annotations
 import errno
 import fcntl
 import os
+import re
 import stat
 import sys
 import types
@@ -32,6 +33,7 @@ ERRORS_MAX = 20
 ENV_PREFIX = "TICKET_QUEUE_"
 # Set by ticket-queue itself for hook children; never config keys.
 ENV_RESERVED = frozenset({"TICKET_QUEUE_HOOK", "TICKET_QUEUE_ID", "TICKET_QUEUE_OBJECT_TYPE"})
+_ENV_SUFFIX = re.compile(r"[A-Z0-9_]+")  # ASCII only: no Unicode name may alias a key
 _FORBIDDEN_ROOTS = ("/proc/", "/sys/", "/dev/")
 
 # Keys where a board's own value sits above the environment and the global config, as a path in
@@ -137,6 +139,8 @@ def _read_text(path: str, what: str, *, dir_fd: int | None = None) -> str:
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.EMLINK):
             raise _unsafe(f"{what} is a symbolic link (refused)") from None
+        if exc.errno == errno.ENXIO:  # a socket (or a FIFO without a writer) cannot be opened
+            raise _unsafe(f"{what} is not a regular file") from None
         raise _invalid(f"cannot open {what}: {os.strerror(exc.errno or 0)}") from None
     try:
         st = os.fstat(fd)
@@ -192,6 +196,13 @@ def _dropins(directory: Path) -> list[tuple[str, dict[str, Any]]]:
         if exc.errno in (errno.ELOOP, errno.EMLINK):
             raise _unsafe(f"{what_dir} is a symbolic link (refused)") from None
         if exc.errno == errno.ENOTDIR:
+            # O_DIRECTORY|O_NOFOLLOW reports a symlink as ENOTDIR on Linux; tell the two apart.
+            try:
+                is_link = stat.S_ISLNK(os.lstat(directory).st_mode)
+            except OSError:
+                is_link = False
+            if is_link:
+                raise _unsafe(f"{what_dir} is a symbolic link (refused)") from None
             raise _unsafe(f"{what_dir} is not a directory") from None
         raise _invalid(f"cannot open {what_dir}: {os.strerror(exc.errno or 0)}") from None
     try:
@@ -231,6 +242,29 @@ def _merge(base: dict[str, Any], over: dict[str, Any], path: tuple[str, ...]) ->
             base[key] = value
 
 
+# Keys a later layer may reset to "not set" with an explicit null, so a drop-in can switch a board
+# between goals and goals_file or between a named query and a field source. Null stays refused
+# everywhere else.
+NULL_RESET_KEYS = ("goals", "goals_file", "source.query", "source.projects")
+
+
+def reset_nulls(doc: dict[str, Any]) -> None:
+    """Drop a null at ``boards.<id>.{goals,goals_file,source.query,source.projects}`` in place."""
+    boards = doc.get("boards")
+    if not isinstance(boards, dict):
+        return
+    for board in boards.values():
+        if not isinstance(board, dict):
+            continue
+        for key in NULL_RESET_KEYS:
+            *parents, leaf = key.split(".")
+            node: Any = board
+            for part in parents:
+                node = node.get(part) if isinstance(node, dict) else None
+            if isinstance(node, dict) and leaf in node and node[leaf] is None:
+                del node[leaf]
+
+
 def _is_structured(annotation: Any) -> bool:
     if isinstance(annotation, type) and issubclass(annotation, BaseModel):
         return True
@@ -245,7 +279,7 @@ def _is_structured(annotation: Any) -> bool:
 def _env_target(variable: str) -> tuple[str, ...]:
     """The config path a variable names; refuses unknown names and structured keys."""
     suffix = variable[len(ENV_PREFIX) :]
-    if not suffix or suffix != suffix.upper():
+    if not _ENV_SUFFIX.fullmatch(suffix):
         raise _invalid(f"environment variable {variable} does not name a config key")
     parts = tuple(suffix.lower().split("__"))
     model: type[BaseModel] = ConfigModel
@@ -379,6 +413,7 @@ def load_config(
             raise _invalid(f"config file {main} does not exist") from None
     for _what, dropin in _dropins(main.parent / "config.d"):
         merge_documents(doc, dropin)
+    reset_nulls(doc)
     env_keys = apply_environment(doc, environ)
     config = validate_config(doc, env_keys=env_keys)
     config._config_dir = main.parent

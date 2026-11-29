@@ -31,6 +31,8 @@ from yaml.events import (
 from yaml.nodes import Node, ScalarNode
 
 MAX_DEPTH = 20
+INT_LIMIT = 2**63  # an integer must be smaller in absolute value, whatever its radix
+_LINE_BREAKS = re.compile("[\u0085\u2028\u2029]")  # YAML line breaks no other reader agrees on
 _STR = "tag:yaml.org,2002:str"
 _CORE_TAGS = frozenset(
     f"tag:yaml.org,2002:{name}" for name in ("str", "int", "float", "bool", "null", "map", "seq")
@@ -56,11 +58,17 @@ class _CoreLoader(yaml.SafeLoader):
         value = str(self.construct_scalar(node))  # type: ignore[arg-type]
         sign = -1 if value.startswith("-") else 1
         digits = value.lstrip("+-")
+        if len(digits) > 40:  # far past INT_LIMIT in any radix; do not build the number
+            raise YamlRefused("an integer outside the 64-bit range is not allowed")
         if digits.startswith("0o"):
-            return sign * int(digits[2:], 8)
-        if digits.startswith("0x"):
-            return sign * int(digits[2:], 16)
-        return sign * int(digits, 10)
+            number = int(digits[2:], 8)
+        elif digits.startswith("0x"):
+            number = int(digits[2:], 16)
+        else:
+            number = int(digits, 10)
+        if number >= INT_LIMIT:
+            raise YamlRefused("an integer outside the 64-bit range is not allowed")
+        return sign * number
 
 
 _RESOLVERS = (
@@ -76,6 +84,11 @@ for _name, _pattern, _first in _RESOLVERS:
         [*_first, ""] if _name == "null" else list(_first),
     )
 _CoreLoader.add_constructor("tag:yaml.org,2002:int", _CoreLoader.construct_core_int)
+# What each explicit core tag accepts: exactly what the implicit resolver would have resolved.
+_TAG_GRAMMAR = {
+    f"tag:yaml.org,2002:{name}": re.compile(f"(?:{pattern})")
+    for name, pattern, _first in _RESOLVERS
+}
 
 
 @dataclass
@@ -126,6 +139,9 @@ def _scan(events: Iterator[Event], resolver: _CoreLoader) -> None:
 
 
 def _check_scalar(event: ScalarEvent, resolver: _CoreLoader, key_of: _Open | None) -> None:
+    grammar = _TAG_GRAMMAR.get(event.tag or "")
+    if grammar is not None and not grammar.fullmatch(event.value):
+        raise YamlRefused(f"a tagged value does not match its type ({_where(event)})")
     if event.tag is None and event.style is None and _NONFINITE.fullmatch(event.value):
         raise YamlRefused(f".nan and .inf are not allowed ({_where(event)})")
     if key_of is None:
@@ -158,6 +174,8 @@ def load_yaml(text: str) -> Any:
     Every failure is a ``YamlRefused`` (a ``ValueError``): parser errors, ``RecursionError`` and
     the like are mapped here so a caller has one exception to translate.
     """
+    if _LINE_BREAKS.search(text):
+        raise YamlRefused("a Unicode line separator is not allowed")
     try:
         _scan(yaml.parse(text, Loader=_CoreLoader), _CoreLoader(""))
         loader = _CoreLoader(text)
@@ -173,5 +191,5 @@ def load_yaml(text: str) -> Any:
         mark = exc.problem_mark or exc.context_mark
         where = f" (line {mark.line + 1}, column {mark.column + 1})" if mark is not None else ""
         raise YamlRefused(f"the YAML is malformed{where}") from None
-    except (yaml.YAMLError, ValueError, RecursionError, MemoryError, OverflowError):
+    except Exception:  # noqa: BLE001 - any other parser failure must not escape or echo text
         raise YamlRefused("the YAML is malformed or not acceptable") from None

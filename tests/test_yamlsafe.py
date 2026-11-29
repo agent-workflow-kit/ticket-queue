@@ -227,3 +227,62 @@ def test_tab_indentation_refused() -> None:
 
 def test_unicode_keys_and_values() -> None:
     assert load_yaml("goals: 'été \U0001f600'\n") == {"goals": "été \U0001f600"}
+
+
+# --- explicit core tags cannot widen the grammar (R1, R2, R3) -----------------------------
+
+SENTINEL = "TopSecretSentinel"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"a: !!bool {SENTINEL}\n",
+        'a: !!float ""\n',
+        "a: !!float\n",
+        "a: !!int 1_000\n",
+        "a: !!int --5\n",
+        'a: !!int " 12 "\n',
+        f"a: !!int {SENTINEL}\n",
+        f"a: !!null {SENTINEL}\n",
+        "a: !!float .inf\n",
+        "a: !!bool yes\n",
+        f"a: !!map {SENTINEL}\n",
+        f"a: !!seq {SENTINEL}\n",
+    ],
+)
+def test_explicit_core_tag_must_match_its_grammar(text: str) -> None:
+    message = refused(text)
+    assert SENTINEL.lower() not in message.lower()
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("a: !!int 12\n", {"a": 12}),
+        ("a: !!int 0x1F\n", {"a": 31}),
+        ("a: !!float 1.5\n", {"a": 1.5}),
+        ("a: !!bool true\n", {"a": True}),
+        ("a: !!null ~\n", {"a": None}),
+        ("a: !!str 12\n", {"a": "12"}),
+    ],
+)
+def test_explicit_core_tag_with_matching_text_is_fine(text: str, expected: object) -> None:
+    assert load_yaml(text) == expected
+
+
+@pytest.mark.parametrize("text", ["a: 0x" + "f" * 5000 + "\n", "a: 9223372036854775808\n"])
+def test_integer_of_64_bits_or_more_refused(text: str) -> None:
+    assert "range" in refused(text)
+
+
+def test_integer_just_under_64_bits_is_fine() -> None:
+    assert load_yaml("a: 9223372036854775807\nb: -9223372036854775807\n") == {
+        "a": 2**63 - 1,
+        "b": -(2**63 - 1),
+    }
+
+
+@pytest.mark.parametrize("char", ["\x85", "\u2028", "\u2029"])
+def test_unicode_line_breaks_refused(char: str) -> None:
+    assert refused(f"a: x{char}b: y\n")

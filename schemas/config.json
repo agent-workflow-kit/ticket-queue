@@ -75,6 +75,7 @@
         "max_failures": {
           "type": "integer",
           "minimum": 1,
+          "maximum": 2147483647,
           "default": 3
         },
         "dead_grace": {
@@ -199,6 +200,7 @@
         "daily_limit": {
           "type": "integer",
           "minimum": 1,
+          "maximum": 2147483647,
           "default": 8
         },
         "auto": {
@@ -261,6 +263,7 @@
         "max_turns": {
           "type": "integer",
           "minimum": 1,
+          "maximum": 2147483647,
           "default": 12
         },
         "timeout": {
@@ -413,6 +416,7 @@
         "keep": {
           "type": "integer",
           "minimum": 0,
+          "maximum": 2147483647,
           "default": 3
         }
       },

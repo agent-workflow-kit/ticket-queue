@@ -55,6 +55,10 @@ BAD: list[tuple[str, dict[str, Any]]] = [
     ("ticketctl.config", {"ticketctl": {"config": ""}}),
     ("ticketctl.default_site", {"ticketctl": {"default_site": "-x"}}),
     ("claude_session.pass_env", {"claude_session": {"pass_env": [1]}}),
+    ("claim.max_failures", {"claim": {"max_failures": 2147483648}}),
+    ("rerank.daily_limit", {"rerank": {"daily_limit": 2147483648}}),
+    ("rerank.max_turns", {"rerank": {"max_turns": 2147483648}}),
+    ("log.keep", {"log": {"keep": 2147483648}}),
     ("claim.ttl", {"claim": {"ttl": "72"}}),
     ("claim.ttl", {"claim": {"ttl": "1y"}}),
     ("claim.ttl", {"claim": {"ttl": "1234567h"}}),
@@ -186,6 +190,11 @@ BAD_MODEL_ONLY: list[tuple[str, dict[str, Any]]] = [
 GOOD: list[dict[str, Any]] = [
     {},
     doc(),
+    {
+        "claim": {"max_failures": 2147483647},
+        "rerank": {"daily_limit": 2147483647, "max_turns": 2147483647},
+        "log": {"keep": 2147483647},
+    },
     {"me": {"name": "x" * 64}},
     {"me": {"name": "a.b_c@d-e"}},
     {"ticketctl": {"config": None, "pass_env": [], "default_site": None}},

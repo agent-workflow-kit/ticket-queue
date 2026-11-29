@@ -1,6 +1,6 @@
 """Golden-file helper: compare text against a checked-in file under ``tests/golden/``.
 
-Set ``TICKET_QUEUE_UPDATE_GOLDEN=1`` to (re)write the file instead of comparing.
+Set ``TQ_UPDATE_GOLDEN=1`` to (re)write the file instead of comparing.
 """
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 
 GOLDEN_DIR = Path(__file__).parent / "golden"
-UPDATE_ENV = "TICKET_QUEUE_UPDATE_GOLDEN"
+UPDATE_ENV = "TQ_UPDATE_GOLDEN"
 
 
 def assert_golden(name: str, actual: str, *, directory: Path = GOLDEN_DIR) -> None:
