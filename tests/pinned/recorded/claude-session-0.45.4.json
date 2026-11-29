@@ -1,0 +1,236 @@
+{
+ "_note": "Real claude-session 0.45.4 --json output (a stub claude, a private HOME; paths and times are real but disposable). Used to compare the fake's output shape with the real program's.",
+ "outputs": {
+  "start": {
+   "csession_id": "cs-bo5vdmjg",
+   "csession_dir": "/SCRATCH/phome2/state/claude-session/sessions/cs-bo5vdmjg",
+   "argv": [
+    "/SCRATCH/venv-sib/bin/claude-session",
+    "exec",
+    "--session-id",
+    "cs-bo5vdmjg",
+    "--run",
+    "1"
+   ],
+   "run": 1,
+   "forked_from": null,
+   "expires_at": "2026-11-29T03:04:10.250072Z",
+   "required_env_names": [],
+   "env_inherit": false,
+   "warnings": [
+    "sandbox 'preferred' but unavailable (bwrap not found): the run is not sandboxed; install bubblewrap and socat (for example: sudo apt install bubblewrap socat)"
+   ]
+  },
+  "exec": {
+   "csession_id": "cs-bo5vdmjg",
+   "run": 1,
+   "forked_from": null,
+   "claude_session_id": null,
+   "phase": "session",
+   "outcome": "exited-unreported",
+   "end_reason": "no_session_start",
+   "exit_code": 14,
+   "state": "exited-unreported",
+   "report": null,
+   "session_started_at": null,
+   "cost_usd": null,
+   "num_turns": null,
+   "message": null,
+   "warnings": [
+    "sandbox 'preferred' but unavailable (bwrap not found): the run is not sandboxed; install bubblewrap and socat (for example: sudo apt install bubblewrap socat)"
+   ]
+  },
+  "status": {
+   "csession_id": "cs-bo5vdmjg",
+   "created_at": "2026-11-29T02:54:10.159011Z",
+   "launch_kind": "rank",
+   "run_kind": "rank",
+   "state": "exited-unreported",
+   "activity": null,
+   "needs_input_reason": null,
+   "live": false,
+   "tainted": false,
+   "tainted_at": null,
+   "tainted_by_run": null,
+   "forked_from": null,
+   "labels": [
+    "kind=rank",
+    "owner=ticket-queue"
+   ],
+   "repo": null,
+   "mode": "headless",
+   "current_run": 1,
+   "pending": false,
+   "expires_at": null,
+   "updated_at": "2026-11-29T02:54:10.875091Z",
+   "csession_dir": "/SCRATCH/phome2/state/claude-session/sessions/cs-bo5vdmjg",
+   "claude_session_id": null,
+   "claude_session_ids": [],
+   "run": {
+    "run": 1,
+    "run_kind": "rank",
+    "reads_third_party": false,
+    "implicit_done": false,
+    "mode": "headless",
+    "cwd": "/SCRATCH/phome2/state/claude-session/sessions/cs-bo5vdmjg/work",
+    "repo": null,
+    "model": null,
+    "skill": "s",
+    "has_prompt": true,
+    "sandbox": "preferred",
+    "sandbox_active": false,
+    "permission_profile": "readonly",
+    "decision_ids": [],
+    "input_files": [
+     "input.md"
+    ],
+    "pending": false,
+    "expires_at": null,
+    "started_at": "2026-11-29T02:54:10.697363Z",
+    "session_started_at": null,
+    "ended_at": "2026-11-29T02:54:10.875091Z",
+    "state": "exited-unreported",
+    "phase": "session",
+    "message": null,
+    "stop_requested_at": null,
+    "warnings": [
+     "sandbox 'preferred' but unavailable (bwrap not found): the run is not sandboxed; install bubblewrap and socat (for example: sudo apt install bubblewrap socat)"
+    ],
+    "state_since": "2026-11-29T02:54:10.875091Z",
+    "wrapper_pid": 802395,
+    "wrapper_alive": false,
+    "child_pid": 803347,
+    "child_alive": false,
+    "backstop_used": false,
+    "report": null,
+    "outcome": "exited-unreported",
+    "end_reason": "no_session_start",
+    "session_end_reason": null,
+    "exit_code": 14,
+    "result_path": "/SCRATCH/phome2/state/claude-session/private/cs-bo5vdmjg/runs/1/result.json",
+    "cost_usd": null,
+    "num_turns": null,
+    "is_error": null
+   },
+   "runs": 1,
+   "recent_events": [
+    {
+     "event_id": 2,
+     "event_ts": "2026-11-29T02:54:10.159011Z",
+     "run": 1,
+     "from_state": null,
+     "to_state": "starting",
+     "from_activity": null,
+     "to_activity": null,
+     "needs_input_reason": null,
+     "cause": "launch",
+     "final": false,
+     "delivered": true
+    },
+    {
+     "event_id": 3,
+     "event_ts": "2026-11-29T02:54:10.875091Z",
+     "run": 1,
+     "from_state": "starting",
+     "to_state": "exited-unreported",
+     "from_activity": null,
+     "to_activity": null,
+     "needs_input_reason": null,
+     "cause": "exit",
+     "final": true,
+     "delivered": true
+    }
+   ],
+   "warnings": []
+  },
+  "stop": {
+   "csession_id": "cs-bo5vdmjg",
+   "run": 1,
+   "already_final": true,
+   "canceled": false,
+   "dry_run": false,
+   "ended": true,
+   "run_exit_code": 14,
+   "signals": [],
+   "state": "exited-unreported",
+   "outcome": "exited-unreported",
+   "end_reason": "no_session_start",
+   "recorded_by_stop": false
+  },
+  "forget": {
+   "dry_run": false,
+   "forgotten": [
+    {
+     "csession_id": "cs-bo5vdmjg",
+     "forgotten_at": "2026-11-29T02:54:11.870131Z",
+     "delete_after": "2026-12-29T02:54:11.870131Z"
+    }
+   ],
+   "skipped": []
+  },
+  "list": {
+   "sessions": [
+    {
+     "csession_id": "cs-bo5vdmjg",
+     "created_at": "2026-11-29T02:54:10.159011Z",
+     "launch_kind": "rank",
+     "run_kind": "rank",
+     "state": "exited-unreported",
+     "activity": null,
+     "needs_input_reason": null,
+     "live": false,
+     "tainted": false,
+     "tainted_at": null,
+     "tainted_by_run": null,
+     "forked_from": null,
+     "labels": [
+      "kind=rank",
+      "owner=ticket-queue"
+     ],
+     "repo": null,
+     "mode": "headless",
+     "current_run": 1,
+     "pending": false,
+     "expires_at": null,
+     "updated_at": "2026-11-29T02:54:10.875091Z",
+     "phase": "session",
+     "last_outcome": "exited-unreported",
+     "last_end_reason": "no_session_start",
+     "exit_code": 14,
+     "report_status": null
+    },
+    {
+     "csession_id": "cs-c5f7cjss",
+     "created_at": "2026-11-29T02:54:01.667747Z",
+     "launch_kind": "rank",
+     "run_kind": "rank",
+     "state": "starting",
+     "activity": null,
+     "needs_input_reason": null,
+     "live": true,
+     "tainted": false,
+     "tainted_at": null,
+     "tainted_by_run": null,
+     "forked_from": null,
+     "labels": [
+      "kind=rank",
+      "owner=ticket-queue",
+      "rerank=r1",
+      "rerank_until=1999999999"
+     ],
+     "repo": null,
+     "mode": "headless",
+     "current_run": 1,
+     "pending": true,
+     "expires_at": "2026-11-29T03:04:01.765755Z",
+     "updated_at": "2026-11-29T02:54:01.667747Z",
+     "phase": "launch",
+     "last_outcome": null,
+     "last_end_reason": null,
+     "exit_code": null,
+     "report_status": null
+    }
+   ]
+  }
+ }
+}

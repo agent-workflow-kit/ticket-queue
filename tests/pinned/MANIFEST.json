@@ -1,0 +1,30 @@
+{
+  "ticketctl": {
+    "tag": "v0.42.2",
+    "commit": "02942c6ad91b377e89557f014a3ec4defb0832b0",
+    "source": "schemas/ at the release tag v0.42.2 of the ticketctl repository, copied unchanged",
+    "files": {
+      "cli/error.json": "93c38865a63443de2139efd707e08471ff31df90c05289cdcdefa6900cd5469c",
+      "cli/fields-check.json": "13d59e2dd0c722cb808434f275603fea8546143489ef88c558555d544fb7a6b5",
+      "cli/get.json": "fb11826e3e133abf156e8f7a81cbd6db5d232a15dc8b47145e7e2e71cc427672",
+      "cli/search.json": "a197aaecdc7a47b4ffdc24c61fc081ad0879a3e301fc540df4d902ad500b6cdd",
+      "cli/whoami.json": "11238e6f3f95757b38f7a155c434058aeb0d2ab16c4b33d3bbb3620dd560ea25",
+      "defs.json": "cf87c4a301bdbe09284dbac755c4fd714c7d368809679d34e3e0914b4a216ce4"
+    }
+  },
+  "claude-session": {
+    "tag": "v0.45.4",
+    "commit": "07e50bbd621c4e477d6d988345293abd58fbf216",
+    "source": "schemas/ at the release tag v0.45.4 of the claude-session repository, copied unchanged",
+    "files": {
+      "cli/error.json": "66d69ac8e54838da467ff6efd29327581c3addef8893046ded98adeb6f0bd336",
+      "cli/exec.json": "366b53e6446073cd7914e0231efef5a462ee7efe65aba832b6d91e8ba9ff856f",
+      "cli/forget.json": "30edf2cb0e7bee4f9901447134d011cc6767615d2e280a54fda860c0d223f00d",
+      "cli/list.json": "d06af4ed77c2bfeccd8ba702fa279fc97f7f95e984ed2aa85892890a5655db4e",
+      "cli/outcome.json": "9e966db1b3411cf429c296456e5ceead80e89c74b5dfa5da737730d08eaf8684",
+      "cli/start.json": "70da7f7f47074b2f31592530bb183cf44742fbd99d571864bf4220dff96ba2c2",
+      "cli/status.json": "63d8c7962961e36816e4de4de4a8425518611c09b305f706816b43a963f06441",
+      "cli/stop.json": "216185143d28dc8805884aac3ab0d7919cf3a47c4044db7d27d15b364d653e72"
+    }
+  }
+}
