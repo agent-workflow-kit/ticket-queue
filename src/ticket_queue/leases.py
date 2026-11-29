@@ -14,10 +14,12 @@ recorded holder is not verifiably alive (its pid is gone, it is a zombie, or its
 differs; when identity cannot be verified, as without ``/proc``, the expiry and the grace alone
 decide; a holder recorded with start ``unknown`` on a ``/proc`` system is likewise judged by the
 expiry and the grace alone, and so is one whose ``/proc`` entry exists but cannot be read, such as
-with ``EMFILE`` or ``hidepid``; only a pid that is gone counts as dead). A lease whose expiry cannot
+with ``EMFILE``; only a pid that is gone counts as dead). A lease whose expiry cannot
 be parsed is taken over only from a holder that is verifiably dead. A holder that is alive with the
 recorded start time is never taken over, whatever the clocks say, so a wall-clock step or a long
-fetch cannot hand a live run's board to a second one.
+fetch cannot hand a live run's board to a second one. A verifiably dead holder whose expiry is more
+than two TTLs ahead of the acquirer's clock (a forward clock step before it died) counts as expired
+at once; the compare-and-swap still applies.
 
 Clocks. Expiry is wall-clock text (it must be comparable between processes); a renewal never
 shortens a sane one (a backwards step of up to two TTLs cannot make a lease look younger than it
@@ -100,7 +102,7 @@ def _boot_id() -> str:
 def process_start(pid: int) -> str | None:
     """``<boot id>:<start ticks>`` of a live process; ``None`` when it is gone (no such process or a
     zombie); ``"unknown"`` when it cannot be told (no ``/proc``, or an entry that cannot be read,
-    such as ``EMFILE`` or ``hidepid``). The start time never changes for one process and differs
+    such as ``EMFILE``). The start time never changes for one process and differs
     for a reused pid."""
     if not isinstance(pid, int) or pid <= 0 or pid > 2**31:
         return None
@@ -339,47 +341,49 @@ def try_acquire(
     token = secrets.token_hex(16)
     expires = format_ts(now + timedelta(seconds=ttl_s))
     took_over = False
-    with store.write() as tx:
-        found = tx.conn.execute(
-            "SELECT holder_pid, holder_start, token, expires_at FROM leases WHERE object = ?",
-            (obj,),
-        ).fetchone()
-        if found is None:
-            tx.conn.execute(
-                "INSERT INTO leases(object, holder_pid, holder_start, expires_at, token, "
-                "heartbeat_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (obj, os.getpid(), start, expires, token, format_ts(now)),
-            )
-        else:
-            pid, held_start, held_token, held_expiry = found
-            expiry = _parse(held_expiry)
-            state = holder_state(pid, str(held_start))
-            if expiry is None:
-                if state != "dead":  # no usable expiry: only a verifiably dead holder loses it
-                    return None
-            elif now <= expiry + timedelta(seconds=grace_s) or state == "alive":
-                return None
-            swapped = tx.conn.execute(
-                "UPDATE leases SET holder_pid = ?, holder_start = ?, expires_at = ?, token = ?, "
-                "heartbeat_at = ? WHERE object = ? AND token = ? AND holder_pid = ? "
-                "AND expires_at = ?",
-                (
-                    os.getpid(),
-                    start,
-                    expires,
-                    token,
-                    format_ts(now),
-                    obj,
-                    held_token,
-                    pid,
-                    held_expiry,
-                ),
-            ).rowcount
-            if swapped != 1:
-                return None
-            took_over = True
     lease: Lease | None = None
     try:
+        with store.write() as tx:
+            found = tx.conn.execute(
+                "SELECT holder_pid, holder_start, token, expires_at FROM leases WHERE object = ?",
+                (obj,),
+            ).fetchone()
+            if found is None:
+                tx.conn.execute(
+                    "INSERT INTO leases(object, holder_pid, holder_start, expires_at, token, "
+                    "heartbeat_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (obj, os.getpid(), start, expires, token, format_ts(now)),
+                )
+            else:
+                pid, held_start, held_token, held_expiry = found
+                expiry = _parse(held_expiry)
+                state = holder_state(pid, str(held_start))
+                if expiry is None:
+                    if state != "dead":  # no usable expiry: only a verifiably dead holder loses it
+                        return None
+                elif not (state == "dead" and expiry > now + timedelta(seconds=2 * ttl_s)) and (
+                    now <= expiry + timedelta(seconds=grace_s) or state == "alive"
+                ):
+                    return None  # a dead holder's expiry far ahead (a clock step) counts as expired
+                swapped = tx.conn.execute(
+                    "UPDATE leases SET holder_pid = ?, holder_start = ?, expires_at = ?, "
+                    "token = ?, heartbeat_at = ? WHERE object = ? AND token = ? "
+                    "AND holder_pid = ? AND expires_at = ?",
+                    (
+                        os.getpid(),
+                        start,
+                        expires,
+                        token,
+                        format_ts(now),
+                        obj,
+                        held_token,
+                        pid,
+                        held_expiry,
+                    ),
+                ).rowcount
+                if swapped != 1:
+                    return None
+                took_over = True
         lease = Lease(
             directory=store.directory,
             obj=obj,

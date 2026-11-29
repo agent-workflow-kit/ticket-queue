@@ -311,7 +311,7 @@ def test_a_forward_clock_jump_does_not_steal_from_a_live_holder(tmp_path: Path) 
 def test_a_backwards_clock_keeps_the_lease_held(tmp_path: Path) -> None:
     d = state(tmp_path)
     seed(d, pid=dead_pid(tmp_path), start="gone:1", expires=at(100))
-    assert acquire(d, at(-86_400)) is None
+    assert acquire(d, at(-100)) is None  # a bigger step is the far-ahead rule
 
 
 @pytest.mark.parametrize("bad", ["", "garbage", "2026-13-45T99:00:00Z", "0"])
@@ -795,15 +795,98 @@ def test_an_unparseable_expiry_is_taken_over_only_from_a_dead_holder(
     assert acquire(dead, NOW) is not None
 
 
+BAD_EXPIRIES = ["", "garbage", "0", "2026-11-29 12:00:00", "2026-13-45T99:00:00Z"]
+
+
+@pytest.mark.parametrize("bad", BAD_EXPIRIES)
 def test_an_unparseable_expiry_of_an_unverifiable_holder_is_kept(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: str
 ) -> None:
     d = state(tmp_path)
     monkeypatch.setattr(leases, "proc_available", lambda: False)
     seed(d, pid=os.getpid(), start="unknown", expires=NOW)
     with Store.open(d, now=NOW) as s, s.write() as tx:
-        tx.conn.execute("UPDATE leases SET expires_at = 'garbage'")
+        tx.conn.execute("UPDATE leases SET expires_at = ?", (bad,))
     assert acquire(d, at(10_000)) is None
+
+
+@pytest.mark.skipif(not leases.proc_available(), reason="needs /proc")
+@pytest.mark.parametrize("bad", BAD_EXPIRIES)
+def test_an_unparseable_expiry_of_a_live_holder_recorded_unknown_is_kept(
+    tmp_path: Path, bad: str
+) -> None:
+    d = state(tmp_path)
+    seed(d, pid=os.getpid(), start=leases.UNKNOWN_START, expires=NOW)
+    with Store.open(d, now=NOW) as s, s.write() as tx:
+        tx.conn.execute("UPDATE leases SET expires_at = ?", (bad,))
+    assert acquire(d, at(10_000)) is None
+
+
+# --- a dead holder's stepped-ahead expiry -------------------------------------------------------
+
+
+def test_a_dead_holder_with_an_expiry_far_ahead_is_taken_over(tmp_path: Path) -> None:
+    d = state(tmp_path)
+    seed(d, pid=dead_pid(tmp_path), start="gone:1", expires=NOW + timedelta(days=1))
+    taken = acquire(d, NOW)
+    assert taken is not None and taken.took_over
+
+
+def test_a_dead_holder_with_a_sane_expiry_is_not_taken_over_early(tmp_path: Path) -> None:
+    d = state(tmp_path)
+    seed(d, pid=dead_pid(tmp_path), start="gone:1", expires=at(leases.LEASE_TTL_S))
+    assert acquire(d, NOW) is None
+    seed_far = state(tmp_path / "edge")
+    seed(seed_far, pid=dead_pid(tmp_path), start="gone:1", expires=at(2 * leases.LEASE_TTL_S))
+    assert acquire(seed_far, NOW) is None  # exactly two TTLs ahead is still sane
+
+
+@pytest.mark.skipif(not leases.proc_available(), reason="needs /proc")
+def test_a_live_holder_with_an_expiry_far_ahead_is_not_taken_over(tmp_path: Path) -> None:
+    d = state(tmp_path)
+    start = leases.process_start(os.getpid())
+    assert start is not None
+    seed(d, pid=os.getpid(), start=start, expires=NOW + timedelta(days=1))
+    assert acquire(d, NOW) is None
+
+
+def test_an_unknown_holder_with_an_expiry_far_ahead_is_not_taken_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = state(tmp_path)
+    monkeypatch.setattr(leases, "proc_available", lambda: False)
+    seed(d, pid=os.getpid(), start="unknown", expires=NOW + timedelta(days=1))
+    assert acquire(d, NOW) is None
+
+
+def test_an_interrupt_right_after_the_write_commits_deletes_the_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = state(tmp_path)
+    real = Store.write
+    calls = {"n": 0}
+
+    class Interrupting:
+        def __init__(self, inner: object) -> None:
+            self.inner = inner
+
+        def __enter__(self) -> object:
+            return self.inner.__enter__()  # type: ignore[attr-defined]
+
+        def __exit__(self, *exc: object) -> object:
+            out = self.inner.__exit__(*exc)  # type: ignore[attr-defined]
+            if calls["n"] == 1 and exc[0] is None:
+                raise KeyboardInterrupt
+            return out
+
+    def write(self: Store) -> object:
+        calls["n"] += 1
+        return Interrupting(real(self)) if calls["n"] == 1 else real(self)
+
+    monkeypatch.setattr(Store, "write", write)
+    with Store.open(d, now=NOW) as s, pytest.raises(KeyboardInterrupt):
+        leases.try_acquire(s, "refresh", "main", heartbeat=False)
+    assert row(d) is None
 
 
 @pytest.mark.skipif(not leases.proc_available(), reason="needs /proc")
@@ -838,7 +921,7 @@ def test_an_unreadable_holder_is_taken_over_by_expiry_plus_grace(
 
     def deny(self: Path) -> bytes:
         if str(self) == f"/proc/{os.getpid()}/stat":
-            raise PermissionError(errno.EACCES, "hidepid")
+            raise PermissionError(errno.EACCES, "denied")
         return real(self)
 
     monkeypatch.setattr(Path, "read_bytes", deny)
