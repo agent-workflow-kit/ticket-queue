@@ -93,7 +93,7 @@ def evaluate(query: Query | Node, ticket: TicketFields, budget: Budget | None = 
     node = query.where if isinstance(query, Query) else query
     if node is None:
         return True
-    return _Eval(ticket, budget or Budget()).run(node)
+    return Eval(ticket, budget or Budget()).run(node)
 
 
 def matches(query: Query | Node, ticket: TicketFields, budget: Budget | None = None) -> bool:
@@ -109,7 +109,7 @@ def _not(v: Tri) -> Tri:
 _Vals = tuple[object, ...] | None  # None stands for UNKNOWN
 
 
-class _Eval:
+class Eval:
     def __init__(self, ticket: TicketFields, budget: Budget) -> None:
         self.t = ticket
         self.budget = budget
