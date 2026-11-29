@@ -14,6 +14,7 @@ from ticket_queue.exitcodes import TqError
 from ticket_queue.query import (
     UNKNOWN,
     OrderKey,
+    Query,
     effective_order,
     join,
     order_by_allowed,
@@ -68,7 +69,8 @@ def test_unknown_key_is_unknown_field() -> None:
     err = bad("ORDER BY nosuch", "unknown_field")
     assert err.details["position"] == 9
     bad("score = 1 ORDER BY score, bogus", "unknown_field")
-    bad("ORDER BY desc", "unknown_field")  # a keyword is not a field
+    for word in ("desc", "asc", "true", "false", "and", "or", "not", "me", "by", "null"):
+        bad(f"ORDER BY {word}", "unknown_field")  # a keyword is not a field
     err = bad("ORDER BY " + "x" * 150, "unknown_field")
     assert len(err.message) < 200 and err.message.isascii()
     err = bad("ORDER BY é", "bad_query")  # lexer refuses non-word characters
@@ -143,6 +145,12 @@ def test_join_combines_where_and_takes_order_from_one_side() -> None:
     # the later query's ORDER BY wins; else the earlier one's stays
     assert join(parse("ORDER BY key"), parse("ORDER BY score")).order_by == (OrderKey("score"),)
     assert join(parse("ORDER BY key"), parse("blocked")).order_by == (OrderKey("key"),)
+
+
+def test_join_of_two_max_size_queries_does_not_raise() -> None:
+    big = " AND ".join(f"score > {i}" for i in range(50))
+    a, b = parse(big), parse(big)
+    assert join(a, b).where is not None
 
 
 # -- sorting --
@@ -266,6 +274,21 @@ def test_ident_tuple_site_then_key() -> None:
     items = [("s2", "A-1"), ("s1", "B-2"), ("s1", "A-9")]
     out = sort_tickets(items, q, fields=lambda _: FakeTicket(score=1), ident=lambda it: it)
     assert out == [("s1", "A-9"), ("s1", "B-2"), ("s2", "A-1")]
+
+
+def test_ident_key_sorts_project_then_numeric_suffix() -> None:
+    q = parse("ORDER BY score")
+    keys = ["A-10", "A-2", "TJ-10", "TJ-9", "A-1", "B-3", "NOSUFFIX", "X-"]
+    items = [("s", k) for k in keys]
+    out = sort_tickets(items, q, fields=lambda _: FakeTicket(score=1), ident=lambda it: it)
+    assert [k for _, k in out] == ["A-1", "A-2", "A-10", "B-3", "NOSUFFIX", "TJ-9", "TJ-10", "X-"]
+
+
+def test_hand_built_query_with_bad_key_is_a_value_error() -> None:
+    for name in ("nope", "sprint", "labels"):
+        q = Query(None, (OrderKey(name),))
+        with pytest.raises(ValueError, match=name):
+            sort_tickets([1], q, fields=lambda _: FakeTicket(), ident=lambda _: ("s", "k"))
 
 
 def test_sort_is_deterministic_regardless_of_input_order() -> None:

@@ -9,8 +9,9 @@ Per key a ticket gives a value or no value:
   they stand for, so an unknown ``mine`` has no value).
 
 A ticket with no value for a key (known absent or unknown) sorts last under both ASC and DESC.
-After the user's keys the order ends on the caller's ``ident`` (site, key), always ascending, so
-the result is a total order that does not depend on the input order.
+After the user's keys the order ends on the caller's ``ident`` (site, then key by project and
+numeric suffix), always ascending, so the result is a total order that does not depend on the
+input order.
 
 Cost: each ticket's key values are read once; the sort is one stable pass per key, so
 ``O(keys * n log n)`` comparisons on values that are already cut to 512 characters.
@@ -21,11 +22,12 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Sequence
 from datetime import timedelta
 from decimal import Decimal
+from typing import cast
 
 from ..exitcodes import TqError
 from .accessor import TicketFields
 from .ast import ME, Cmp, OrderKey, Query
-from .evaluator import Budget, _Eval
+from .evaluator import Budget, Eval
 from .fields import FIELDS, Kind
 
 DEFAULT_ORDER: tuple[OrderKey, ...] = (OrderKey("position"),)
@@ -51,7 +53,7 @@ def effective_order(query: Query) -> tuple[OrderKey, ...]:
     return query.order_by or DEFAULT_ORDER
 
 
-def _value(ev: _Eval, key: OrderKey) -> object | None:
+def _value(ev: Eval, key: OrderKey) -> object | None:
     """The sort value of one key for one ticket, or None when it has none."""
     name = key.field
     kind = FIELDS[name].kind
@@ -65,8 +67,7 @@ def _value(ev: _Eval, key: OrderKey) -> object | None:
     if not vals:  # unknown (None) or known absent (empty)
         return None
     v = vals[0]
-    assert isinstance(v, str | Decimal | timedelta)
-    return v
+    return cast("str | Decimal | timedelta", v)
 
 
 def sort_tickets[T](
@@ -79,11 +80,15 @@ def sort_tickets[T](
     """``items`` ordered by ``effective_order(query)`` then ``ident(item)`` = (site, key)."""
     rows = list(items)
     keys = effective_order(query)
+    for k in keys:
+        f = FIELDS.get(k.field)
+        if f is None or not f.orderable:
+            raise ValueError(f"cannot sort by '{k.field}': not an orderable field")
     values: list[list[object | None]] = []
     for item in rows:
-        ev = _Eval(fields(item), Budget())
+        ev = Eval(fields(item), Budget())
         values.append([_value(ev, k) for k in keys])
-    idents = [ident(item) for item in rows]
+    idents = [_ident_key(ident(item)) for item in rows]
     order: Sequence[int] = sorted(range(len(rows)), key=idents.__getitem__)
     for pos in range(len(keys) - 1, -1, -1):
         desc = keys[pos].desc
@@ -95,6 +100,16 @@ def sort_tickets[T](
             reverse=desc,
         )
     return [rows[i] for i in order]
+
+
+def _ident_key(ident: tuple[str, str]) -> tuple[str, str, int, str]:
+    """(site, project, number, key): the key splits at its last '-' into an ASCII project and a
+    numeric number (A-2 before A-10); a key without a numeric suffix sorts by the whole key."""
+    site, key = ident
+    project, sep, number = key.rpartition("-")
+    if sep and number.isascii() and number.isdigit():
+        return (site, project, int(number), key)
+    return (site, key, -1, key)
 
 
 def _sort_key(value: object | None, desc: bool) -> tuple[int, object]:
