@@ -107,10 +107,19 @@ def test_dot_claude_holds_nothing_but_gitkeep(plugin: Path, name: str) -> None:
     assert any(".claude" in p for p in check_plugin_dir(plugin, SKILL, custom=True))
 
 
-@pytest.mark.parametrize("name", ["hooks", "agents"])
-def test_hooks_and_agents_directories_are_refused(plugin: Path, name: str) -> None:
+@pytest.mark.parametrize("name", ["hooks", "agents", "commands"])
+def test_hooks_agents_and_commands_directories_are_refused(plugin: Path, name: str) -> None:
     (plugin / name).mkdir(mode=0o700)
     assert any(name in p for p in check_plugin_dir(plugin, SKILL, custom=True))
+
+
+@pytest.mark.parametrize("name", ["hooks", "agents", "commands"])
+def test_a_file_named_like_a_forbidden_directory_is_refused_with_neutral_wording(
+    plugin: Path, name: str
+) -> None:
+    (plugin / name).write_text("", encoding="utf-8")
+    problems = check_plugin_dir(plugin, SKILL, custom=True)
+    assert f"the plugin must have no {name} entry" in problems
 
 
 @pytest.mark.parametrize("key", ["hooks", "mcpServers", "commands"])
@@ -163,6 +172,17 @@ def test_group_writable_entries_are_refused_for_a_custom_dir(plugin: Path) -> No
     (plugin / "skills" / "rank-tickets" / "SKILL.md").chmod(0o620)
     assert any("writable" in p for p in check_plugin_dir(plugin, SKILL, custom=True))
     assert check_plugin_dir(plugin, SKILL, custom=False) == []
+
+
+def test_world_only_mode_rule_accepts_group_writable_and_refuses_world_writable(
+    plugin: Path,
+) -> None:
+    (plugin / "skills" / "rank-tickets" / "SKILL.md").chmod(0o664)
+    plugin.chmod(0o775)
+    assert check_plugin_dir(plugin, SKILL, custom=True, world_only=True) == []
+    (plugin / "CLAUDE.md").chmod(0o666)
+    problems = check_plugin_dir(plugin, SKILL, custom=True, world_only=True)
+    assert any("writable by others" in p for p in problems)
 
 
 def test_a_group_writable_root_is_refused_for_a_custom_dir(plugin: Path) -> None:

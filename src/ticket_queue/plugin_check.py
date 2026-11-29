@@ -2,29 +2,38 @@
 
 The bundled plugin and a custom ``rerank.plugin_dir`` follow one contract: the four sandbox
 placeholders (``.claude/`` holding only ``.gitkeep``, ``.mcp.json`` equal to ``{}``, empty
-``CLAUDE.md`` and ``CLAUDE.local.md``), no ``hooks/`` or ``agents/`` directory, a ``plugin.json``
-without ``hooks``, ``mcpServers`` or ``commands``, and ``skills/<skill name>/SKILL.md``. A custom
-directory must also be owned by the user or root with nothing writable by group or others.
+``CLAUDE.md`` and ``CLAUDE.local.md``), no ``hooks``, ``agents`` or ``commands`` entry, a
+``plugin.json`` without ``hooks``, ``mcpServers`` or ``commands``, and
+``skills/<skill name>/SKILL.md``. A custom directory must also be owned by the user or root with
+nothing writable by group or others.
 Nothing is followed through a link. Each check returns a list of problems (empty means good).
 
 The hash walker's limits (500 files and 4 MiB in total) are checked here too; the launch checks
 them again.
 
-TODO(#37): the launch-time checks (the same ownership and mode rule for the bundled directory,
-the hash walker itself, the marker reference file) belong to the re-rank launch.
+The launch-time half lives here as well (issue #37): ``check_launch_dir`` applies the ownership
+rule and a not-world-writable rule to the bundled directory too, ``plugin_dir_hash`` is the hash
+walker (it enforces the limits on the bytes it reads), ``read_marker`` and ``effective_marker``
+give the marker. Each raises ``LaunchFailed``, which the re-rank runner reports as
+``launch_failed`` (TODO(#33)).
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
 from pathlib import Path
 
 from . import gateway, inputfile, render
+from .config_model import Rerank
 from .exitcodes import TqError
 
 # The bundled CLAUDE.md files hold this one sentence rather than nothing; it is accepted too.
+DEFAULT_SKILL = "ticket-queue:rank-tickets"
+MARKER_CAP = 256  # bytes of the marker reference file
+MARKER_GRAMMAR = re.compile(r"[A-Za-z0-9._-]{1,128}")  # the grammar of ``rerank.marker``
 PLACEHOLDER_TEXT = "Placeholder so a read-only plugin directory works in claude-session's sandbox."
 SKILL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 MAX_ENTRIES = 5000  # a hostile directory cannot make the walk run without bound
@@ -32,7 +41,7 @@ MAX_FILES = 500  # the hash walker's limits (interface.md, Slot contract)
 MAX_BYTES = 4 * 1024 * 1024
 SMALL_CAP = 64 * 1024
 FORBIDDEN_MANIFEST_KEYS = ("hooks", "mcpServers", "commands")
-FORBIDDEN_DIRS = ("hooks", "agents")
+FORBIDDEN_DIRS = ("hooks", "agents", "commands")
 
 
 def bundled_plugin_dir() -> Path:
@@ -66,7 +75,7 @@ def _read(path: Path) -> str | None:
         return None
 
 
-def _walk(root: Path, *, custom: bool) -> list[str]:
+def _walk(root: Path, *, custom: bool, world_only: bool = False) -> list[str]:
     """Links, special files, ownership, mode and the walker's limits over the tree, bounded."""
     problems: list[str] = []
     euid = os.geteuid()
@@ -87,7 +96,9 @@ def _walk(root: Path, *, custom: bool) -> list[str]:
         else:
             if custom and st.st_uid not in (euid, 0):
                 problems.append(f"{rel} is owned by another user")
-            if custom and st.st_mode & 0o022:
+            if custom and world_only and st.st_mode & 0o002:
+                problems.append(f"{rel} is writable by others")
+            elif custom and not world_only and st.st_mode & 0o022:
                 problems.append(f"{rel} is writable by group or others")
             if stat.S_ISREG(st.st_mode):
                 files += 1
@@ -179,8 +190,15 @@ def _check_skill(root: Path, skill: str) -> list[str]:
     return []
 
 
-def check_plugin_dir(path: Path, skill: str, *, custom: bool) -> list[str]:
-    """The problems of the plugin directory ``path`` for the skill ``skill``; none is a pass."""
+def check_plugin_dir(
+    path: Path, skill: str, *, custom: bool, world_only: bool = False
+) -> list[str]:
+    """The problems of the plugin directory ``path`` for the skill ``skill``; none is a pass.
+
+    ``custom`` adds the owner and mode rule (group or others may not write); with ``world_only``
+    the mode rule is relaxed to "not world-writable" (the bundled directory: an installed wheel
+    follows the installer's umask, so group-writable is normal there).
+    """
     st = _lstat(path)
     if st is None:
         return [f"the plugin directory {_shown(path)} does not exist"]
@@ -189,10 +207,10 @@ def check_plugin_dir(path: Path, skill: str, *, custom: bool) -> list[str]:
         return [f"the plugin directory {_shown(path)} is a symbolic link (refused)"]
     if not stat.S_ISDIR(st.st_mode):
         return [f"the plugin directory {_shown(path)} is not a directory"]
-    problems = _walk(path, custom=custom)
+    problems = _walk(path, custom=custom, world_only=world_only)
     for name in FORBIDDEN_DIRS:
         if _lstat(path / name) is not None:
-            problems.append(f"the plugin must not have a {name}/ directory")
+            problems.append(f"the plugin must have no {name} entry")
     problems += _check_dot_claude(path)
     problems += _check_mcp(path)
     problems += _check_instructions(path, "CLAUDE.md")
@@ -200,3 +218,194 @@ def check_plugin_dir(path: Path, skill: str, *, custom: bool) -> list[str]:
     problems += _check_manifest(path)
     problems += _check_skill(path, skill)
     return problems
+
+
+# --- launch time ---------------------------------------------------------------------------
+
+
+class LaunchFailed(Exception):
+    """A plugin, marker or walker problem found at launch; the run ends ``launch_failed``."""
+
+
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_FILE_FLAGS = (
+    os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NOCTTY", 0)
+)
+
+
+def read_marker(plugin_dir: Path, skill: str) -> str:
+    """The marker in ``skills/<name>/references/marker.md``, read without following any link.
+
+    A regular file of at most 256 bytes, strict UTF-8, one trailing newline stripped, and what is
+    left must fit the ``rerank.marker`` grammar (so an empty file fails). Errors never echo content.
+    """
+    name = skill_name(skill)
+    if not SKILL_NAME.fullmatch(name) or ".." in name:
+        raise LaunchFailed("the skill name of rerank.skill is not a plain name")
+    where = f"skills/{name}/references/marker.md"
+    fds: list[int] = []
+    try:
+        try:
+            fd = os.open(plugin_dir, _DIR_FLAGS)
+            fds.append(fd)
+            for part in ("skills", name, "references"):
+                fd = os.open(part, _DIR_FLAGS, dir_fd=fd)
+                fds.append(fd)
+            fd = os.open("marker.md", _FILE_FLAGS, dir_fd=fd)
+            fds.append(fd)
+        except (OSError, ValueError):
+            raise LaunchFailed(f"{where} is missing or is not reached without links") from None
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise LaunchFailed(f"{where} is not a regular file")
+        try:
+            data = os.read(fd, MARKER_CAP + 1)
+        except OSError:
+            raise LaunchFailed(f"{where} cannot be read") from None
+    finally:
+        for opened in fds:
+            os.close(opened)
+    if len(data) > MARKER_CAP:
+        raise LaunchFailed(f"{where} is larger than {MARKER_CAP} bytes")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise LaunchFailed(f"{where} is not UTF-8") from None
+    if text.endswith("\n"):
+        text = text[:-1]
+    if not MARKER_GRAMMAR.fullmatch(text):
+        raise LaunchFailed(
+            f"{where} does not hold one marker of 1 to 128 characters (A-Za-z0-9._-)"
+        )
+    return text
+
+
+def effective_marker(rerank: Rerank) -> str | None:
+    """The marker the output must carry, or ``None`` when the check is the run id only.
+
+    A ``marker`` given in the config (even ``null``) wins. Absent, it is the bundled reference
+    value when ``skill`` and ``plugin_dir`` are the defaults, else none. The loader tells absent
+    from null with ``model_fields_set``.
+    """
+    if "marker" in rerank.model_fields_set:
+        return rerank.marker
+    if rerank.skill == DEFAULT_SKILL and rerank.plugin_dir is None:
+        return read_marker(bundled_plugin_dir(), rerank.skill)
+    return None
+
+
+def check_launch_dir(rerank: Rerank) -> Path:
+    """The plugin directory of a run after the full structural, ownership and mode checks.
+
+    Unlike ``validate``, the bundled directory is held to the owner rule and a relaxed mode rule
+    (owned by the user or root, nothing world-writable; an installed wheel follows the installer's
+    umask, so group-writable is normal). A custom directory must have nothing writable by group
+    or others.
+    """
+    path = Path(rerank.plugin_dir) if rerank.plugin_dir is not None else bundled_plugin_dir()
+    problems = check_plugin_dir(
+        path, rerank.skill, custom=True, world_only=rerank.plugin_dir is None
+    )
+    if problems:
+        extra = f" (and {len(problems) - 1} more)" if len(problems) > 1 else ""
+        raise LaunchFailed(problems[0] + extra)
+    return path
+
+
+def _frame(name: bytes) -> bytes:
+    return len(name).to_bytes(8, "big") + name
+
+
+def plugin_dir_hash(path: Path) -> str:
+    """The sha256 over the sorted relative paths and bytes of the files under ``path``.
+
+    Every entry is opened without following links and must be a regular file or directory; at
+    most 500 files and 4 MiB of bytes in total are read, else ``LaunchFailed``. Names and contents
+    are length-prefixed, so no two trees share a digest by shifting a boundary.
+    """
+    fds: list[int] = []
+    files: list[tuple[bytes, bytes]] = []
+    entries = 0
+    total = 0
+    try:
+        try:
+            root = os.open(path, _DIR_FLAGS)
+        except (OSError, ValueError):
+            raise LaunchFailed(
+                f"the plugin directory {_shown(path)} is missing or a link or not a directory"
+            ) from None
+        fds.append(root)
+        todo: list[tuple[int, str]] = [(root, "")]
+        while todo:
+            dir_fd, prefix = todo.pop()
+            try:
+                names = sorted(os.listdir(dir_fd))
+            except OSError:
+                raise LaunchFailed(
+                    f"{_shown(prefix or 'the plugin directory')} cannot be listed"
+                ) from None
+            for name in names:
+                entries += 1
+                rel = prefix + name
+                if entries > MAX_ENTRIES:
+                    raise LaunchFailed(
+                        f"the plugin directory holds more than {MAX_ENTRIES} entries"
+                    )
+                try:
+                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except OSError:
+                    raise LaunchFailed(f"{_shown(rel)} cannot be read") from None
+                if stat.S_ISLNK(st.st_mode):
+                    raise LaunchFailed(f"{_shown(rel)} is a symbolic link (refused)")
+                if stat.S_ISDIR(st.st_mode):
+                    try:
+                        child = os.open(name, _DIR_FLAGS, dir_fd=dir_fd)
+                    except OSError:
+                        raise LaunchFailed(f"{_shown(rel)} cannot be opened") from None
+                    fds.append(child)
+                    todo.append((child, rel + "/"))
+                elif stat.S_ISREG(st.st_mode):
+                    if len(files) >= MAX_FILES:
+                        raise LaunchFailed(
+                            f"the plugin directory holds more than {MAX_FILES} files"
+                        )
+                    data = _read_walked(name, dir_fd, rel, MAX_BYTES - total)
+                    total += len(data)
+                    files.append((rel.encode("utf-8", "surrogateescape"), data))
+                else:
+                    raise LaunchFailed(f"{_shown(rel)} is not a regular file or directory")
+    finally:
+        for opened in fds:
+            os.close(opened)
+    digest = hashlib.sha256()
+    for rel_bytes, data in sorted(files):
+        digest.update(_frame(rel_bytes))
+        digest.update(_frame(data))
+    return digest.hexdigest()
+
+
+def _read_walked(name: str, dir_fd: int, rel: str, budget: int) -> bytes:
+    """One file's bytes from its own descriptor; more than ``budget`` bytes is a failure."""
+    try:
+        fd = os.open(name, _FILE_FLAGS, dir_fd=dir_fd)
+    except OSError:
+        raise LaunchFailed(f"{_shown(rel)} cannot be opened without following links") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise LaunchFailed(f"{_shown(rel)} is not a regular file")
+        chunks: list[bytes] = []
+        read = 0
+        while True:
+            try:
+                chunk = os.read(fd, 64 * 1024)
+            except OSError:
+                raise LaunchFailed(f"{_shown(rel)} cannot be read") from None
+            if not chunk:
+                return b"".join(chunks)
+            read += len(chunk)
+            if read > budget:
+                raise LaunchFailed(
+                    f"the plugin directory holds more than {MAX_BYTES // (1024 * 1024)} MiB"
+                )
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
