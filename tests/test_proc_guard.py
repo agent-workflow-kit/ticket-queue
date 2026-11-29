@@ -340,3 +340,10 @@ def test_reap_leaves_a_zombie_child_owned_by_an_earlier_fixture_waitable(
 def test_the_guard_never_signals_pid_one_or_itself() -> None:
     assert procguard._kill_exact(1, 0) is False
     assert procguard._kill_exact(os.getpid(), 0) is False
+
+
+def test_stat_parsing_survives_a_non_utf8_comm_with_spaces_and_parens() -> None:
+    fields = ["S", "10", "20", "30"] + ["0"] * 15 + ["777"]
+    raw = b"123 (a b) \xff(x) " + " ".join(fields).encode()
+    st = procguard._parse_stat(raw)
+    assert (st.state, st.ppid, st.pgrp, st.sid, st.start) == ("S", 10, 20, 30, 777)

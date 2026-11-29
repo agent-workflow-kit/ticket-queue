@@ -210,9 +210,15 @@ class Stat(NamedTuple):
 def _stat(pid: int) -> Stat | None:
     """The ``/proc/<pid>/stat`` fields we use (Linux), or ``None``."""
     try:
-        text = Path(f"/proc/{pid}/stat").read_text()
+        raw = Path(f"/proc/{pid}/stat").read_bytes()
     except OSError:
         return None
+    return _parse_stat(raw)
+
+
+def _parse_stat(raw: bytes) -> Stat:
+    """Parse one ``/proc/<pid>/stat`` line; comm may hold spaces, parentheses or non-UTF-8 bytes."""
+    text = raw.decode("utf-8", errors="replace")
     rest = text[text.rindex(")") + 2 :].split()
     return Stat(rest[0], int(rest[1]), int(rest[2]), int(rest[3]), int(rest[19]))
 
