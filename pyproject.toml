@@ -7,6 +7,9 @@ requires-python = ">=3.12"
 license = "MIT"
 dependencies = []
 
+[project.optional-dependencies]
+tui = ["textual>=0.80"]
+
 [project.scripts]
 ticket-queue = "ticket_queue.cli:main"
 
@@ -19,9 +22,10 @@ packages = ["src/ticket_queue"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "plugin" = "ticket_queue/plugin"
+"schemas" = "ticket_queue/schemas"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.6", "pyright>=1.1.380", "pymarkdownlnt>=0.9.41"]
+dev = ["pytest>=8", "ruff>=0.6", "pyright>=1.1.380", "pymarkdownlnt>=0.9.41", "jsonschema>=4"]
 
 [tool.ruff]
 line-length = 100
