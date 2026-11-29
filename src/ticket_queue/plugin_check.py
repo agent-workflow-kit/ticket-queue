@@ -7,8 +7,11 @@ without ``hooks``, ``mcpServers`` or ``commands``, and ``skills/<skill name>/SKI
 directory must also be owned by the user or root with nothing writable by group or others.
 Nothing is followed through a link. Each check returns a list of problems (empty means good).
 
+The hash walker's limits (500 files and 4 MiB in total) are checked here too; the launch checks
+them again.
+
 TODO(#37): the launch-time checks (the same ownership and mode rule for the bundled directory,
-the hash walker's file and size limits, the marker reference file) belong to the re-rank launch.
+the hash walker itself, the marker reference file) belong to the re-rank launch.
 """
 
 from __future__ import annotations
@@ -25,6 +28,8 @@ from .exitcodes import TqError
 PLACEHOLDER_TEXT = "Placeholder so a read-only plugin directory works in claude-session's sandbox."
 SKILL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 MAX_ENTRIES = 5000  # a hostile directory cannot make the walk run without bound
+MAX_FILES = 500  # the hash walker's limits (interface.md, Slot contract)
+MAX_BYTES = 4 * 1024 * 1024
 SMALL_CAP = 64 * 1024
 FORBIDDEN_MANIFEST_KEYS = ("hooks", "mcpServers", "commands")
 FORBIDDEN_DIRS = ("hooks", "agents")
@@ -50,7 +55,7 @@ def _shown(path: Path | str) -> str:
 def _lstat(path: Path) -> os.stat_result | None:
     try:
         return os.lstat(path)
-    except OSError:
+    except (OSError, ValueError):  # ValueError: an embedded NUL
         return None
 
 
@@ -62,17 +67,15 @@ def _read(path: Path) -> str | None:
 
 
 def _walk(root: Path, *, custom: bool) -> list[str]:
-    """Links, special files, ownership and mode over the whole tree, bounded."""
+    """Links, special files, ownership, mode and the walker's limits over the tree, bounded."""
     problems: list[str] = []
     euid = os.geteuid()
     todo = [root]
-    seen = 0
+    seen = 1
+    files = 0
+    total = 0
     while todo:
         entry = todo.pop()
-        seen += 1
-        if seen > MAX_ENTRIES:
-            problems.append(f"the plugin directory holds more than {MAX_ENTRIES} entries")
-            break
         rel = _shown(entry.relative_to(root)) if entry != root else "the plugin directory"
         st = _lstat(entry)
         if st is None:
@@ -86,11 +89,28 @@ def _walk(root: Path, *, custom: bool) -> list[str]:
                 problems.append(f"{rel} is owned by another user")
             if custom and st.st_mode & 0o022:
                 problems.append(f"{rel} is writable by group or others")
-            if stat.S_ISDIR(st.st_mode):
+            if stat.S_ISREG(st.st_mode):
+                files += 1
+                total += st.st_size
+            else:
+                names: list[str] = []
                 try:
-                    todo.extend(sorted(entry.iterdir(), reverse=True))
+                    with os.scandir(entry) as it:
+                        for found in it:
+                            seen += 1
+                            if seen > MAX_ENTRIES:
+                                break
+                            names.append(found.name)
                 except OSError:
                     problems.append(f"{rel} cannot be listed")
+                if seen > MAX_ENTRIES:
+                    problems.append(f"the plugin directory holds more than {MAX_ENTRIES} entries")
+                    break
+                todo.extend(entry / name for name in sorted(names, reverse=True))
+    if files > MAX_FILES:
+        problems.append(f"the plugin directory holds more than {MAX_FILES} files")
+    if total > MAX_BYTES:
+        problems.append(f"the plugin directory holds more than {MAX_BYTES // (1024 * 1024)} MiB")
     return problems
 
 
@@ -106,7 +126,14 @@ def _check_dot_claude(root: Path) -> list[str]:
     except OSError:
         return [".claude/ cannot be listed"]
     extra = [n for n in names if n != ".gitkeep"]
-    return [f".claude/ must hold nothing but .gitkeep (found {_shown(extra[0])})"] if extra else []
+    if extra:
+        return [f".claude/ must hold nothing but .gitkeep (found {_shown(extra[0])})"]
+    keep = _lstat(path / ".gitkeep")
+    if keep is None:
+        return [".claude/.gitkeep is missing"]
+    if not stat.S_ISREG(keep.st_mode) or keep.st_size != 0:
+        return [".claude/.gitkeep must be an empty regular file"]
+    return []
 
 
 def _check_mcp(root: Path) -> list[str]:
@@ -121,7 +148,7 @@ def _check_instructions(root: Path, name: str) -> list[str]:
     text = _read(root / name)
     if text is None:
         return [f"{name} is missing or not a plain file"]
-    if text.strip() not in ("", PLACEHOLDER_TEXT):
+    if text not in ("", PLACEHOLDER_TEXT, PLACEHOLDER_TEXT + "\n"):
         return [f"{name} must be empty (or the bundled placeholder sentence)"]
     return []
 

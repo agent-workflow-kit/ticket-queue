@@ -12,13 +12,15 @@ failed and, for a sibling, the exit code.
 
 TODO(#38): ``validate --probe`` (one real re-rank on the sample tickets; the ``probe`` object).
 TODO(#11): ``undelivered_events`` and the ``orphan_events`` warning come from the store.
-TODO(#21): ``whoami`` and ``fields check`` per configured site (they need the refresh's account
-reading); ``cron.env_file`` checks come with ``cron install`` (#31).
+TODO(#20): ``whoami`` and ``fields check`` per configured site (they need the whoami identity and
+account storage); ``cron.env_file`` checks come with ``cron install`` (#31).
 """
 
 from __future__ import annotations
 
+import os
 import re
+from decimal import Decimal, localcontext
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -69,7 +71,12 @@ def _plugin_check(cfg: Config) -> Check:
 
 def _profile_check(cfg: Config) -> tuple[Check, list[dict[str, str]]]:
     configured = cfg.rerank.permission_profile
-    path = Path(configured) if configured else bundled_plugin_dir() / "profiles" / "rank.yaml"
+    if configured is None:
+        path = bundled_plugin_dir() / "profiles" / "rank.yaml"
+    elif configured == "-":
+        path = Path(os.path.abspath(configured))  # a file named "-", never standard input
+    else:
+        path = Path(configured)
     try:
         profile = load_profile(path)
     except TqError as err:
@@ -153,6 +160,15 @@ def _claude_session_needed(cfg: Config) -> bool:
 # --- warnings ------------------------------------------------------------------------------
 
 
+def _exact(value: Fraction) -> str:
+    """The exact decimal of ``value`` (denominator 2^a*5^b); no exponent, no trailing zeros."""
+    with localcontext() as dctx:
+        dctx.prec = 400
+        number = Decimal(value.numerator) / Decimal(value.denominator)
+    text = format(number, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
 def _weights_warning(cfg: Config) -> list[dict[str, str]]:
     """``weights_differ``: the exact weight sums of the enabled boards are not all equal."""
     sums = {
@@ -162,7 +178,7 @@ def _weights_warning(cfg: Config) -> list[dict[str, str]]:
     }
     if len(set(sums.values())) <= 1:
         return []
-    shown = ", ".join(f"{name}={float(total):g}" for name, total in sums.items())
+    shown = ", ".join(f"{name}={_exact(total)}" for name, total in sums.items())
     return [_warning("weights_differ", f"the weight sums of the boards differ: {shown}")]
 
 

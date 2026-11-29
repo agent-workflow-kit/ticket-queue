@@ -184,7 +184,18 @@ def test_ticketctl_failure_exit_is_reported_without_child_output(
 
 
 @pytest.mark.parametrize(
-    "output", ["", "ticketctl\n", "ticketctl v1.2.3\n", "other 1.2.3\n", "ticketctl 1.2\n" * 1]
+    "output",
+    [
+        "",
+        "ticketctl\n",
+        "ticketctl v1.2.3\n",
+        "other 1.2.3\n",
+        "ticketctl 1.2\n" * 1,
+        "claude-session unknown\n",
+        "ticketctl 0+unknown\n",
+        "claude-session 0.37.0-rc1\n",
+        "claude-session 0.37.0.1\n",
+    ],
 )
 def test_unrecognized_version_output_fails_the_check(
     output: str, tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
@@ -195,6 +206,16 @@ def test_unrecognized_version_output_fails_the_check(
     assert code == 12
     assert checks(body)["ticketctl"]["ok"] is False
     assert body["ticketctl_version"] is None
+
+
+@pytest.mark.parametrize("version", ["0.100.0", "0.37.1"])
+def test_claude_session_above_the_floor_passes_by_integer_compare(
+    version: str, tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fakebin.scenario("claude-session", version=version)
+    config = write_config(tmp_path, ONE_BOARD + "rerank: {enabled: true}\n")
+    code, body = run_json(capsys, config, "validate")
+    assert code == 0 and body["claude_session_version"] == version
 
 
 def test_deadline_is_a_failed_check_not_a_crash(
@@ -240,6 +261,20 @@ def test_invalid_config_fails_validate_naming_the_key(
     assert fakebin.invocations() == []
 
 
+def test_a_64_character_board_name_with_a_goals_file_validates_against_the_schema(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    name = "a" * 64
+    (tmp_path / "goals.md").write_text("focus\n", encoding="utf-8")
+    config = write_config(
+        tmp_path, BOARD + f"boards:\n  {name}: {{source: {{query: q}}, goals_file: goals.md}}\n"
+    )
+    code, out, _ = run(capsys, config, "validate", "--json")
+    assert code == 0
+    validate_against("cli/validate.json", json.loads(out))
+    assert f"goals_file.{name}" in checks(json.loads(out))
+
+
 def test_unreadable_goals_file_fails_its_check(
     tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -280,6 +315,20 @@ def test_weights_differ_warns_when_enabled_boards_sums_differ(
     assert codes(body) == ["weights_differ"]
     assert "a=120" in body["warnings"][0]["message"]
     assert "b=121" in body["warnings"][0]["message"]
+
+
+def test_weights_differ_message_shows_distinct_exact_sums(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = write_config(
+        tmp_path,
+        BOARD + "boards:\n  a: {source: {query: q}, weights: {priority: 3}}\n"
+        "  b: {source: {query: q}, weights: {priority: 3.0000001}}\n",
+    )
+    _, body = run_json(capsys, config, "validate")
+    message = body["warnings"][0]["message"]
+    assert "a=83," in message and "b=83.0000001" in message
+    assert "e-" not in message and "e+" not in message
 
 
 def test_weights_differ_is_silent_for_equal_sums_even_with_different_weights(
@@ -410,6 +459,32 @@ def test_a_custom_plugin_dir_is_checked(
     assert code == 12
     plugin = checks(body)["plugin"]
     assert plugin["ok"] is False and ".mcp.json" in plugin["message"]
+
+
+def test_a_dash_permission_profile_is_a_file_not_stdin(
+    tmp_path: Path,
+    fakebin: FakeBins,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class NoStdin:
+        @property
+        def buffer(self) -> Any:
+            raise AssertionError("validate read standard input")
+
+    monkeypatch.setattr("sys.stdin", NoStdin())
+    monkeypatch.chdir(tmp_path)
+    config = write_config(tmp_path, ONE_BOARD + 'rerank: {permission_profile: "-"}\n')
+    code, body = run_json(capsys, config, "validate")
+    assert code == 12 and checks(body)["profile"]["ok"] is False
+
+
+def test_a_nul_in_plugin_dir_is_a_failed_check_not_a_crash(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = write_config(tmp_path, ONE_BOARD + 'rerank: {plugin_dir: "/tmp/a\\u0000b"}\n')
+    code, body = run_json(capsys, config, "validate")
+    assert code == 12 and checks(body)["plugin"]["ok"] is False
 
 
 def test_validate_probe_is_a_seam_owned_by_38(
