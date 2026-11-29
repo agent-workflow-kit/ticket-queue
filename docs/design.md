@@ -127,7 +127,7 @@ Still to verify (conservative defaults in place):
 | `manual.py` | pins, moves, skips |
 | `rerank/` | the input and output documents, validation, the custom-command runner, the bundled claude-session run, the process-group runner |
 | `hooks.py` | hook execution and outbox delivery |
-| `logs.py` | `log.jsonl` with rotation; `export` |
+| `logs.py` | `log.jsonl` with rotation (`log.keep` is capped at an effective 200 rotated files, `EFFECTIVE_KEEP_MAX`); `export`. The private state directory and `log.lock` (taken by every append, whatever lock the caller holds) are stand-ins until the store (#11) lands |
 | `cron.py` | the managed crontab block |
 | `render.py` | human output, sanitizing of untrusted text, display width, `</untrusted` neutralization (imports nothing from the package) |
 | `grammars.py` | the identifier and duration grammars as `fullmatch` checks, usable as argparse `type=` functions |

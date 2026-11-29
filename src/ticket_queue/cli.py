@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
-from . import __version__, cron, grammars, identity, render
+from . import __version__, cron, grammars, identity, logs, render
 from .config import Config, load_config, validate_config
 from .exitcodes import (
     EXIT_NO_CANDIDATE,
@@ -69,6 +69,10 @@ class Outcome:
     data: dict[str, Any] | None = None  # printed with --json
     text: str = ""  # printed without --json
     notes: list[str] = field(default_factory=list)  # non-error stderr lines (not with --quiet)
+    # Lines (newline included) written to stdout as they are produced, whatever --json and --quiet
+    # say: data, not a report. Only a command that prints JSON lines (export) sets it; text alone
+    # follows the one-object rule.
+    stream: Iterator[str] | None = None
 
     def __post_init__(self) -> None:
         if self.exit_code not in (EXIT_OK, 12, EXIT_NO_CANDIDATE):
@@ -270,7 +274,10 @@ def _args_cron(p: argparse.ArgumentParser) -> None:
 def _args_export(p: argparse.ArgumentParser) -> None:
     p.add_argument("--since", metavar="T", help="records since an instant")
     p.add_argument(
-        "--after-seq", type=_int_range(0, None, "--after-seq"), metavar="N", help="after a seq"
+        "--after-seq",
+        type=_int_range(0, logs.MAX_SEQ, "--after-seq"),
+        metavar="N",
+        help="after a seq",
     )
 
 
@@ -358,7 +365,18 @@ def _not_implemented(spec: CommandSpec) -> Handler:
     return handler
 
 
+def _export(ctx: Context) -> Outcome:
+    """``export``: JSON lines of the log (exempt from the one-object rule, so also with --json)."""
+    since = None if ctx.args.since is None else logs.parse_since(ctx.args.since)
+    log = logs.LogFile.from_config(ctx.cfg)
+    skipped: list[str] = []
+    lines = logs.export_lines(log, since=since, after_seq=ctx.args.after_seq, skipped=skipped)
+    notes = [f"skipped {name}: it is not a private regular file (mode 0600)" for name in skipped]
+    return Outcome(notes=notes, stream=lines)
+
+
 HANDLERS: dict[str, Handler] = {spec.key: _not_implemented(spec) for spec in SPECS}
+HANDLERS["export"] = _export
 
 
 def _cron_install(ctx: Context) -> Outcome:
@@ -618,11 +636,69 @@ def _outcome_writes(ctx: Context, outcome: Outcome) -> _Writes:
     if not (ctx.quiet and outcome.exit_code == EXIT_OK):
         if ctx.json and outcome.data is not None:
             writes.append(("out", _dumps(outcome.data)))
-        elif not ctx.json and outcome.text:
+        elif outcome.text and not ctx.json:
             writes.append(("out", outcome.text))  # a handler sanitizes ticket text (render.py)
     if not ctx.quiet:
         writes.extend(("err", f"{render.sanitize_line(note)}\n") for note in outcome.notes)
     return writes
+
+
+_FLUSH_BYTES = 64 * 1024
+
+
+def _close_stream(stream: Iterator[str] | None) -> None:
+    close = getattr(stream, "close", None)
+    if close is not None:
+        close()
+
+
+def _write_stream(stream: Iterator[str]) -> int:
+    """Write the lines of a streaming outcome to stdout as they come, flushing every 64 KiB.
+
+    A closed or broken stdout stops quietly (exit code unchanged); the iterator is always closed so
+    its files are released. An error while reading exits 1 as an internal error.
+    """
+    out = sys.stdout
+    pending: list[str] = []
+    size = 0
+    try:
+        for line in stream:
+            pending.append(line)
+            size += len(line)
+            if size >= _FLUSH_BYTES:
+                if not _write_ok(out, "".join(pending)):
+                    return EXIT_OK
+                pending, size = [], 0
+        _write_ok(out, "".join(pending))
+        return EXIT_OK
+    except Exception as exc:  # the files went bad after the first byte: say so, exit 1
+        _write_ok(out, "".join(pending))
+        _write(
+            sys.stderr, f"{PROG}: error: {safe_message(f'internal error ({type(exc).__name__})')}\n"
+        )
+        return 1
+    finally:
+        close = getattr(stream, "close", None)
+        if close is not None:
+            close()
+
+
+def _write_ok(stream: Any, text: str) -> bool:
+    """Like ``_write`` but says whether the stream is still usable."""
+    if stream is None or not text:
+        return stream is not None
+    try:
+        stream.write(text)
+        stream.flush()
+        return True
+    except UnicodeEncodeError:
+        _write(stream, text)
+        return True
+    except OSError:
+        _silence(stream)
+    except ValueError:
+        pass
+    return False
 
 
 def _internal(exc: BaseException, *, as_json: bool, verbose: bool) -> tuple[int, _Writes]:
@@ -644,8 +720,10 @@ def _call_handler(ctx: Context) -> Outcome:
     return outcome
 
 
-def _produce(argv: Sequence[str]) -> tuple[int, _Writes]:
-    """Run the command and build everything to print; nothing is written here."""
+def _produce(argv: Sequence[str]) -> tuple[int, _Writes, Iterator[str] | None]:
+    """Run the command and build everything to print; nothing is written here.
+
+    The third item is a streaming outcome's lines (export), already opened, written by ``_run``."""
     as_json, verbose = _wants_json(argv), _wants_verbose(argv)
     try:
         ctx = _context(argv)
@@ -653,21 +731,27 @@ def _produce(argv: Sequence[str]) -> tuple[int, _Writes]:
         if ctx.command == "release" and ctx.args.force:
             identity.require_human(ctx.actor)
         outcome = _call_handler(ctx)
-        return outcome.exit_code, _outcome_writes(ctx, outcome)
+        return outcome.exit_code, _outcome_writes(ctx, outcome), outcome.stream
     except TqError as err:
         try:
-            return err.exit_code, _error_writes(err, as_json=as_json)
+            return err.exit_code, _error_writes(err, as_json=as_json), None
         except Exception as exc:  # e.g. details that are not JSON
-            return _internal(exc, as_json=as_json, verbose=verbose)
+            return (*_internal(exc, as_json=as_json, verbose=verbose), None)
     except Exception as exc:  # the last resort: exit 1, no traceback unless --verbose
-        return _internal(exc, as_json=as_json, verbose=verbose)
+        return (*_internal(exc, as_json=as_json, verbose=verbose), None)
 
 
 def _run(argv: Sequence[str]) -> int:
     try:
-        code, writes = _produce(argv)
-        for name, text in writes:
-            _write(sys.stdout if name == "out" else sys.stderr, text)
+        code, writes, stream = _produce(argv)
+        try:
+            for name, text in writes:
+                _write(sys.stdout if name == "out" else sys.stderr, text)
+        except BaseException:
+            _close_stream(stream)
+            raise
+        if stream is not None:
+            return _write_stream(stream) or code
         return code
     except KeyboardInterrupt:  # only when the SIGINT handler could not be installed (a thread)
         _write(sys.stderr, f"{PROG}: interrupted\n")

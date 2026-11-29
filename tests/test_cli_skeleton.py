@@ -74,7 +74,7 @@ def test_registry_matches_the_interface_command_table() -> None:
     assert interface_commands() == set(cli.HANDLERS) == set(MINIMAL)
 
 
-@pytest.mark.parametrize("key", sorted(MINIMAL))
+@pytest.mark.parametrize("key", sorted(set(MINIMAL) - {"export"}))
 def test_unimplemented_command_exits_12_not_implemented(
     key: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
