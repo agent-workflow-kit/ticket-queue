@@ -59,6 +59,7 @@ def env(
 ) -> Env:
     e = Env(tmp_path, fake_crontab, _isolated_home)
     monkeypatch.setattr(cron, "SYSTEM_DIRS", e.sysdirs)
+    monkeypatch.setattr(cron, "_private_group", lambda gid: False)  # per-test opt in
     return e
 
 
@@ -108,8 +109,8 @@ def test_block_format_with_env_file_guards_both_lines() -> None:
     dirs = ["/opt", "/usr/local/bin", "/usr/bin", "/bin"]
     lines = cron.build_block("1h", "/opt/tq", dirs, "/h/e")
     guard = (
-        "{ [ -O '/h/e' ] && [ ! -L '/h/e' ] && . '/h/e'; } || "
-        "{ echo 'ticket-queue: env file guard failed' >&2; exit 1; } && "
+        "[ -O '/h/e' ] && [ ! -L '/h/e' ] || "
+        "{ echo 'ticket-queue: env file guard failed' >&2; exit 1; }; . '/h/e'; "
     )
     assert lines[2] == f"0 */1 * * * {guard}'/opt/tq' refresh --quiet"
     assert lines[3] == f"17 3 * * * {guard}'/opt/tq' prune --quiet"
@@ -136,6 +137,23 @@ def test_the_guard_is_loud_and_the_line_parses(tmp_path: Path) -> None:
     assert "env file guard failed" in failed.stderr and failed.stdout == ""
 
 
+@pytest.mark.parametrize("body", ["false\n", "[ -z x ] && true\n", "export X=1\n"])
+def test_a_failing_last_command_in_the_env_file_does_not_stop_the_run(
+    body: str, tmp_path: Path
+) -> None:
+    env_file = tmp_path / "env"
+    env_file.write_text(body)
+    env_file.chmod(0o600)
+    tq = tmp_path / "tq"
+    tq.write_text("#!/bin/sh\necho ran\n")
+    tq.chmod(0o755)
+    for index in (2, 3):
+        line = cron.build_block("1h", str(tq), [str(tmp_path)], str(env_file))[index]
+        command = line.split(" ", 5)[5]
+        done = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
+        assert (done.returncode, done.stdout, done.stderr) == (0, "ran\n", "")
+
+
 # --- install -----------------------------------------------------------------------------------
 
 
@@ -160,7 +178,7 @@ def test_install_into_no_crontab(env: Env, capsys: pytest.CaptureFixture[str]) -
 def test_install_runs_crontab_with_lc_all_c(env: Env, capsys: pytest.CaptureFixture[str]) -> None:
     install(capsys)
     assert {c["lc_all"] for c in env.fake.calls()} == {"C"}
-    assert [c["argv"] for c in env.fake.calls()] == [["-l"], ["-l"], ["-"]]
+    assert [c["argv"] for c in env.fake.calls()] == [["-l"], ["-l"], ["-l"], ["-"]]
 
 
 def test_install_keeps_the_previous_text_and_a_private_state_dir(
@@ -207,13 +225,14 @@ OTHERS: list[bytes] = [
 ]
 
 
-@pytest.mark.parametrize("before", OTHERS)
-@pytest.mark.parametrize("after", OTHERS)
+# A block cannot follow an unterminated line, so such a "before" is not a combination.
+PAIRS = [(b, a) for b in OTHERS if not b or b.endswith(b"\n") for a in OTHERS]
+
+
+@pytest.mark.parametrize(("before", "after"), PAIRS)
 def test_install_preserves_every_other_byte(
     before: bytes, after: bytes, env: Env, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    if before and not before.endswith(b"\n"):
-        pytest.skip("a block cannot follow an unterminated line")
     block = env.text("30m").encode()
     env.fake.set(before + block + after)
     code, body, _ = install(capsys, "--interval", "10m")
@@ -239,15 +258,36 @@ def test_install_replaces_a_block_without_a_trailing_newline_in_place(
     assert env.fake.get() == b"a\n" + env.text("10m").encode().rstrip(b"\n")
 
 
-def test_install_recognizes_a_block_with_trailing_blanks_and_crlf(
+def test_install_recognizes_a_crlf_block(env: Env, capsys: pytest.CaptureFixture[str]) -> None:
+    lines = env.block("30m")
+    crlf = "".join(x + "\r\n" for x in lines).encode()
+    env.fake.set(b"x\n" + crlf + b"y\n")
+    assert install(capsys, "--interval", "30m")[1]["changed"] is True  # rewritten, not duplicated
+    assert env.fake.get() == b"x\n" + env.text("30m").encode() + b"y\n"
+
+
+@pytest.mark.parametrize("blanks", [" ", "\t", " \t \r"])
+def test_a_marker_with_trailing_blanks_is_foreign_text(
+    blanks: str, env: Env, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lines = env.block("30m")
+    lines[0] += blanks
+    content = b"x\n" + "".join(x + "\n" for x in lines).encode()
+    env.fake.set(content)
+    code, body, _ = install(capsys, "--interval", "30m")
+    assert code == 12 and error(body)[1] == "unsafe_block"  # an end line without a start line
+    assert env.fake.get() == content
+
+
+def test_an_end_line_with_trailing_blanks_does_not_end_the_block(
     env: Env, capsys: pytest.CaptureFixture[str]
 ) -> None:
     lines = env.block("30m")
-    lines[0] += " \t"
-    lines[-1] += "\r"
-    env.fake.set(b"x\n" + "".join(x + "\n" for x in lines).encode() + b"y\n")
-    assert install(capsys, "--interval", "30m")[1]["changed"] is True  # rewritten, not duplicated
-    assert env.fake.get() == b"x\n" + env.text("30m").encode() + b"y\n"
+    lines[-1] += " "
+    tail = (lines[-1] + "\n").encode()
+    env.fake.set(b"x\n" + "".join(x + "\n" for x in lines[:-1]).encode() + tail)
+    assert uninstall(capsys)[1]["removed"] is True
+    assert env.fake.get() == b"x\n" + tail
 
 
 def test_install_replaces_an_unterminated_block_it_wrote(
@@ -704,7 +744,7 @@ def test_a_concurrent_edit_between_read_and_write_is_detected(
     env: Env, capsys: pytest.CaptureFixture[str]
 ) -> None:
     env.fake.set(b"one\n")
-    env.fake.scenario(race={"after_list": 1, "set_hex": b"two\n".hex()})
+    env.fake.scenario(race={"after_list": 2, "set_hex": b"two\n".hex()})
     code, body, _ = install(capsys)
     assert code == 12 and error(body) == ("unavailable", "contended")
     assert env.fake.get() == b"two\n" and env.fake.writes() == []
@@ -716,10 +756,11 @@ def test_a_held_lock_is_contended(
     monkeypatch.setattr(cron, "LOCK_WAIT", 0.2)
     env.state.mkdir(parents=True, mode=0o700)
     with open(env.state / "cron.lock", "w") as held:
+        os.fchmod(held.fileno(), 0o600)
         fcntl.flock(held, fcntl.LOCK_EX)
         code, body, _ = install(capsys)
     assert code == 12 and error(body) == ("unavailable", "contended")
-    assert env.fake.calls() == []
+    assert env.fake.writes() == []
 
 
 def test_quiet_prints_nothing(env: Env, capsys: pytest.CaptureFixture[str]) -> None:
@@ -757,6 +798,194 @@ def test_install_still_needs_a_valid_config(
 ) -> None:
     code, _, _ = install(capsys, "--config", str(broken_config(tmp_path)))
     assert code == 2 and env.fake.calls() == []
+
+
+# --- review round 1 ----------------------------------------------------------------------------
+
+
+def _argv0_tq(env: Env, monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    (env.fake.path / "ticket-queue").unlink()
+    monkeypatch.setenv("PATH", str(env.fake.path))
+    monkeypatch.setattr("sys.argv", [str(path), "cron", "install"])
+
+
+def test_a_ticket_queue_link_to_a_world_writable_file_is_refused(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = executable_stub(private_dir(tmp_path / "real"), "tq-real")
+    target.chmod(0o777)
+    link_dir = private_dir(tmp_path / "links")
+    (link_dir / "tq").symlink_to(target)
+    _argv0_tq(env, monkeypatch, link_dir / "tq")
+    code, body, _ = install(capsys)
+    assert code == 2 and error(body) == ("invalid_argument", "unsafe_path")
+    assert env.fake.writes() == []
+
+
+def test_a_ticket_queue_link_into_a_group_writable_directory_is_refused(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = executable_stub(private_dir(tmp_path / "real", 0o775), "tq-real")
+    link_dir = private_dir(tmp_path / "links")
+    (link_dir / "tq").symlink_to(target)
+    _argv0_tq(env, monkeypatch, link_dir / "tq")
+    code, body, _ = install(capsys)
+    assert code == 2 and error(body)[1] == "unsafe_path" and env.fake.writes() == []
+
+
+def test_a_ticket_queue_file_owned_by_someone_else_is_refused(
+    env: Env, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cron, "_euid", lambda: os.geteuid() + 1)
+    with pytest.raises(cron.TqError) as exc:
+        cron.check_binary(str(env.tq))
+    assert exc.value.reason == "unsafe_path"
+
+
+def _tool_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    directory = private_dir(tmp_path / "t775", 0o775)
+    executable_stub(directory, "claude-session")
+    monkeypatch.setenv("PATH", f"{directory}{os.pathsep}{os.environ['PATH']}")
+    return directory
+
+
+def test_a_group_writable_directory_of_a_private_group_passes(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _tool_dir(tmp_path, monkeypatch)
+    gid = directory.stat().st_gid
+    monkeypatch.setattr(cron, "_user_gid", lambda: gid)
+    monkeypatch.setattr(cron, "_private_group", lambda g: g == gid)
+    code, body, _ = install(capsys)
+    assert code == 0 and str(directory) in body["block"][1]
+
+
+def test_a_group_writable_directory_of_a_shared_group_is_refused(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _tool_dir(tmp_path, monkeypatch)
+    monkeypatch.setattr(cron, "_user_gid", lambda: directory.stat().st_gid)
+    monkeypatch.setattr(cron, "_private_group", lambda g: False)
+    code, body, _ = install(capsys)
+    assert code == 2 and error(body)[1] == "unsafe_path" and "chmod g-w" in body["error"]["message"]
+
+
+def test_a_group_writable_directory_of_another_group_is_refused(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _tool_dir(tmp_path, monkeypatch)
+    monkeypatch.setattr(cron, "_user_gid", lambda: directory.stat().st_gid + 1)
+    monkeypatch.setattr(cron, "_private_group", lambda g: True)
+    code, body, _ = install(capsys)
+    assert code == 2 and error(body)[1] == "unsafe_path" and env.fake.writes() == []
+
+
+def test_a_world_writable_directory_is_refused_even_for_a_private_group(
+    env: Env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = _tool_dir(tmp_path, monkeypatch)
+    directory.chmod(0o777)
+    monkeypatch.setattr(cron, "_user_gid", lambda: directory.stat().st_gid)
+    monkeypatch.setattr(cron, "_private_group", lambda g: True)
+    code, body, _ = install(capsys)
+    assert code == 2 and error(body)[1] == "unsafe_path"
+
+
+def test_private_group_needs_no_members_and_no_other_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Group:
+        def __init__(self, members: list[str]) -> None:
+            self.gr_mem = members
+
+    class Passwd:
+        def __init__(self, uid: int, gid: int) -> None:
+            self.pw_uid, self.pw_gid = uid, gid
+
+    monkeypatch.setattr(cron, "_euid", lambda: 1000)
+    users = [Passwd(1000, 1000), Passwd(1001, 1001)]
+    monkeypatch.setattr(cron.pwd, "getpwall", lambda: users)
+    monkeypatch.setattr(cron.grp, "getgrgid", lambda g: Group([]))
+    assert cron._real_private_group(1000) is True
+    users.append(Passwd(1002, 1000))  # someone else has it as a primary group
+    assert cron._real_private_group(1000) is False
+    users.pop()
+    monkeypatch.setattr(cron.grp, "getgrgid", lambda g: Group(["other"]))  # a supplementary member
+    assert cron._real_private_group(1000) is False
+
+
+def _state_dir_cases(env: Env, tmp_path: Path, kind: str) -> None:
+    env.state.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "symlink":
+        elsewhere = private_dir(tmp_path / "elsewhere", 0o700)
+        env.state.symlink_to(elsewhere)
+    elif kind == "0755":
+        private_dir(env.state, 0o755)
+    elif kind == "file":
+        env.state.write_text("not a directory")
+    else:
+        private_dir(env.state, 0o700)
+        (env.state / "cron.lock").write_text("")
+        (env.state / "cron.lock").chmod(0o644)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "0755", "file", "lock0644"])
+def test_an_unsafe_state_directory_is_refused_before_any_write(
+    kind: str, env: Env, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _state_dir_cases(env, tmp_path, kind)
+    code, body, _ = install(capsys)
+    assert code == 2 and error(body) == ("invalid_argument", "unsafe_path"), kind
+    assert env.fake.writes() == []
+    code, body, _ = uninstall(capsys)  # no block: nothing to change, so the directory is not used
+    assert code == 0 and body["removed"] is False
+
+
+def test_a_planted_tmp_link_is_not_written_through(
+    env: Env, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    private_dir(env.state, 0o700)
+    victim = tmp_path / "victim"
+    victim.write_text("precious")
+    (env.state / "crontab.previous.tmp").symlink_to(victim)
+    env.fake.set(b"keep\n")
+    assert install(capsys)[0] == 0
+    assert victim.read_text() == "precious"
+    assert (env.state / "crontab.previous").read_bytes() == b"keep\n"
+    assert not (env.state / "crontab.previous.tmp").exists()
+
+
+def test_an_empty_old_crontab_does_not_overwrite_the_previous_copy(
+    env: Env, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env.fake.set(b"valuable\n")
+    install(capsys, "--interval", "30m")
+    uninstall(capsys)  # leaves "valuable"; previous holds the text with the block
+    env.fake.set(b"")
+    kept = (env.state / "crontab.previous").read_bytes()
+    assert install(capsys)[0] == 0
+    assert (env.state / "crontab.previous").read_bytes() == kept
+
+
+def test_a_no_op_never_touches_the_state_directory(
+    env: Env, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env.fake.set(env.text().encode())
+    code, body, _ = install(capsys)
+    assert code == 0 and body["changed"] is False
+    env.fake.set(b"plain\n")
+    assert uninstall(capsys)[1]["removed"] is False
+    assert not env.state.exists() and not env.state.parent.joinpath("ticket-queue").exists()
+    assert env.fake.writes() == []
+
+
+def test_a_change_made_by_another_program_before_the_lock_is_planned_afresh(
+    env: Env, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env.fake.set(b"one\n")
+    env.fake.scenario(race={"after_list": 1, "set_hex": b"two\n".hex()})
+    code, _, _ = install(capsys)
+    assert code == 0
+    assert env.fake.get() == b"two\n" + env.text().encode()
+    assert (env.state / "crontab.previous").read_bytes() == b"two\n"
 
 
 # --- the real crontab is out of reach ----------------------------------------------------------

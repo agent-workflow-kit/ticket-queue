@@ -75,15 +75,13 @@ def test_registry_matches_the_interface_command_table() -> None:
 
 
 # Commands whose owner issue has landed (their handlers have their own tests).
-IMPLEMENTED = {"boards", "validate", "export"}
+IMPLEMENTED = {"boards", "validate", "export", "cron install", "cron uninstall"}
 
 
 @pytest.mark.parametrize("key", sorted(set(MINIMAL) - IMPLEMENTED))
 def test_unimplemented_command_exits_12_not_implemented(
     key: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    if not cli.HANDLERS[key].__qualname__.startswith("_not_implemented"):
-        pytest.skip("implemented by its own issue")
     code, out, err = run_main([*MINIMAL[key], "--json"], capsys)
     assert code == 12
     body = json.loads(out)

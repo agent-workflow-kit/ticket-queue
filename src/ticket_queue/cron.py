@@ -12,19 +12,22 @@ Safety rules, in one place:
 - A block is replaced or removed only when every line in it is one this tool writes. A duplicate or
   unbalanced marker, or a foreign line inside a block, refuses (exit 12, ``unsafe_block``) and
   changes nothing.
-- The read-modify-write runs under ``cron.lock`` in the state directory, rereads the crontab right
-  before writing and refuses (exit 12, ``unavailable``, ``contended``) when it changed; the text it
-  replaces is kept in ``crontab.previous``. ``crontab`` has no compare-and-set, so an edit made by
-  another program in the instant between that reread and the write is still lost (the previous text
-  is then in ``crontab.previous``).
-- ``--dry-run`` reads the crontab and writes nothing anywhere (not even the state directory).
+- The crontab is read and planned without a lock. Only when the text would change does the command
+  take ``cron.lock`` in the (verified, private) state directory, read and plan again, keep the text
+  it replaces in ``crontab.previous`` and, right before writing, read once more and refuse (exit 12,
+  ``unavailable``, ``contended``) when it changed. ``crontab`` has no compare-and-set, so an edit
+  made by another program in the instant between that last read and the write is still lost (the
+  previous text is then in ``crontab.previous``).
+- A command that changes nothing, and ``--dry-run``, never touch the state directory.
 - Every process runs through ``gateway.crontab``; tests put a fake ``crontab`` on ``PATH``.
 """
 
 from __future__ import annotations
 
 import fcntl
+import grp
 import os
+import pwd
 import re
 import shutil
 import stat
@@ -33,9 +36,8 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
 
-from . import gateway
+from . import gateway, logs, statedir
 from .exitcodes import TqError
 
 DEFAULT_INTERVAL = "15m"
@@ -50,6 +52,8 @@ _SAFE = re.compile(r"[A-Za-z0-9_@+=:,./-]+")
 _BLANKS = " \t\r\n"
 _PRUNE_SCHEDULE = "17 3 * * *"
 _GUARD_FAILED = "{ echo 'ticket-queue: env file guard failed' >&2; exit 1; }"
+LOCK_NAME = "cron.lock"
+PREVIOUS_NAME = "crontab.previous"
 
 
 def _euid() -> int:
@@ -89,8 +93,10 @@ def path_entries(tool_dirs: Sequence[str], system_dirs: Sequence[str]) -> list[s
 def _guard(env_file: str | None) -> str:
     if env_file is None:
         return ""
+    # Only the ownership and link check can fail the guard; the status of the sourced file is
+    # ignored, so an env file whose last command is false does not stop the run.
     q = f"'{env_file}'"
-    return f"{{ [ -O {q} ] && [ ! -L {q} ] && . {q}; }} || {_GUARD_FAILED} && "
+    return f"[ -O {q} ] && [ ! -L {q} ] || {_GUARD_FAILED}; . {q}; "
 
 
 def build_block(
@@ -121,13 +127,13 @@ def _own_line(line: str) -> bool:
         )
     guard = (
         "(?:"
-        + re.escape("{ [ -O '")
+        + re.escape("[ -O '")
         + p
         + re.escape("' ] && [ ! -L '")
         + p
-        + re.escape("' ] && . '")
+        + re.escape(f"' ] || {_GUARD_FAILED}; . '")
         + p
-        + re.escape(f"'; }} || {_GUARD_FAILED} && ")
+        + re.escape("'; ")
         + ")?"
     )
     sched = r"(?:\*/[0-9]{1,2} \* \* \* \*|0 \*/[0-9]{1,2} \* \* \*|0 0 \* \* \*)"
@@ -146,12 +152,18 @@ def split_lines(text: str) -> list[str]:
     return re.findall(r"[^\n]*\n|[^\n]+", text)
 
 
+def _marker_text(line: str) -> str:
+    """The line without its ``\\n`` and one ``\\r`` (CRLF); any other trailing byte stays."""
+    text = line[:-1] if line.endswith("\n") else line
+    return text[:-1] if text.endswith("\r") else text
+
+
 def _is_start(line: str) -> bool:
-    return _START.fullmatch(line.rstrip(_BLANKS)) is not None
+    return _START.fullmatch(_marker_text(line)) is not None
 
 
 def _is_end(line: str) -> bool:
-    return line.rstrip(_BLANKS) == END_LINE
+    return _marker_text(line) == END_LINE
 
 
 def _unsafe_block(why: str) -> TqError:
@@ -228,17 +240,43 @@ def _check_chars(path: str, what: str) -> None:
         )
 
 
+def _user_gid() -> int:
+    """The primary group of the user running the command."""
+    return pwd.getpwuid(_euid()).pw_gid
+
+
+def _real_private_group(gid: int) -> bool:
+    """Whether ``gid`` has no member but its owner (no listed member, no other primary user)."""
+    try:
+        if grp.getgrgid(gid).gr_mem:
+            return False
+    except KeyError:
+        return False
+    return not any(p.pw_gid == gid and p.pw_uid != _euid() for p in pwd.getpwall())
+
+
+_private_group = _real_private_group
+
+
+def _group_alone(st: os.stat_result) -> bool:
+    """A group only its owner belongs to: root's own, or the user's private primary group."""
+    if st.st_uid == 0 and st.st_gid == 0:
+        return True
+    return st.st_uid == _euid() and st.st_gid == _user_gid() and _private_group(st.st_gid)
+
+
 def _check_dir(directory: str, what: str) -> None:
-    """Absolute, owned by root or the user, not writable by others (group: only root's own)."""
+    """Absolute, owned by root or the user, not writable by others or by a shared group."""
     if not os.path.isabs(directory):
         raise _unsafe(f"{what} is not an absolute directory")
     st = os.stat(directory)
     if st.st_uid not in (0, _euid()):
         raise _unsafe(f"{what} is owned by neither root nor you")
     mode = st.st_mode
-    group_ok = st.st_uid == 0 and st.st_gid == 0  # a group only root belongs to
-    if mode & stat.S_IWOTH or (mode & stat.S_IWGRP and not group_ok):
-        raise _unsafe(f"{what} is writable by group or others")
+    if mode & stat.S_IWOTH:
+        raise _unsafe(f"{what} is writable by others; run chmod o-w {directory}")
+    if mode & stat.S_IWGRP and not _group_alone(st):
+        raise _unsafe(f"{what} is writable by a group others can use; run chmod g-w {directory}")
 
 
 def check_env_file(path: str) -> None:
@@ -271,7 +309,19 @@ def _ticket_queue_path() -> str:
             "cannot find an executable ticket-queue to run from cron: put it on PATH",
         )
     _check_chars(path, "the ticket-queue path")
+    check_binary(path)
     return path
+
+
+def check_binary(path: str) -> None:
+    """The file the cron line runs, links followed: root's or yours, writable by no one else."""
+    real = os.path.realpath(path)
+    st = os.stat(real)
+    if st.st_uid not in (0, _euid()):
+        raise _unsafe("the ticket-queue file is owned by neither root nor you")
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise _unsafe("the ticket-queue file is writable by group or others; run chmod go-w on it")
+    _check_dir(os.path.dirname(real), f"the directory of {os.path.basename(real)}")
 
 
 def _plan_block(interval: str, env_file: str | None) -> list[str]:
@@ -321,67 +371,80 @@ def _write(text: str) -> None:
         )
 
 
-def state_dir() -> Path:
-    """``$XDG_STATE_HOME/ticket-queue``, else ``~/.local/state/ticket-queue``."""
-    xdg = os.environ.get("XDG_STATE_HOME", "")
-    base = Path(xdg) if xdg and os.path.isabs(xdg) else Path.home() / ".local" / "state"
-    return base / "ticket-queue"
-
-
 @contextmanager
-def _locked(state: Path) -> Iterator[None]:
-    state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(state / "cron.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+def _locked() -> Iterator[int]:
+    """Hold ``cron.lock`` in the verified private state directory; yields its descriptor."""
+    dir_fd = logs._open_directory(  # pyright: ignore[reportPrivateUsage]
+        statedir.state_directory(), create=True, what="the state directory"
+    )
+    assert dir_fd is not None
     try:
-        deadline = time.monotonic() + LOCK_WAIT
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise TqError(
-                        "unavailable",
-                        "another ticket-queue cron command is changing the crontab",
-                        reason="contended",
-                    ) from None
-                time.sleep(0.05)
-        yield
+        fd = logs._open_file(  # pyright: ignore[reportPrivateUsage]
+            dir_fd, LOCK_NAME, os.O_RDWR, create=True
+        )
+        assert fd is not None
+        try:
+            deadline = time.monotonic() + LOCK_WAIT
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TqError(
+                            "unavailable",
+                            "another ticket-queue cron command is changing the crontab",
+                            reason="contended",
+                        ) from None
+                    time.sleep(0.05)
+            yield dir_fd
+        finally:
+            os.close(fd)  # closing releases the lock
     finally:
-        os.close(fd)  # closing releases the lock
+        os.close(dir_fd)
 
 
-def _save_previous(state: Path, text: str) -> None:
-    tmp, final = state / "crontab.previous.tmp", state / "crontab.previous"
+def _save_previous(dir_fd: int, text: str) -> None:
+    """Keep the text about to be replaced; an empty crontab is nothing worth keeping."""
+    if text == "":
+        return
+    tmp = PREVIOUS_NAME + ".tmp"
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        try:
+            os.unlink(tmp, dir_fd=dir_fd)  # a stale file from a crash; never written through
+        except FileNotFoundError:
+            pass
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        fd = os.open(tmp, flags, 0o600, dir_fd=dir_fd)
         with os.fdopen(fd, "wb") as fh:
+            os.fchmod(fh.fileno(), 0o600)
             fh.write(text.encode("utf-8", errors="surrogateescape"))
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, final)
+        os.replace(tmp, PREVIOUS_NAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except OSError as exc:
         raise TqError("internal", f"cannot keep the previous crontab: {exc.strerror}") from None
 
 
 def _transaction(plan: Callable[[str], str], *, dry_run: bool) -> tuple[str, str]:
     """Read, plan, and (unless a dry run or no change) write. Returns ``(old, new)``."""
-    if dry_run:
-        old = _read()
-        return old, plan(old)
-    state = state_dir()
-    with _locked(state):
-        old = _read()
+    old = _read()
+    new = plan(old)
+    if dry_run or new == old:
+        return old, new
+    with _locked() as dir_fd:
+        old = _read()  # another program may have written since the first read: plan again
         new = plan(old)
-        if new != old:
-            if _read() != old:  # an editor got in between; crontab has no compare-and-set
-                raise TqError(
-                    "unavailable",
-                    "the crontab changed while ticket-queue was editing it; run the command again",
-                    reason="contended",
-                )
-            _save_previous(state, old)
-            _write(new)
+        if new == old:
+            return old, new
+        _save_previous(dir_fd, old)
+        if _read() != old:  # an editor got in between; crontab has no compare-and-set
+            raise TqError(
+                "unavailable",
+                "the crontab changed while ticket-queue was editing it; run the command again",
+                reason="contended",
+            )
+        _write(new)
     return old, new
 
 
