@@ -129,7 +129,9 @@ Still to verify (conservative defaults in place):
 | `hooks.py` | hook execution and outbox delivery |
 | `logs.py` | `log.jsonl` with rotation; `export` |
 | `cron.py` | the managed crontab block |
-| `render.py` | human output, sanitizing of untrusted text |
+| `render.py` | human output, sanitizing of untrusted text, display width, `</untrusted` neutralization (imports nothing from the package) |
+| `grammars.py` | the identifier and duration grammars as `fullmatch` checks, usable as argparse `type=` functions |
+| `inputfile.py` | the reader for user-supplied files and stdin (trust boundary) |
 | `tui/` | the Textual interface (optional extra) |
 | `plugin/` | the bundled plugin: skill, references, profile, placeholders |
 
