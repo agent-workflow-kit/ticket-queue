@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
-from . import __version__, identity
+from . import __version__, identity, render
 from .exitcodes import (
     EXIT_NO_CANDIDATE,
     EXIT_OK,
@@ -31,7 +31,6 @@ from .exitcodes import (
     EXIT_SIGTERM,
     TqError,
     envelope,
-    mark_unsafe,
     safe_message,
 )
 
@@ -557,12 +556,11 @@ def _dumps(data: Any) -> str:
 
 
 def _marked_lines(text: str) -> str:
-    """``mark_unsafe`` per line, so the newlines of a multi-line text survive."""
-    return "\n".join(mark_unsafe(line) for line in text.split("\n"))
+    """The shared sanitizer for multi-line text: the newlines survive, the rest is marked."""
+    return render.sanitize_text(text)
 
 
 def _error_writes(err: TqError, *, as_json: bool) -> _Writes:
-    # TODO(#7): the stderr line goes through the shared sanitizer.
     writes: _Writes = [("err", f"{PROG}: error: {safe_message(err.message)}\n")]
     if as_json:
         writes.append(("out", _dumps(envelope(err))))
@@ -578,7 +576,7 @@ def _outcome_writes(ctx: Context, outcome: Outcome) -> _Writes:
         elif not ctx.json and outcome.text:
             writes.append(("out", outcome.text))  # TODO(#7): text carrying ticket text is sanitized
     if not ctx.quiet:
-        writes.extend(("err", f"{mark_unsafe(note)}\n") for note in outcome.notes)
+        writes.extend(("err", f"{render.sanitize_line(note)}\n") for note in outcome.notes)
     return writes
 
 

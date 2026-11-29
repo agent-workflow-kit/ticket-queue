@@ -9,8 +9,9 @@ are not used in 0.x. 130 and 143 are the signal exits.
 
 from __future__ import annotations
 
-import unicodedata
 from typing import Any, Literal
+
+from . import render
 
 ErrorCode = Literal[
     "internal",
@@ -115,27 +116,9 @@ class TqError(Exception):
         return ERROR_EXIT[self.code]
 
 
-_UNSAFE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
-
-
-def mark_unsafe(text: str) -> str:
-    """Replace control, format, surrogate, private, unassigned and odd space characters.
-
-    Each becomes a ``<U+XXXX>`` marker, so text that is not the tool's own never reaches a terminal
-    raw. TODO(#7): replace this local stand-in with the shared sanitizer.
-    """
-    out: list[str] = []
-    for ch in text:
-        if unicodedata.category(ch) in _UNSAFE_CATEGORIES or (ch.isspace() and ch != " "):
-            out.append(f"<U+{ord(ch):04X}>")
-        else:
-            out.append(ch)
-    return "".join(out)
-
-
 def safe_message(message: str) -> str:
-    """The message as printed: marked, then cut to the schema's maximum length."""
-    return mark_unsafe(message[: MESSAGE_MAX * 2])[:MESSAGE_MAX]
+    """The message as printed: one line, unsafe characters marked, cut to the schema's maximum."""
+    return render.sanitize_line(message, max_chars=MESSAGE_MAX)
 
 
 def envelope(err: TqError) -> dict[str, Any]:
