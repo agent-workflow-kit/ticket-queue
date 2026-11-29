@@ -161,9 +161,16 @@ class ArgError(Exception):
     pass
 
 
+def unquote_choices(message):
+    """Newer CPython patch releases quote each name in "(choose from ...)"; the real tool's
+    recorded text does not, so print the older form on every interpreter."""
+    head, sep, tail = message.partition(" (choose from ")
+    return head + sep + tail.replace("'", "") if sep else message
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message):
-        raise ArgError(message)
+        raise ArgError(unquote_choices(message))
 
 
 def pattern_arg(regex, what):

@@ -162,9 +162,16 @@ def refused(message, reason):
     return Fail(20, {"code": "refused", "message": message, "reason": reason})
 
 
+def unquote_choices(message):
+    """Newer CPython patch releases quote each name in "(choose from ...)"; the real tool's
+    recorded text does not, so print the older form on every interpreter."""
+    head, sep, tail = message.partition(" (choose from ")
+    return head + sep + tail.replace("'", "") if sep else message
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message):
-        raise usage(message)
+        raise usage(unquote_choices(message))
 
 
 def global_flags(version):
