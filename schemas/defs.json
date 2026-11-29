@@ -434,7 +434,7 @@
         "rerank_disabled",
         "not_in_pool"
       ],
-      "description": "Exit 2: bad_query, unknown_field, order_by_not_allowed, invalid_config, site_required, claim_required, human_only, too_expensive, invalid_interval, unsafe_path, too_many_labels, result_file_exists. Exit 12: contended, output_too_large, deadline (a ticketctl child killed after 300 seconds), unsafe_block (cron uninstall of a block with other lines inside). Exit 20: claimed, done, gone, skipped, hidden, holder_mismatch, not_held, rerank_disabled, not_in_pool."
+      "description": "Exit 2: bad_query, unknown_field, order_by_not_allowed, invalid_config, site_required, claim_required, human_only, too_expensive, invalid_interval, unsafe_path, too_many_labels, result_file_exists. Exit 12: contended, output_too_large, deadline (a ticketctl child killed after 300 seconds), unsafe_block (cron install or uninstall of a block with other lines inside, or with a duplicate or unbalanced marker). Exit 20: claimed, done, gone, skipped, hidden, holder_mismatch, not_held, rerank_disabled, not_in_pool."
     },
     "lower_error": {
       "type": "object",

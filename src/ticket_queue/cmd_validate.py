@@ -5,15 +5,16 @@ warning never fails it), exit 12 with the normal output when a check fails; an i
 never reaches this module (the loader exits 2 naming the key). No check makes a model call.
 
 The checks, in order: ``config``, ``plugin`` and ``profile`` (always: the bundled files or the
-custom ones), ``goals_file.<board>`` for each board with a ``goals_file``, ``ticketctl`` and
-``claude-session`` (the latter ``not needed`` unless the global ``rerank.enabled`` is true and
-``rerank.command`` is null). Child output is never echoed (it is untrusted); a check says what
+custom ones), ``goals_file.<board>`` for each board with a ``goals_file``, ``cron.env_file`` (only
+when the key is set: the rules of ``cron install``), ``ticketctl`` and ``claude-session`` (the
+latter ``not needed`` unless the global ``rerank.enabled`` is true and ``rerank.command`` is null).
+Child output is never echoed (it is untrusted); a check says what
 failed and, for a sibling, the exit code.
 
 TODO(#38): ``validate --probe`` (one real re-rank on the sample tickets; the ``probe`` object).
 TODO(#11): ``undelivered_events`` and the ``orphan_events`` warning come from the store.
 TODO(#20): ``whoami`` and ``fields check`` per configured site (they need the whoami identity and
-account storage); ``cron.env_file`` checks come with ``cron install`` (#31).
+account storage).
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from . import gateway, inputfile, render
+from . import cron, gateway, inputfile, render
 from .cli import Context, Outcome
 from .config import Config
 from .exitcodes import TqError
@@ -110,6 +111,16 @@ def _goals_checks(cfg: Config) -> list[Check]:
         else:
             checks.append(_check(f"goals_file.{name}", True))
     return checks
+
+
+def _cron_checks(cfg: Config) -> list[Check]:
+    if cfg.cron.env_file is None:
+        return []
+    try:
+        cron.check_env_file(cfg.cron.env_file)
+    except TqError as err:
+        return [_check("cron.env_file", False, err.message)]
+    return [_check("cron.env_file", True)]
 
 
 # --- sibling tools -------------------------------------------------------------------------
@@ -235,6 +246,7 @@ def validate(ctx: Context) -> Outcome:
     profile_check, profile_warnings = _profile_check(cfg)
     checks.append(profile_check)
     checks += _goals_checks(cfg)
+    checks += _cron_checks(cfg)
     tc_check, tc_version = _sibling("ticketctl", _call("ticketctl", cfg))
     checks.append(tc_check)
     cs_version: str | None = None
