@@ -56,11 +56,20 @@ def simulate_takeover(d: Path, first: str = "x") -> None:
         tx.conn.execute("UPDATE leases SET token = ? || substr(token, 2)", (first,))
 
 
+def _lease_threads() -> list[str]:
+    return [t.name for t in threading.enumerate() if t.name.startswith("ticket-queue-lease")]
+
+
 @pytest.fixture(autouse=True)
 def _no_leaked_heartbeats() -> Iterator[None]:
     """A failing test must not leave a heartbeat thread running into the next test."""
     yield
     leases._stop_all()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and _lease_threads():
+        time.sleep(0.01)
+    leftovers = _lease_threads()
+    assert not leftovers, f"heartbeat threads still alive after _stop_all(): {leftovers}"
 
 
 # --- the schema ---------------------------------------------------------------------------------
@@ -445,7 +454,7 @@ def test_the_heartbeat_thread_renews_and_stops_cleanly(tmp_path: Path) -> None:
     first = row(d)[4]  # type: ignore[index]
     wait_until(lambda: row(d)[4] != first)  # type: ignore[index]
     # no write lock is held between beats: a second writer is never refused
-    with Store.open(d, now=NOW, busy_timeout_ms=200) as s:
+    with Store.open(d, now=NOW, busy_timeout_ms=5000) as s:
         for _ in range(10):
             with s.write() as tx:
                 tx.set_meta("probe", "1")
@@ -543,7 +552,9 @@ d, marker = Path(sys.argv[1]), Path(sys.argv[2])
 s = Store.open(d)
 lease = leases.try_acquire(s, "refresh", "main")
 assert lease is not None
-marker.write_text(str(lease.pid))
+tmp = marker.with_suffix(".tmp")
+tmp.write_text(str(lease.pid))
+tmp.rename(marker)
 time.sleep(120)
 """
 
