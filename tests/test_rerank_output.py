@@ -131,11 +131,9 @@ def test_a_huge_unterminated_nesting_is_cheap_and_rejected() -> None:
 
 
 def test_brackets_in_strings_and_escaped_quotes_do_not_count() -> None:
-    reason = "[" * 200 + '\\"' + "{" * 200
     d = doc(ranking=[{"key": "AB-1", "reason": "x"}], excluded=[])
     d["ranking"][0]["reason"] = "[" * 200 + '"' + "{" * 200
     raw_bytes = json.dumps(d).encode()
-    assert reason  # silence the unused name; the escape form is in raw_bytes
     parse(raw_bytes, keys=["AB-1"])
 
 
@@ -447,9 +445,16 @@ def test_the_marker_must_equal_the_effective_marker() -> None:
     assert out.skill_marker == "mk-1.2_x"
 
 
-@pytest.mark.parametrize("value", ["other", "MK", "mk-1.2_x ", "mk-1.2_x\n", "", "mk‑x"])
+@pytest.mark.parametrize("value", ["other", "MK", "mk-1.2_y", "mk"])
 def test_a_wrong_marker_is_marker_mismatch(value: str) -> None:
     fails(raw(doc(skill_marker=value)), "marker_mismatch", marker="mk-1.2_x")
+
+
+@pytest.mark.parametrize("value", ["", "a b", "mk-1.2_x ", "mk-1.2_x\n", "mk‑x", "x" * 129, "ü"])
+def test_a_marker_the_schema_pattern_rejects_is_output_invalid_even_when_expected(
+    value: str,
+) -> None:
+    fails(raw(doc(skill_marker=value)), "output_invalid", marker=value)
 
 
 def test_a_missing_marker_is_marker_mismatch_when_one_is_required() -> None:
@@ -473,7 +478,7 @@ def test_the_marker_is_checked_after_the_keys() -> None:
 def test_the_order_of_checks_follows_the_documented_steps() -> None:
     both = doc(run_id="1" * 32, excluded=[])
     fails(raw(both), "run_id_mismatch")
-    shape = doc(run_id="1" * 32, ranking=[None])
+    shape = doc(ranking=[None])
     fails(raw(shape), "output_invalid")
 
 
@@ -570,3 +575,75 @@ def test_the_validator_and_the_schema_agree_on_seeded_mutations() -> None:
             assert not schema_ok, d  # a structural rejection is a schema violation
             checked_bad += 1
     assert checked_ok > 5 and checked_bad > 50
+
+
+# -- round 1: check order, context hygiene, shared corpus ----------------------------------------
+
+
+def test_the_run_id_is_compared_before_the_entry_shapes_and_the_marker_type() -> None:
+    fails(raw(doc(run_id="1" * 32, ranking=[None])), "run_id_mismatch")
+    fails(raw(doc(run_id="1" * 32, skill_marker=5)), "run_id_mismatch")
+    fails(raw(doc(run_id="1" * 32, excluded=[None])), "run_id_mismatch")
+
+
+def _failure_inputs() -> list[bytes]:
+    return [
+        b"x" * (MAX_BYTES + 1),
+        b"\xff\xfe secret",
+        b'{"secret": nope}',
+        b'{"a":1,"a":2}',
+        b"[" * (MAX_DEPTH + 1),
+        b'{"schema_version":' + b"9" * 6000 + b"}",
+        raw(doc(ranking=[None])),
+        raw(doc(run_id="1" * 32)),
+        raw(doc(excluded=[])),
+        raw(doc(skill_marker="mk")),
+    ]
+
+
+@pytest.mark.parametrize("data", _failure_inputs())
+def test_a_failure_keeps_no_exception_context_holding_the_document(data: bytes) -> None:
+    for source in ("artifact", "command"):
+        with pytest.raises(DocumentError) as info:
+            parse(data, source=source)
+        assert info.value.__context__ is None
+        assert info.value.__cause__ is None
+
+
+# (document, schema accepts, code accepts, why): a divergence is listed here on purpose.
+_CORPUS: list[tuple[str, dict[str, Any], bool, bool]] = [
+    ("valid", doc(), True, True),
+    (
+        "reason over 200 chars",
+        doc(ranking=[{"key": "AB-1", "reason": "r" * 201}], excluded=[]),
+        False,
+        True,
+    ),
+    ("excluded null", doc(excluded=None), False, False),
+    ("skill_marker null", doc(skill_marker=None), False, False),
+    ("marker with a space", doc(skill_marker="a b"), False, False),
+    ("schema_version 1.0", doc(schema_version=1.0), True, False),
+    ("schema_version 1e0", doc(schema_version=1e0), True, False),
+    ("schema_version true", doc(schema_version=True), False, False),
+]
+
+
+@pytest.mark.parametrize(("name", "document", "schema_ok", "code_ok"), _CORPUS)
+def test_the_shared_corpus_has_the_listed_verdicts_on_both_sides(
+    name: str, document: dict[str, Any], schema_ok: bool, code_ok: bool
+) -> None:
+    del name
+    keys = ["AB-1"] if document["ranking"] and len(document["ranking"]) == 1 else KEYS
+    try:
+        validate_against("rerank-output.json", document)
+        got_schema = True
+    except jsonschema.ValidationError:
+        got_schema = False
+    assert got_schema is schema_ok
+    marker = document.get("skill_marker") if isinstance(document.get("skill_marker"), str) else None
+    try:
+        parse(raw(document), keys=keys, marker=marker)
+        got_code = True
+    except DocumentError:
+        got_code = False
+    assert got_code is code_ok

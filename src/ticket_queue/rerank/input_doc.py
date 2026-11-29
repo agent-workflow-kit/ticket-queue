@@ -8,8 +8,10 @@ is broken), then cut again, because neutralizing can lengthen a text. Nothing he
 process or reads the environment: ticket text only travels in the document.
 
 A stored value of the wrong shape never raises; it reads as absent. Only a violation of the
-document's own limits (``input_invalid``) raises ``DocumentError``: a guard that per-field caps
-make unreachable by ticket content.
+document's own limits (``input_invalid``) raises ``DocumentError``. Per-field caps keep ticket text
+inside the limits, but ``goals`` (trusted config text, up to 2000 characters) can still break the
+16 KiB line guard when it is mostly non-BMP characters (12 escaped bytes each): that is
+``input_invalid``, a configuration error.
 
 ``canonical_json`` is the one serialization (sorted keys, compact, ASCII-only); ``input_hash``
 is the freshness hash of the interface (key set, goals, epics, skill, model, ``top_n``,
@@ -60,6 +62,8 @@ _BOARD = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 _FENCE_ID = re.compile(r"[0-9a-f]{16}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _TAG = re.compile(r"<(\s*/?\s*)untrusted", re.IGNORECASE)
+_MARKER = re.compile(r"<U\+[0-9A-F]{4,6}>")  # render's marker form
+_PARTIAL_MARKER = re.compile(r"<(?:U(?:\+[0-9A-F]{0,5})?)?$")
 _PLACEHOLDER_FENCE = "0" * 16
 
 
@@ -79,7 +83,13 @@ def _text(value: str, cap: int) -> str:
     if cap <= 0:
         return ""
     clean = render.neutralize_untrusted(value[:cap])
-    return clean[:cap]
+    if len(clean) <= cap:
+        return clean
+    cut = clean[:cap]
+    partial = _PARTIAL_MARKER.search(cut)
+    if partial and _MARKER.match(clean, partial.start()):
+        cut = cut[: partial.start()]  # the cut fell inside a ``<U+XXXX>`` marker: drop it whole
+    return cut
 
 
 def _name(raw: Any, cap: int = NAME_CHARS) -> str | None:
@@ -179,7 +189,9 @@ def build_input(
     """The input document for ``candidates`` (already in deterministic order, 1 to 30 of them).
 
     ``position`` is the 1-based index in the given order. Selecting the candidates (the board's
-    top ``top_n`` that are eligible and not pinned) is the caller's job.
+    top ``top_n`` that are eligible and not pinned) is the caller's job, and so is dropping
+    ambiguous keys: the duplicate-key check below is a defensive guard (``input_invalid``), so the
+    caller (selection, #34) must pre-filter keys that occur at more than one site.
     """
     if now.tzinfo is None:
         raise ValueError("now must be timezone-aware")

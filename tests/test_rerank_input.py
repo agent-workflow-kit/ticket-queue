@@ -16,7 +16,7 @@ from tests.helpers import validate_against
 from tests.storedhelpers import ACTIVE, CLOSED, FUTURE, degraded, stored, tombstone
 from ticket_queue.config_model import Rerank
 from ticket_queue.ordering import Candidate
-from ticket_queue.rerank import input_doc
+from ticket_queue.rerank import errors, input_doc, output_doc
 from ticket_queue.rerank.errors import DocumentError
 from ticket_queue.rerank.input_doc import (
     MAX_MD_BYTES,
@@ -535,6 +535,27 @@ def test_a_line_over_16_kib_is_input_invalid() -> None:
 
 
 def test_the_module_cannot_reach_argv_env_or_a_process() -> None:
-    source = Path(input_doc.__file__).read_text()
-    for forbidden in ("subprocess", "gateway", "os.environ", "sys.argv", "getenv"):
-        assert forbidden not in source
+    for module in (input_doc, output_doc, errors):
+        assert module.__file__ is not None
+        source = Path(module.__file__).read_text()
+        for forbidden in ("subprocess", "gateway", "os.environ", "sys.argv", "getenv"):
+            assert forbidden not in source, (module.__name__, forbidden)
+
+
+def test_goals_whose_escaped_line_exceeds_16_kib_are_input_invalid() -> None:
+    doc = build([cand("AB-1")], goals="\U0001f600" * 1400)  # 12 bytes each once escaped
+    with pytest.raises(DocumentError) as info:
+        render_candidates_md(doc, fence_id=FENCE)
+    assert info.value.reason == "input_invalid"
+    ok = build([cand("AB-1")], goals="\u6f22" * 2000)  # 6 bytes each
+    render_candidates_md(ok, fence_id=FENCE)
+
+
+def test_a_second_cut_never_leaves_a_partial_marker() -> None:
+    assert input_doc._text("\x00" * 5, 10) == "<U+0000>"
+    assert input_doc._text("\x00" * 5, 8) == "<U+0000>"
+    assert input_doc._text("ab" + "\x00", 5) == "ab"
+    assert input_doc._text("a<b", 2) == "a<"  # a plain bracket is text, not a marker
+    doc = build([cand("AB-1", description="\x00" * 1000)], description_chars=999)
+    text = doc["candidates"][0]["description"]
+    assert text.endswith(">") and text.count("<") == text.count(">") == len(text) // 8

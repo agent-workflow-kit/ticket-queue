@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -36,6 +37,7 @@ MAX_ENTRIES = 30  # per list (schemas/rerank-output.json maxItems)
 
 _TOP_REQUIRED = frozenset({"schema_version", "run_id", "ranking"})
 _TOP_ALLOWED = _TOP_REQUIRED | {"excluded", "skill_marker"}
+_MARKER = re.compile(r"[A-Za-z0-9._-]{1,128}")  # the schema pattern
 _ENTRY_KEYS = frozenset({"key", "reason"})
 
 Source = Literal["artifact", "command"]
@@ -142,11 +144,15 @@ def parse_output(
     if len(data) > MAX_BYTES:  # step 1: before decoding or parsing anything
         raise DocumentError(invalid, "the document is larger than 32 KiB")
     try:  # step 2
-        text = data.decode("utf-8")
+        text: str | None = data.decode("utf-8")
     except UnicodeDecodeError:
-        raise DocumentError(invalid, "the document is not strict UTF-8") from None
+        text = None  # raised below: an exception raised here would keep the document as context
+    if text is None:
+        raise DocumentError(invalid, "the document is not strict UTF-8")
     if _scan_depth(text) > MAX_DEPTH:  # step 3
         raise DocumentError(invalid, f"the JSON nesting is deeper than {MAX_DEPTH}")
+    parsed = True
+    doc: Any = None
     try:  # step 4
         doc = json.loads(
             text,
@@ -155,11 +161,13 @@ def parse_output(
             parse_float=_finite_float,
         )
     except Exception:  # noqa: BLE001 - every decoder failure is the document's (RecursionError too)
-        raise DocumentError(invalid, "the document is not valid JSON") from None
+        parsed = False
+    if not parsed:
+        raise DocumentError(invalid, "the document is not valid JSON")
     if not isinstance(doc, dict):
         raise DocumentError(invalid, "the document is not a JSON object")
 
-    # step 5: exact key set and types
+    # step 5: exact key set, schema_version, run_id, then entries and the marker's type
     if not _TOP_REQUIRED <= doc.keys() <= _TOP_ALLOWED:
         raise DocumentError(invalid, "the document does not have exactly the documented keys")
     version = doc["schema_version"]
@@ -168,12 +176,14 @@ def parse_output(
     echoed = doc["run_id"]
     if not isinstance(echoed, str):
         raise DocumentError(invalid, "run_id must be a string")
-    ranking = _entries(doc["ranking"], invalid)
-    excluded = _entries(doc.get("excluded", []), invalid)
-    if "skill_marker" in doc and not isinstance(doc["skill_marker"], str):
-        raise DocumentError(invalid, "skill_marker must be a string")
     if echoed != run_id:
         raise DocumentError("run_id_mismatch", "the echoed run_id is not this run's")
+    ranking = _entries(doc["ranking"], invalid)
+    excluded = _entries(doc.get("excluded", []), invalid)
+    if "skill_marker" in doc:
+        value = doc["skill_marker"]
+        if not isinstance(value, str) or _MARKER.fullmatch(value) is None:
+            raise DocumentError(invalid, "skill_marker must match the marker grammar")
 
     # step 6: exactly the given keys, each once
     got = [k for k, _ in ranking] + [k for k, _ in excluded]
