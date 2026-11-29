@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -46,6 +47,20 @@ def acquire(d: Path, when: datetime, **kw: object) -> leases.Lease | None:
     kw.setdefault("heartbeat", False)
     with Store.open(d, now=when) as s:
         return leases.try_acquire(s, "refresh", "main", **kw)  # type: ignore[arg-type]
+
+
+def simulate_takeover(d: Path, first: str = "x") -> None:
+    """Another holder takes the row by force: overwrite the token's first character with one
+    ``token_hex`` can never produce, so the token always changes."""
+    with Store.open(d, now=NOW) as s, s.write() as tx:
+        tx.conn.execute("UPDATE leases SET token = ? || substr(token, 2)", (first,))
+
+
+@pytest.fixture(autouse=True)
+def _no_leaked_heartbeats() -> Iterator[None]:
+    """A failing test must not leave a heartbeat thread running into the next test."""
+    yield
+    leases._stop_all()
 
 
 # --- the schema ---------------------------------------------------------------------------------
@@ -229,11 +244,36 @@ def test_release_after_takeover_leaves_the_new_holders_row(tmp_path: Path) -> No
     d = state(tmp_path)
     old = acquire(d, NOW)
     assert old is not None
-    with Store.open(d, now=NOW) as s, s.write() as tx:  # another holder takes the row by force
-        tx.conn.execute("UPDATE leases SET token = 'f' || substr(token, 2)")
+    simulate_takeover(d)  # another holder takes the row by force
     before = row(d)
     assert old.release() is False
     assert row(d) == before
+
+
+@pytest.mark.parametrize("digit", "0123456789abcdef")
+def test_a_takeover_changes_the_token_whatever_its_first_character(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, digit: str
+) -> None:
+    d = state(tmp_path)
+    monkeypatch.setattr(leases.secrets, "token_hex", lambda n: digit * (2 * n))
+    old = acquire(d, NOW)
+    assert old is not None
+    before = row(d)
+    assert before is not None and str(before[2])[0] == digit
+    simulate_takeover(d)
+    after = row(d)
+    assert after is not None and after[2] != before[2]
+    assert old.release() is False  # the lease learns the row is no longer its own
+    assert row(d) == after
+
+
+def test_the_fixture_stops_a_heartbeat_a_test_left_running(tmp_path: Path) -> None:
+    d = state(tmp_path)
+    lease = acquire(d, NOW, heartbeat=True, heartbeat_s=0.02, clock=Ticker())
+    assert lease is not None and lease.heartbeat_running
+    leases._stop_all()  # what the autouse fixture does after every test
+    assert not lease.heartbeat_running
+    assert not [t for t in threading.enumerate() if t.name.startswith("ticket-queue-lease")]
 
 
 # --- takeover -----------------------------------------------------------------------------------
@@ -333,10 +373,9 @@ def test_the_old_holder_learns_it_lost_the_lease(tmp_path: Path) -> None:
     d = state(tmp_path)
     old = acquire(d, NOW)
     assert old is not None
-    with Store.open(d, now=NOW) as s, s.write() as tx:  # a takeover (the holder looked dead)
-        tx.conn.execute(
-            "UPDATE leases SET token = 'b' || substr(token, 2), holder_pid = holder_pid + 1"
-        )
+    simulate_takeover(d)  # a takeover (the holder looked dead)
+    with Store.open(d, now=NOW) as s, s.write() as tx:
+        tx.conn.execute("UPDATE leases SET holder_pid = holder_pid + 1")
     assert old.renew(at(10)) is False
     assert old.lost
     with Store.open(d, now=NOW) as s, s.write() as tx, pytest.raises(TqError) as e:
@@ -420,8 +459,7 @@ def test_the_heartbeat_stops_when_the_lease_is_lost(tmp_path: Path) -> None:
     d = state(tmp_path)
     lease = acquire(d, NOW, heartbeat=True, heartbeat_s=0.02, clock=Ticker())
     assert lease is not None
-    with Store.open(d, now=NOW) as s, s.write() as tx:
-        tx.conn.execute("UPDATE leases SET token = 'c' || substr(token, 2)")
+    simulate_takeover(d)
     wait_until(lambda: lease.lost)
     wait_until(lambda: not lease.heartbeat_running)
     lease.release()
