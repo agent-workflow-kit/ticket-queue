@@ -930,7 +930,10 @@ def test_move_anchor_same_ticket_rules(capsys: pytest.CaptureFixture[str]) -> No
     # different sites: different tickets, so the parser lets them through to the handler
     assert run_main(["move", "A-1", "--site", "s1", "--before", "s2:A-1"], capsys)[0] == 12
     assert run_main(["move", "s1:A-1", "--before", "s2:A-1"], capsys)[0] == 12
-    assert run_main(["move", "A-1", "--before", "s2:A-1"], capsys)[0] == 12
+    # an unknown site on either side may resolve to the other side's site: same ticket
+    assert run_main(["move", "A-1", "--before", "s2:A-1"], capsys)[0] == 2
+    assert run_main(["move", "s1:A-1", "--before", "A-1"], capsys)[0] == 2
+    assert run_main(["move", "A-1", "--before", "s1:A-1"], capsys)[0] == 2
 
 
 @pytest.mark.parametrize(
@@ -963,4 +966,5 @@ def test_sigint_exits_130_in_a_real_process(tmp_path: Path) -> None:
     proc = run_code(tmp_path, body, "['boards']")
     assert proc.returncode == 130
     assert proc.stdout == ""
+    assert "ticket-queue: terminated by SIGINT" in proc.stderr
     assert "Traceback" not in proc.stderr

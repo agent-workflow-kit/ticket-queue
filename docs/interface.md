@@ -319,7 +319,7 @@ Reserved codes follow design guide §4.2.
 | 21 | ambiguous key (`ambiguous_key`; several sites hold it); `details.candidates` lists them |
 | 22 | `next` (with or without `--claim`) found no candidate; `list` never exits 22 |
 
-Output by exit code: 0, 12 (when partial) and 22 print the normal object (`next` prints `{"empty": true, ...}` with `--json` for 22); 2, 10, 20, 21 and a total 12 print the error envelope. Under `--quiet` the exit 12 and 22 objects still print. A SIGINT or SIGTERM exits 130 or 143 and prints one stderr line (`ticket-queue: interrupted` or `terminated by SIGTERM`), never an envelope. A tool-specific code is documented here and in the README.
+Output by exit code: 0, 12 (when partial) and 22 print the normal object (`next` prints `{"empty": true, ...}` with `--json` for 22); 2, 10, 20, 21 and a total 12 print the error envelope. Under `--quiet` the exit 12 and 22 objects still print. A SIGINT or SIGTERM exits 130 or 143 and prints one stderr line (`ticket-queue: terminated by SIGINT` or `ticket-queue: terminated by SIGTERM`), never an envelope. A tool-specific code is documented here and in the README.
 
 | Command | Exit rules |
 |---|---|

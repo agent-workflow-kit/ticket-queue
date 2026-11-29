@@ -371,14 +371,17 @@ def _split_ticket(arg: str) -> tuple[str | None, str]:
 
 
 def _same_ticket(a: str, b: str, site: str | None = None) -> bool:
-    """True when both arguments name one ticket.
+    """True when both arguments may name one ticket.
 
-    A side resolves to its ``<site>:`` prefix, else to ``--site``. Sites are compared only when
-    they are known to be equal: both unspecified compare by key; a specified site against an
-    unspecified one, or two different sites, are not the same ticket here (the command decides).
+    Different keys are different tickets. Equal keys are different only when both sides have a
+    known site (``<site>:`` prefix, else ``--site``) and those sites differ; an unknown site could
+    resolve to the other side's site, so it counts as the same ticket.
     """
     (site_a, key_a), (site_b, key_b) = _split_ticket(a), _split_ticket(b)
-    return key_a == key_b and (site_a or site) == (site_b or site)
+    if key_a != key_b:
+        return False
+    known_a, known_b = site_a or site, site_b or site
+    return not (known_a and known_b and known_a != known_b)
 
 
 _LEVELS = ("", "_cron", "_sub")  # the parser levels of _add_globals: top, cron, command
