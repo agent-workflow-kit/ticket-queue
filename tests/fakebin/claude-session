@@ -9,7 +9,7 @@ exited-unreported 14, killed 15, timeout 16, failed 18, launch failure 12, unkno
 usage 2) and ``--json`` output shapes (one line; the error envelope is printed on stdout and the
 message on stderr). Any other command exits 1 with an ``internal`` envelope.
 
-State lives next to this script: ``fake.json`` (the scenario the test wrote), ``sessions.json``
+State lives next to this script: ``fake-<tool>.json`` (the scenario the test wrote), ``sessions.json``
 (the sessions this fake created) and ``invocations.jsonl`` (argv, the whole environment, stdin
 when an argument is ``-``, cwd). ``tests/fakes.py`` owns them.
 
@@ -30,10 +30,12 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-SCENARIO = os.path.join(HERE, "fake.json")
+SCENARIO = os.path.join(HERE, "fake-claude-session.json")
 LOG = os.path.join(HERE, "invocations.jsonl")
 SESSIONS = os.path.join(HERE, "sessions.json")
-ID_RE = "cs-"
+COMMANDS = ("exec start resume stop wait report status list kinds label transcript forget "
+            "reconcile export cron verify-secret").split()
+IMPLEMENTED = ("exec", "start", "stop", "status", "list", "forget")
 OUTCOMES = {  # outcome: (state, end_reason, exit code, report status)
     "done": ("exited", "normal", 0, "done"),
     "blocked": ("exited", "normal", 13, "blocked"),
@@ -98,11 +100,17 @@ def add_globals(p):
     p.add_argument("--yes", action="store_true")
 
 
-def build_parser():
+def build_parser(version):
     p = Parser(prog="claude-session")
-    p.add_argument("--version", action="store_true")
+    p.add_argument("--version", action="version", version="claude-session " + version)
     sub = p.add_subparsers(dest="command", metavar="<command>", parser_class=Parser)
-    st = sub.add_parser("start")
+    sub.required = True
+    subs = {}
+    for name in COMMANDS:  # the real order, so "invalid choice" lists the same names
+        subs[name] = sub.add_parser(name, add_help=name in IMPLEMENTED)
+        if name not in IMPLEMENTED:
+            subs[name].add_argument("rest", nargs=argparse.REMAINDER)
+    st = subs["start"]
     add_globals(st)
     for flag in ("kind", "skill", "prompt-file", "input-file", "plugin-dir", "repo", "cwd", "timeout",
                  "max-turns", "model", "permission-profile", "setting-sources", "outcome-file",
@@ -118,34 +126,31 @@ def build_parser():
         st.add_argument("--" + flag, action="store_true")
     st.add_argument("--auto-exit", action=argparse.BooleanOptionalAction)
     st.add_argument("--implicit-done", action=argparse.BooleanOptionalAction)
-    ex = sub.add_parser("exec")
+    ex = subs["exec"]
     add_globals(ex)
     ex.add_argument("--session-id", required=True)
     ex.add_argument("--run", type=int)
     ex.add_argument("--outcome-file")
     ex.add_argument("--dry-run", action="store_true")
-    s = sub.add_parser("status")
+    s = subs["status"]
     add_globals(s)
     s.add_argument("--run", type=int)
     s.add_argument("id")
-    ls = sub.add_parser("list")
+    ls = subs["list"]
     add_globals(ls)
     ls.add_argument("--kind")
     ls.add_argument("--label", action="append", default=[])
     ls.add_argument("--state")
     ls.add_argument("--all", action="store_true")
-    sp = sub.add_parser("stop")
+    sp = subs["stop"]
     add_globals(sp)
     sp.add_argument("--grace")
     sp.add_argument("--dry-run", action="store_true")
     sp.add_argument("id")
-    fg = sub.add_parser("forget")
+    fg = subs["forget"]
     add_globals(fg)
     fg.add_argument("--dry-run", action="store_true")
     fg.add_argument("ids", nargs="+", metavar="id")
-    for other in ("resume wait report kinds label transcript reconcile export cron verify-secret").split():
-        o = sub.add_parser(other, add_help=False)
-        o.add_argument("rest", nargs=argparse.REMAINDER)
     return p
 
 
@@ -316,7 +321,7 @@ def cmd_forget(args, sc, sessions):
 
 
 def canned(argv, sc):
-    path = os.path.join(HERE, "responses-used.json")
+    path = os.path.join(HERE, "responses-used-claude-session.json")
     used = load(path, {})
     for i, rule in enumerate(sc.get("responses", [])):
         if all(tok in argv for tok in rule.get("match", [])):
@@ -355,10 +360,7 @@ def main(argv):
     sessions = load(SESSIONS, [])
     json_mode = "--json" in argv
     try:
-        args = build_parser().parse_args(argv)
-        if args.version:
-            print("claude-session " + sc.get("version", "0.45.4"))
-            return 0
+        args = build_parser(sc.get("version", "0.45.4")).parse_args(argv)
         if args.command is None:
             raise Fail(2, {"code": "usage", "message": "the following arguments are required: <command>"})
         handler = {"start": cmd_start, "exec": cmd_exec, "status": cmd_status, "list": cmd_list,

@@ -8,7 +8,7 @@ grammar, exit codes, ``--json`` envelope and printing rules (one line, sorted ke
 exits 1 with an ``internal`` envelope so a stray write call fails loudly.
 
 State lives next to this script (the real child environment is scrubbed, so no variable can
-carry it): ``fake.json`` is the scenario the test wrote, ``invocations.jsonl`` the call log
+carry it): ``fake-<tool>.json`` is the scenario the test wrote, ``invocations.jsonl`` the call log
 (argv, the whole environment, stdin when an argument is ``-``, cwd). ``tests/fakes.py`` owns both.
 
 Scenario keys (all optional): ``version``, ``sites``, ``account``, ``tickets``, ``aliases``,
@@ -28,7 +28,7 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-SCENARIO = os.path.join(HERE, "fake.json")
+SCENARIO = os.path.join(HERE, "fake-ticketctl.json")
 LOG = os.path.join(HERE, "invocations.jsonl")
 KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*-[0-9]+$")
 STATUS_CATEGORIES = ("new", "indeterminate", "done")
@@ -106,20 +106,24 @@ def build_parser():
     p.add_argument("--version", action="store_true")
     add_globals(p, False)
     sub = p.add_subparsers(dest="command", metavar="<command>", parser_class=Parser)
-    w = sub.add_parser("whoami")
+    subs = {}
+    for name in REAL_COMMANDS:  # the real order, so "invalid choice" lists the same names
+        subs[name] = sub.add_parser(name, add_help=name in ("whoami", "get", "search", "fields"))
+        if name not in ("whoami", "get", "search", "fields"):
+            subs[name].add_argument("rest", nargs=argparse.REMAINDER)
+    w, g, s, f = subs["whoami"], subs["get"], subs["search"], subs["fields"]
     add_globals(w, True)
     w.add_argument("--refresh", action="store_true")
-    g = sub.add_parser("get")
     add_globals(g, True)
     g.add_argument("keys", nargs="+", metavar="KEY")
     g.add_argument("--fields")
     g.add_argument("--comments", type=int)
     g.add_argument("--include-adf", action="store_true")
-    s = sub.add_parser("search")
     add_globals(s, True)
-    for flag in ("project", "status", "status-category", "assignee", "sprint", "label", "parent",
+    for flag in ("project", "status", "assignee", "sprint", "label", "parent",
                  "type", "priority", "key", "not-status", "not-label", "not-parent", "not-type"):
         s.add_argument("--" + flag, action="append", default=[])
+    s.add_argument("--status-category", action="append", default=[], choices=STATUS_CATEGORIES)
     s.add_argument("--query")
     s.add_argument("--jql")
     s.add_argument("--jql-file")
@@ -132,15 +136,10 @@ def build_parser():
     s.add_argument("--fields")
     s.add_argument("--count", action="store_true")
     s.add_argument("--cursor")
-    f = sub.add_parser("fields")
     add_globals(f, True)
-    fs = f.add_subparsers(dest="fields_command", metavar="<fields-command>", parser_class=Parser)
+    fs = f.add_subparsers(dest="fields_command", metavar="<subcommand>", parser_class=Parser)
     fc = fs.add_parser("check")
     add_globals(fc, True)
-    for other in REAL_COMMANDS:
-        if other not in ("whoami", "get", "search", "fields"):
-            o = sub.add_parser(other, add_help=False)
-            o.add_argument("rest", nargs=argparse.REMAINDER)
     return p
 
 
@@ -169,7 +168,7 @@ def parse_fields(raw, sc):
     names = [n for n in raw.split(",") if n]
     for n in names:
         if n not in TICKET_FIELDS:
-            raise Fail(22, "invalid_request", "unknown_field", "unknown field: " + n,
+            raise Fail(22, "invalid_request", "unknown_field", "unknown --fields name: " + n,
                        details={"field": n})
         if n in sc.get("reject_fields", []):
             raise Fail(22, "invalid_request", "invalid_value", "field not allowed here: " + n,
@@ -245,14 +244,24 @@ def cursor_encode(site, sha, token):
 
 
 def cursor_decode(text, site, sha):
+    def bad(why):
+        return Fail(22, "invalid_request", "cursor_invalid",
+                    "the cursor is not valid (%s); restart without --cursor" % why)
+
     try:
-        doc = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
+        raw = base64.b64decode(
+            text.replace("-", "+").replace("_", "/") + "=" * (-len(text) % 4), validate=True
+        )
+    except Exception:
+        raise bad("not base64url")
+    try:
+        doc = json.loads(raw)
         ok = doc["v"] == 1 and doc["site"] == site and doc["jql_sha256"] == sha
         offset = int(doc["page_token"])
     except Exception:
-        ok = False
+        raise bad("not a cursor")
     if not ok or offset < 0:
-        raise Fail(22, "invalid_request", "cursor_invalid", "cursor_invalid")
+        raise bad("another site or query")
     return offset
 
 
@@ -292,12 +301,18 @@ def cmd_search(args, sc):
     if not (args.query or any(raw) or structured):
         raise usage("search needs a query or a filter flag", "missing_option")
     if any(raw) and (structured or args.query or args.order_by):
-        raise usage("a raw query stands alone", "invalid_combination")
+        raise usage(
+            "a raw query (--jql, --jql-file) cannot be given with a structured flag, --text, "
+            "--text-file, --order-by or --query",
+            "invalid_combination",
+        )
     for c in args.status_category:
         if c not in STATUS_CATEGORIES:
             raise usage("invalid --status-category: " + c)
-    if args.limit < 0 or args.limit > 500 or (args.limit == 0 and not args.count):
-        raise Fail(22, "invalid_request", "invalid_value", "--limit out of range")
+    if args.limit > 500:
+        raise Fail(22, "invalid_request", "invalid_value", "--limit is at most 500")
+    if args.limit < 0 or (args.limit == 0 and not args.count):
+        raise Fail(22, "invalid_request", "invalid_value", "--limit 0 is only allowed with --count")
     fields = parse_fields(args.fields, sc)
     account = sc.get("account", {"account_id": "acct-me"})["account_id"]
     sha = hashlib.sha256(json.dumps([site, args.query, args.project, args.status_category,
@@ -321,7 +336,7 @@ def cmd_search(args, sc):
 
 def canned(argv, sc):
     """The first scenario response whose match tokens are all in argv (and has uses left)."""
-    path = os.path.join(HERE, "responses-used.json")
+    path = os.path.join(HERE, "responses-used-ticketctl.json")
     try:
         with open(path, encoding="utf-8") as fh:
             used = json.load(fh)
@@ -379,7 +394,7 @@ def main(argv):
         if args.command is None:
             raise usage("the following arguments are required: <command>")
         if args.quiet and args.verbose:
-            raise usage("--verbose and --quiet are exclusive", "invalid_combination")
+            raise usage("--verbose and --quiet cannot be combined", "invalid_combination")
         if args.command == "whoami":
             out, code = cmd_whoami(args, sc)
         elif args.command == "get":
@@ -389,7 +404,7 @@ def main(argv):
         elif args.command == "fields" and args.fields_command == "check":
             out, code = cmd_fields_check(args, sc)
         elif args.command == "fields":
-            raise usage("the following arguments are required: <fields-command>")
+            raise usage("the following arguments are required: <subcommand>")
         else:
             raise Fail(1, "internal", None, "the fake ticketctl does not implement " + args.command)
     except Fail as fail:

@@ -398,3 +398,46 @@ def test_claude_session_version_and_log(fakebin: FakeBins) -> None:
     assert cs("--version").stdout == "claude-session 0.45.4\n"
     assert fakebin.argvs("claude-session") == [["--version"]]
     assert sys.executable  # the fakes run under the test interpreter
+
+
+def test_scenarios_of_the_two_fakes_do_not_clobber_each_other(fakebin: FakeBins) -> None:
+    fakebin.scenario("ticketctl", tickets=TICKETS)
+    fakebin.scenario("claude-session", outcome="failed")
+    assert len(jtc("search", "--project", "ABC")[1]["tickets"]) == 2
+    sid = json.loads(cs(*START).stdout)["csession_id"]
+    assert cs("exec", "--session-id", sid, "--run", "1", "--json").returncode == 18
+
+
+REAL_TICKETCTL = json.loads(
+    (Path(__file__).parent / "pinned" / "recorded" / "ticketctl-0.42.2.json").read_text()
+)["cases"]
+
+
+@pytest.mark.parametrize("case", REAL_TICKETCTL, ids=lambda c: " ".join(c["argv"][1:]) or "no-args")
+def test_fake_ticketctl_prints_exactly_what_the_real_one_printed(
+    fakebin: FakeBins, case: dict[str, Any]
+) -> None:
+    done = tc(*case["argv"])
+    assert (done.returncode, done.stdout, done.stderr) == (
+        case["exit"],
+        case["stdout"],
+        case["stderr"],
+    )
+
+
+REAL_CS_ERRORS = json.loads(
+    (
+        Path(__file__).parent / "pinned" / "recorded" / "claude-session-errors-0.45.4.json"
+    ).read_text()
+)["cases"]
+
+
+@pytest.mark.parametrize(
+    "case", REAL_CS_ERRORS, ids=lambda c: " ".join(c["argv"][:-1]) or "no-args"
+)
+def test_fake_claude_session_fails_exactly_like_the_real_one(
+    fakebin: FakeBins, case: dict[str, Any]
+) -> None:
+    done = cs(*case["argv"])
+    assert (done.returncode, done.stdout) == (case["exit"], case["stdout"])
+    assert done.stderr.strip().splitlines()[-1] == case["stderr_last"]

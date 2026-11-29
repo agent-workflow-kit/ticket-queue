@@ -1,0 +1,96 @@
+{
+ "_note": "Real claude-session 0.45.4 failures that need no session (a private HOME). stderr keeps only its last line (the real program also prints the argparse usage text).",
+ "cases": [
+  {
+   "argv": [
+    "status",
+    "cs-aaaaaaaa",
+    "--json"
+   ],
+   "exit": 10,
+   "stdout": "{\"error\": {\"code\": \"not_found\", \"message\": \"unknown session: cs-aaaaaaaa\"}}\n",
+   "stderr_last": "claude-session: error: unknown session: cs-aaaaaaaa"
+  },
+  {
+   "argv": [
+    "status",
+    "--json"
+   ],
+   "exit": 2,
+   "stdout": "{\"error\": {\"code\": \"usage\", \"message\": \"the following arguments are required: id\"}}\n",
+   "stderr_last": "claude-session: error: the following arguments are required: id"
+  },
+  {
+   "argv": [
+    "bogus",
+    "--json"
+   ],
+   "exit": 2,
+   "stdout": "{\"error\": {\"code\": \"usage\", \"message\": \"argument <command>: invalid choice: 'bogus' (choose from exec, start, resume, stop, wait, report, status, list, kinds, label, transcript, forget, reconcile, export, cron, verify-secret)\"}}\n",
+   "stderr_last": "claude-session: error: argument <command>: invalid choice: 'bogus' (choose from exec, start, resume, stop, wait, report, status, list, kinds, label, transcript, forget, reconcile, export, cron, verify-secret)"
+  },
+  {
+   "argv": [
+    "--json"
+   ],
+   "exit": 2,
+   "stdout": "{\"error\": {\"code\": \"usage\", \"message\": \"the following arguments are required: <command>\"}}\n",
+   "stderr_last": "claude-session: error: the following arguments are required: <command>"
+  },
+  {
+   "argv": [
+    "exec",
+    "--session-id",
+    "cs-aaaaaaaa",
+    "--run",
+    "1",
+    "--json"
+   ],
+   "exit": 10,
+   "stdout": "{\"error\": {\"code\": \"not_found\", \"message\": \"unknown session: cs-aaaaaaaa\"}}\n",
+   "stderr_last": "claude-session: error: unknown session: cs-aaaaaaaa"
+  },
+  {
+   "argv": [
+    "start",
+    "--mode",
+    "weird",
+    "--json"
+   ],
+   "exit": 2,
+   "stdout": "{\"error\": {\"code\": \"usage\", \"message\": \"argument --mode: invalid choice: 'weird' (choose from interactive, headless)\"}}\n",
+   "stderr_last": "claude-session: error: argument --mode: invalid choice: 'weird' (choose from interactive, headless)"
+  },
+  {
+   "argv": [
+    "start",
+    "--sandbox",
+    "maybe",
+    "--json"
+   ],
+   "exit": 2,
+   "stdout": "{\"error\": {\"code\": \"usage\", \"message\": \"argument --sandbox: invalid choice: 'maybe' (choose from required, preferred, off)\"}}\n",
+   "stderr_last": "claude-session: error: argument --sandbox: invalid choice: 'maybe' (choose from required, preferred, off)"
+  },
+  {
+   "argv": [
+    "forget",
+    "cs-aaaaaaaa",
+    "--json"
+   ],
+   "exit": 10,
+   "stdout": "{\"error\": {\"code\": \"not_found\", \"message\": \"unknown session: cs-aaaaaaaa\"}}\n",
+   "stderr_last": "claude-session: error: unknown session: cs-aaaaaaaa"
+  },
+  {
+   "argv": [
+    "stop",
+    "cs-aaaaaaaa",
+    "--json"
+   ],
+   "exit": 10,
+   "stdout": "{\"error\": {\"code\": \"not_found\", \"message\": \"unknown session: cs-aaaaaaaa\"}}\n",
+   "stderr_last": "claude-session: error: unknown session: cs-aaaaaaaa"
+  }
+ ]
+}

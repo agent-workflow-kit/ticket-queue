@@ -10,6 +10,7 @@ program fails the suite instead of passing tests the real thing would fail.
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -24,25 +25,32 @@ class FakeBins:
     def __init__(self, directory: Path) -> None:
         self.path = directory
         directory.mkdir(parents=True, exist_ok=True)
-        shebang = f"#!{sys.executable}"
-        if len(shebang) > 120:  # the kernel cuts a shebang line at 127 bytes
-            raise RuntimeError(f"interpreter path too long for a shebang: {sys.executable}")
         for tool in TOOLS:
             lines = (SOURCE / tool).read_text(encoding="utf-8").split("\n")
             assert lines[0].startswith("#!")
+            shebang = f"#!{sys.executable}"
             target = directory / tool
-            target.write_text("\n".join([shebang, *lines[1:]]), encoding="utf-8")
+            if len(shebang) <= 120:  # the kernel cuts a shebang line at 127 bytes
+                target.write_text("\n".join([shebang, *lines[1:]]), encoding="utf-8")
+            else:  # a long interpreter path: a tiny sh wrapper runs the script from a sibling file
+                script = directory / f"{tool}.py"
+                script.write_text("\n".join(lines), encoding="utf-8")
+                target.write_text(
+                    "#!/bin/sh\n# TICKET_QUEUE_FAKE_BINARY wrapper\n"
+                    f'exec {shlex.quote(sys.executable)} {shlex.quote(str(script))} "$@"\n',
+                    encoding="utf-8",
+                )
             target.chmod(0o755)
 
     # --- scenarios ---
 
     def scenario(self, tool: str, **scenario: Any) -> None:
-        """Write ``fake.json`` for ``tool``; every canned object is checked against the pins."""
+        """Write ``fake-<tool>.json``; every canned object is checked against the pins."""
         for ticket in scenario.get("tickets", []):
             pinned.validate(ticket, "ticketctl/defs.json#/$defs/ticket")
         for rule in scenario.get("responses", []):
             self._check_rule(tool, rule)
-        (self.path / "fake.json").write_text(json.dumps(scenario), encoding="utf-8")
+        (self.path / f"fake-{tool}.json").write_text(json.dumps(scenario), encoding="utf-8")
 
     def _check_rule(self, tool: str, rule: dict[str, Any]) -> None:
         out = rule.get("stdout")

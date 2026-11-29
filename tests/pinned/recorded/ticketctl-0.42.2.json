@@ -1,0 +1,138 @@
+{
+ "_note": "Real ticketctl 0.42.2 output for invocations that fail before any site is needed (a private HOME, no config, no network). The fake must print the same.",
+ "cases": [
+  {
+   "argv": [
+    "--json"
+   ],
+   "exit": 2,
+   "stdout": "{\"error\": {\"code\": \"usage\", \"details\": null, \"key\": null, \"message\": \"the following arguments are required: <command>\", \"outcome_unknown\": false, \"reason\": \"invalid_argument\", \"retry_after_s\": null, \"retryable\": false, \"site\": null}}\n",
+   "stderr": "ticketctl: error: usage [invalid_argument]: the following arguments are required: <command>\n"
+  },
+  {
+   "argv": [
+    "--json",
+    "bogus"
+   ],
+   "exit": 2,
+   "stdout": "{\"error\": {\"code\": \"usage\", \"details\": null, \"key\": null, \"message\": \"argument <command>: invalid choice: 'bogus' (choose from attachment-add, attachment-download, browse, changelog, comment, comment-delete, comment-edit, comments, create, export, get, resolution-backfill, search, sites, transition, transitions, update, validate, whoami, fields, link, sprint, sprints)\", \"outcome_unknown\": false, \"reason\": \"invalid_argument\", \"retry_after_s\": null, \"retryable\": false, \"site\": null}}\n",
+   "stderr": "ticketctl: error: usage [invalid_argument]: argument <command>: invalid choice: 'bogus' (choose from attachment-add, attachment-download, browse, changelog, comment, comment-delete, comment-edit, comments, create, export, get, resolution-backfill, search, sites, transition, transitions, update, validate, whoami, fields, link, sprint, sprints)\n"
+  },
+  {
+   "argv": [
+    "--json",
+    "get"
+   ],
+   "exit": 2,
+   "stdout": "{\"error\": {\"code\": \"usage\", \"details\": null, \"key\": null, \"message\": \"the following arguments are required: KEY\", \"outcome_unknown\": false, \"reason\": \"invalid_argument\", \"retry_after_s\": null, \"retryable\": false, \"site\": null}}\n",
+   "stderr": "ticketctl: error: usage [invalid_argument]: the following arguments are required: KEY\n"
+  },
+  {
+   "argv": [
+    "--json",
+    "search"
+   ],
+   "exit": 2,
+   "stdout": "{\"error\": {\"code\": \"usage\", \"details\": null, \"key\": null, \"message\": \"search needs a query or a filter flag\", \"outcome_unknown\": false, \"reason\": \"missing_option\", \"retry_after_s\": null, \"retryable\": false, \"site\": null}}\n",
+   "stderr": "ticketctl: error: usage [missing_option]: search needs a query or a filter flag\n"
+  },
+  {
+   "argv": [
+    "--json",
+    "search",
+    "--jql",
+    "x",
+    "--project",
+    "A"
+   ],
+   "exit": 2,
+   "stdout": "{\"error\": {\"code\": \"usage\", \"details\": null, \"key\": null, \"message\": \"a raw query (--jql, --jql-file) cannot be given with a structured flag, --text, --text-file, --order-by or --query\", \"outcome_unknown\": false, \"reason\": \"invalid_combination\", \"retry_after_s\": null, \"retryable\": false, \"site\": null}}\n",
+   "stderr": "ticketctl: error: usage [invalid_combination]: a raw query (--jql, --jql-file) cannot be given with a structured flag, --text, --text-file, --order-by or --query\n"
+  },
+  {
+   "argv": [
+    "--json",
+    "search",
+    "--project",
+    "A",
+    "--limit",
+    "501"
+   ],
+   "exit": 22,
+   "stdout": "{\"error\": {\"code\": \"invalid_request\", \"details\": null, \"key\": null, \"message\": \"--limit is at most 500\", \"outcome_unknown\": false, \"reason\": \"invalid_value\", \"retry_after_s\": null, \"retryable\": false, \"site\": null}}\n",
+   "stderr": "ticketctl: error: invalid_request [invalid_value]: --limit is at most 500\n"
+  },
+  {
+   "argv": [
+    "--json",
+    "search",
+    "--project",
+    "A",
+    "--limit",
+    "0"
+   ],
+   "exit": 22,
+   "stdout": "{\"error\": {\"code\": \"invalid_request\", \"details\": null, \"key\": null, \"message\": \"--limit 0 is only allowed with --count\", \"outcome_unknown\": false, \"reason\": \"invalid_value\", \"retry_after_s\": null, \"retryable\": false, \"site\": null}}\n",
+   "stderr": "ticketctl: error: invalid_request [invalid_value]: --limit 0 is only allowed with --count\n"
+  },
+  {
+   "argv": [
+    "--json",
+    "search",
+    "--project",
+    "A",
+    "--fields",
+    "bogus"
+   ],
+   "exit": 22,
+   "stdout": "{\"error\": {\"code\": \"invalid_request\", \"details\": {\"field\": \"bogus\"}, \"key\": null, \"message\": \"unknown --fields name: bogus\", \"outcome_unknown\": false, \"reason\": \"unknown_field\", \"retry_after_s\": null, \"retryable\": false, \"site\": null}}\n",
+   "stderr": "ticketctl: error: invalid_request [unknown_field]: unknown --fields name: bogus\n"
+  },
+  {
+   "argv": [
+    "--json",
+    "search",
+    "--project",
+    "A",
+    "--cursor",
+    "!!"
+   ],
+   "exit": 22,
+   "stdout": "{\"error\": {\"code\": \"invalid_request\", \"details\": null, \"key\": null, \"message\": \"the cursor is not valid (not base64url); restart without --cursor\", \"outcome_unknown\": false, \"reason\": \"cursor_invalid\", \"retry_after_s\": null, \"retryable\": false, \"site\": null}}\n",
+   "stderr": "ticketctl: error: invalid_request [cursor_invalid]: the cursor is not valid (not base64url); restart without --cursor\n"
+  },
+  {
+   "argv": [
+    "--json",
+    "whoami",
+    "--verbose",
+    "--quiet"
+   ],
+   "exit": 2,
+   "stdout": "{\"error\": {\"code\": \"usage\", \"details\": null, \"key\": null, \"message\": \"--verbose and --quiet cannot be combined\", \"outcome_unknown\": false, \"reason\": \"invalid_combination\", \"retry_after_s\": null, \"retryable\": false, \"site\": null}}\n",
+   "stderr": "ticketctl: error: usage [invalid_combination]: --verbose and --quiet cannot be combined\n"
+  },
+  {
+   "argv": [
+    "--json",
+    "fields"
+   ],
+   "exit": 2,
+   "stdout": "{\"error\": {\"code\": \"usage\", \"details\": null, \"key\": null, \"message\": \"the following arguments are required: <subcommand>\", \"outcome_unknown\": false, \"reason\": \"invalid_argument\", \"retry_after_s\": null, \"retryable\": false, \"site\": null}}\n",
+   "stderr": "ticketctl: error: usage [invalid_argument]: the following arguments are required: <subcommand>\n"
+  },
+  {
+   "argv": [
+    "--json",
+    "search",
+    "--project",
+    "A",
+    "--status-category",
+    "weird"
+   ],
+   "exit": 2,
+   "stdout": "{\"error\": {\"code\": \"usage\", \"details\": null, \"key\": null, \"message\": \"argument --status-category: invalid choice: 'weird' (choose from new, indeterminate, done)\", \"outcome_unknown\": false, \"reason\": \"invalid_argument\", \"retry_after_s\": null, \"retryable\": false, \"site\": null}}\n",
+   "stderr": "ticketctl: error: usage [invalid_argument]: argument --status-category: invalid choice: 'weird' (choose from new, indeterminate, done)\n"
+  }
+ ]
+}
