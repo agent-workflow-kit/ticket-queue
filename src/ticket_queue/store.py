@@ -29,9 +29,11 @@ import os
 import re
 import sqlite3
 import stat
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -116,7 +118,13 @@ _V1: tuple[str, ...] = (
 )
 
 # Forward-only and additive: a version is never edited once released; add a new one.
-MIGRATIONS: tuple[tuple[int, tuple[Step, ...]], ...] = ((1, _V1),)
+# v2 (leases, issue #13): the holder's random token (the compare-and-swap key) and the last beat.
+_V2: tuple[str, ...] = (
+    "ALTER TABLE leases ADD COLUMN token TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE leases ADD COLUMN heartbeat_at TEXT",
+)
+
+MIGRATIONS: tuple[tuple[int, tuple[Step, ...]], ...] = ((1, _V1), (2, _V2))
 SCHEMA_VERSION = len(MIGRATIONS)
 
 # SQLite primary result codes (the low byte of ``sqlite_errorcode``)
@@ -200,6 +208,153 @@ def _recheck(directory: Path, dir_fd: int, file_fd: int) -> None:
         raise _unsafe("the state directory changed while it was being opened")
 
 
+# POSIX locks belong to the process, not to the descriptor: closing ANY descriptor on a file
+# drops every lock this process holds on it, including the ones SQLite holds for another open
+# Store (a later process closing its store would then think it is alone and delete the WAL).
+# So one descriptor per state.db inode is shared by all Stores of the process and closed only
+# with the last reference. A forked child inherits these descriptors but not the locks, so its
+# closing its copies cannot drop the parent's locks.
+@dataclass
+class _Held:
+    fd: int
+    refs: int = 1
+    extra_fds: list[int] = field(default_factory=list)  # opened in a replacement race; same close
+    conns: list[sqlite3.Connection] = field(default_factory=list)  # failed to close; see _finish
+
+
+_HELD: dict[tuple[int, int], _Held] = {}
+_HELD_LOCK = threading.Lock()
+# Releases a ``__del__`` could not apply because the registry lock was busy (GC can run inside the
+# critical section, on the thread that holds the lock): drained by the next acquire or release.
+_PENDING_RELEASE: list[tuple[tuple[int, int], sqlite3.Connection | None]] = []
+
+
+def _reset_lock_in_child() -> None:
+    global _HELD_LOCK
+    _HELD_LOCK = threading.Lock()  # another thread may have held it at fork time
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_lock_in_child)
+
+
+def _check_private(st: os.stat_result) -> None:
+    """The checks ``logs._open_file`` applies to a file it opens (same errors)."""
+    name = DB_NAME
+    if not stat.S_ISREG(st.st_mode):
+        raise _unsafe(f"{name} is not a regular file")
+    if st.st_uid != os.geteuid():
+        raise _unsafe(f"{name} is owned by another user")
+    if stat.S_IMODE(st.st_mode) != logs.FILE_MODE:
+        raise _unsafe(
+            f"{name} is not private (mode {stat.S_IMODE(st.st_mode):04o}); it must be mode 0600"
+        )
+    if st.st_nlink != 1:
+        raise _unsafe(f"{name} has more than one hard link")
+
+
+def _acquire(dir_fd: int) -> tuple[tuple[int, int], int]:
+    """A reference to the process's descriptor on state.db: ``(key, fd)``."""
+    with _HELD_LOCK:
+        _drain()
+        try:
+            st = os.stat(DB_NAME, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            held = _HELD.get((st.st_dev, st.st_ino))
+            if held is not None:
+                _check_private(st)
+                held.refs += 1
+                return (st.st_dev, st.st_ino), held.fd
+        fd = logs._open_file(dir_fd, DB_NAME, os.O_RDWR, create=True)
+        assert fd is not None
+        try:
+            opened = os.fstat(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        key = (opened.st_dev, opened.st_ino)
+        held = _HELD.get(key)
+        if held is None:
+            _HELD[key] = _Held(fd)
+            return key, fd
+        # the file was replaced in a race: never close a descriptor early
+        held.refs += 1
+        held.extra_fds.append(fd)
+        return key, held.fd
+
+
+def _drain() -> None:
+    """Apply the releases ``__del__`` deferred; the caller holds ``_HELD_LOCK``."""
+    while True:
+        try:
+            key, conn = _PENDING_RELEASE.pop()
+        except IndexError:
+            return
+        _apply(key, conn)
+
+
+def _apply(key: tuple[int, int], conn: sqlite3.Connection | None) -> None:
+    held = _HELD[key]
+    if conn is not None:
+        held.conns.append(conn)
+    held.refs -= 1
+    if held.refs == 0:
+        _finish(key, held)
+
+
+def _finish(key: tuple[int, int], held: _Held) -> None:
+    """The last reference is gone: close the connections, then the descriptors."""
+    left = []
+    for conn in held.conns:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            left.append(conn)  # e.g. opened on another thread
+    held.conns = left
+    if left:
+        # Leaking a descriptor is safe, dropping a lock is not: while a connection is still open
+        # no descriptor on the file is closed. The entry stays (refs 0) and is reused or retried.
+        return
+    del _HELD[key]
+    for fd in (held.fd, *held.extra_fds):
+        os.close(fd)
+
+
+def _release(
+    key: tuple[int, int], conn: sqlite3.Connection | None = None, *, blocking: bool = True
+) -> None:
+    """Drop one reference; ``conn`` is a connection that failed to close and moves to the entry.
+
+    ``__del__`` passes ``blocking=False``: it may run (via GC) on a thread that already holds the
+    lock, so it defers instead of waiting.
+    """
+    if not _HELD_LOCK.acquire(blocking):
+        _PENDING_RELEASE.append((key, conn))
+        return
+    try:
+        _drain()
+        _apply(key, conn)
+    finally:
+        _HELD_LOCK.release()
+
+
+def _release_after_close(
+    key: tuple[int, int], conn: sqlite3.Connection | None, *, blocking: bool = True
+) -> None:
+    """Close ``conn`` then drop the reference; a connection that will not close is kept."""
+    failed = None
+    try:
+        if conn is not None:
+            conn.close()
+    except BaseException:
+        failed = conn  # the registry keeps it open-safe: its descriptor is not closed under it
+        raise
+    finally:
+        _release(key, failed, blocking=blocking)
+
+
 class Tx:
     """A write transaction (``BEGIN IMMEDIATE``): the connection and the counter helpers."""
 
@@ -252,9 +407,12 @@ class Tx:
 class Store:
     """An open store: one connection, one ``now``, read and write transactions."""
 
-    def __init__(self, directory: Path, conn: sqlite3.Connection, now: datetime) -> None:
+    def __init__(
+        self, directory: Path, conn: sqlite3.Connection, now: datetime, key: tuple[int, int]
+    ) -> None:
         self.directory = directory
         self._conn: sqlite3.Connection | None = conn
+        self._key: tuple[int, int] | None = key  # the shared descriptor (see ``_HELD``)
         self.now = now
         self._active = False
 
@@ -276,13 +434,13 @@ class Store:
         directory = Path(os.path.abspath(directory or statedir.state_directory()))
         dir_fd = logs._open_directory(directory, create=True, what="the state directory")
         assert dir_fd is not None
-        file_fd = -1
+        key: tuple[int, int] | None = None
         conn: sqlite3.Connection | None = None
         try:
             _check_sidecars(dir_fd)
-            file_fd = logs._open_file(dir_fd, DB_NAME, os.O_RDWR, create=True) or -1
-            assert file_fd >= 0
-            # both descriptors stay open until the end: the checked inode cannot be recycled
+            # No state.db descriptor is closed while any Store on it is open (see ``_HELD``).
+            key, file_fd = _acquire(dir_fd)
+            # the checked inode cannot be recycled while file_fd is open
             try:
                 conn = sqlite3.connect(
                     directory / DB_NAME,
@@ -302,19 +460,24 @@ class Store:
                     raise
                 raise translated from None
         except BaseException:
-            if conn is not None:
-                conn.close()
+            if key is not None:
+                _release_after_close(key, conn)
             raise
         finally:
-            if file_fd >= 0:
-                os.close(file_fd)
-            os.close(dir_fd)
-        return cls(directory, conn, now)
+            os.close(dir_fd)  # no SQLite file is opened through the directory descriptor
+        assert key is not None
+        return cls(directory, conn, now, key)
 
-    def close(self) -> None:
+    def close(self, *, _blocking: bool = True) -> None:
         conn, self._conn = self._conn, None
-        if conn is not None:
-            conn.close()
+        key, self._key = self._key, None
+        if key is not None:
+            _release_after_close(key, conn, blocking=_blocking)
+
+    def __del__(self) -> None:
+        # a Store dropped without close(): still close the connection before the descriptor
+        if getattr(self, "_key", None) is not None:
+            self.close(_blocking=False)  # GC may run while this thread holds the registry lock
 
     def __enter__(self) -> Store:
         return self

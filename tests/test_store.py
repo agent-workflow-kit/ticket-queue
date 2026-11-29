@@ -689,6 +689,240 @@ def test_concurrent_processes_open_a_fresh_store_and_share_one_seq_counter(
     assert mode(d) == 0o700 and mode(d / "state.db") == 0o600
 
 
+ONE_WRITE = """
+import sys
+from pathlib import Path
+from ticket_queue.store import Store
+with Store.open(Path(sys.argv[1])) as s:
+    with s.write() as tx:
+        tx.next_seq()
+"""
+
+
+def test_another_process_closing_its_store_leaves_the_wal_of_an_open_store(tmp_path: Path) -> None:
+    # Closing any descriptor on state.db drops the process's SQLite lock on it (POSIX locks are
+    # per process), so the process closing last would think it was alone and delete the WAL.
+    d = state(tmp_path)
+    with Store.open(d, now=NOW) as a:
+        with a.write() as tx:
+            assert tx.next_seq() == 1
+        child = run_child(ONE_WRITE, str(d), home=tmp_path)
+        try:
+            _, err = child.communicate(timeout=120)
+            assert child.returncode == 0, err
+        finally:
+            if child.poll() is None:
+                child.kill()  # exactly the process this test started
+                child.wait(timeout=30)
+        assert (d / "state.db-wal").exists()  # A still holds the database open
+        with a.write() as tx:
+            assert tx.next_seq() == 3
+    with Store.open(d, now=NOW) as s, s.read() as conn:
+        assert store.get_meta(conn, "seq") == "3"
+
+
+def _child_write(d: Path, tmp_path: Path) -> None:
+    child = run_child(ONE_WRITE, str(d), home=tmp_path)
+    try:
+        _, err = child.communicate(timeout=120)
+        assert child.returncode == 0, err
+    finally:
+        if child.poll() is None:
+            child.kill()  # exactly the process this test started
+            child.wait(timeout=30)
+
+
+def test_closing_another_store_in_this_process_leaves_the_wal_of_an_open_store(
+    tmp_path: Path,
+) -> None:
+    # B's descriptor close would drop A's POSIX locks too (they belong to the process)
+    d = state(tmp_path)
+    with Store.open(d, now=NOW) as a:
+        with a.write() as tx:
+            assert tx.next_seq() == 1
+        Store.open(d, now=NOW).close()
+        _child_write(d, tmp_path)
+        assert (d / "state.db-wal").exists()
+        with a.write() as tx:
+            assert tx.next_seq() == 3
+    with Store.open(d, now=NOW) as s, s.read() as conn:
+        assert store.get_meta(conn, "seq") == "3"
+
+
+def _held_for(d: Path) -> list[Any]:
+    st = os.stat(d / "state.db")
+    entry = store._HELD.get((st.st_dev, st.st_ino))
+    return [] if entry is None else [entry]
+
+
+def test_stores_on_one_file_share_one_descriptor_closed_with_the_last(tmp_path: Path) -> None:
+    d = state(tmp_path)
+    a = Store.open(d, now=NOW)
+    b = Store.open(d, now=NOW)
+    (entry,) = _held_for(d)
+    assert entry.refs == 2
+    fd = entry.fd
+    a.close()
+    (entry,) = _held_for(d)
+    assert entry.refs == 1
+    os.fstat(fd)  # still open
+    b.close()
+    assert _held_for(d) == []
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc/self/fd")
+def test_no_descriptor_of_ours_stays_on_state_db_after_every_store_closes(tmp_path: Path) -> None:
+    d = state(tmp_path)
+    Store.open(d, now=NOW).close()
+    target = os.path.realpath(d / "state.db")
+
+    def ours() -> list[str]:
+        found = []
+        for name in os.listdir("/proc/self/fd"):
+            try:
+                found.append(os.path.realpath(f"/proc/self/fd/{name}"))
+            except OSError:
+                pass
+        return [p for p in found if p == target]
+
+    assert ours() == []
+    with Store.open(d, now=NOW), Store.open(d, now=NOW):
+        assert ours()
+    assert ours() == []
+
+
+def test_a_failed_open_leaves_another_open_store_and_the_registry_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = state(tmp_path)
+    with Store.open(d, now=NOW) as a:
+        with a.write() as tx:
+            assert tx.next_seq() == 1
+        (entry,) = _held_for(d)
+        assert entry.refs == 1
+
+        def boom(*args: object, **kwargs: object) -> None:
+            raise RuntimeError("boom")
+
+        with monkeypatch.context() as m:
+            m.setattr(store, "_prepare_retrying", boom)
+            with pytest.raises(RuntimeError):
+                Store.open(d, now=NOW)
+        (entry,) = _held_for(d)
+        assert entry.refs == 1
+        _child_write(d, tmp_path)
+        assert (d / "state.db-wal").exists()
+        with a.write() as tx:
+            assert tx.next_seq() == 3
+
+
+def test_close_on_another_thread_keeps_the_connection_and_the_descriptor(tmp_path: Path) -> None:
+    import threading
+
+    d = state(tmp_path)
+    s = Store.open(d, now=NOW)
+    errors: list[BaseException] = []
+
+    def closer() -> None:
+        try:
+            s.close()  # sqlite3 refuses a close from a thread other than the opener's
+        except BaseException as exc:
+            errors.append(exc)
+
+    t = threading.Thread(target=closer)
+    t.start()
+    t.join(timeout=30)
+    assert len(errors) == 1 and isinstance(errors[0], sqlite3.ProgrammingError)
+    # the connection is kept in the entry and the descriptor is NOT closed under it
+    (entry,) = _held_for(d)
+    assert entry.refs == 0 and len(entry.conns) == 1
+    os.fstat(entry.fd)
+    s.close()  # idempotent
+    # closed on its own thread: nothing is left inconsistent once the next last reference goes
+    fd = entry.fd
+    entry.conns[0].close()
+    Store.open(d, now=NOW).close()
+    assert _held_for(d) == []
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+DEADLOCK = """
+import gc, os, sys
+from pathlib import Path
+from ticket_queue import store
+from ticket_queue.store import Store
+
+d = Path(sys.argv[1])
+cyc = Store.open(d)
+cyc.me = cyc  # a cycle: only the cyclic collector finalises it
+del cyc
+real_stat = os.stat
+armed = [True]
+
+def stat_then_collect(*args, **kwargs):
+    if armed[0] and store._HELD_LOCK.locked():
+        armed[0] = False
+        gc.collect()  # finalises the cyclic Store while this thread holds the registry lock
+    return real_stat(*args, **kwargs)
+
+os.stat = stat_then_collect
+s = Store.open(d)
+os.stat = real_stat
+print(len(store._PENDING_RELEASE))
+s.close()
+print(len(store._PENDING_RELEASE), len(store._HELD))
+"""
+
+
+def test_gc_finalising_a_store_under_the_registry_lock_does_not_deadlock(tmp_path: Path) -> None:
+    d = state(tmp_path)
+    child = run_child(DEADLOCK, str(d), home=tmp_path)
+    try:
+        out, err = child.communicate(timeout=60)  # a deadlock fails here instead of hanging
+    except subprocess.TimeoutExpired:
+        child.kill()  # exactly the process this test started
+        child.wait(timeout=30)
+        pytest.fail("Store.open deadlocked on the registry lock")
+    assert child.returncode == 0, err
+    assert out.split() == ["1", "0", "0"]  # deferred, then drained by the next operation
+
+
+FORK = """
+import os, signal, sys
+from pathlib import Path
+from ticket_queue import store
+from ticket_queue.store import Store
+
+d = Path(sys.argv[1])
+store._HELD_LOCK.acquire()  # as if another thread held it at fork time
+pid = os.fork()
+if pid == 0:
+    signal.alarm(30)
+    try:
+        Store.open(d).close()
+    except BaseException:
+        os._exit(1)
+    os._exit(0)
+_, status = os.waitpid(pid, 0)
+print(os.waitstatus_to_exitcode(status))
+"""
+
+
+def test_a_forked_child_does_not_inherit_a_held_registry_lock(tmp_path: Path) -> None:
+    child = run_child(FORK, str(state(tmp_path)), home=tmp_path)
+    try:
+        out, err = child.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        child.kill()  # exactly the process this test started
+        child.wait(timeout=30)
+        pytest.fail("the forked child hung")
+    assert child.returncode == 0, err
+    assert out.split() == ["0"]
+
+
 # --- the seq counter and the log ------------------------------------------------------------------
 
 
@@ -1211,8 +1445,10 @@ def schema_snapshot(path: Path) -> dict[str, dict[str, object]]:
     return out
 
 
-def test_the_v1_schema_is_pinned(tmp_path: Path) -> None:
+def test_the_v1_schema_is_pinned(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     d = state(tmp_path)
+    monkeypatch.setattr(store, "MIGRATIONS", store.MIGRATIONS[:1])
+    monkeypatch.setattr(store, "SCHEMA_VERSION", 1)
     with Store.open(d, now=NOW):
         pass
     assert schema_snapshot(d / "state.db") == V1_SCHEMA
