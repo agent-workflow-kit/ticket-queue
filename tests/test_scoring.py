@@ -209,10 +209,14 @@ def test_display_of_hostile_values_is_bounded_and_never_raises() -> None:
 
 def test_labels_and_sprints_reads_are_capped() -> None:
     st = settings(signals={"label_bonus": {"hit": 1}})
-    labels = ["x"] * 10_000 + ["hit"]
-    assert norm(stored(raw={"labels": labels}), "labels", st) == ("value", Fraction(0))
-    closed = [CLOSED] * 10_000 + [ACTIVE]
-    assert norm(stored(raw={"sprints": closed}), "sprint") == ("value", Fraction(0))
+    # exactly MAX_ITEMS still reads normally, including the last position
+    labels = ["x"] * 9_999 + ["hit"]
+    assert norm(stored(raw={"labels": labels}), "labels", st) == ("value", Fraction(1))
+    sprints = [CLOSED] * 9_999 + [ACTIVE]
+    assert norm(stored(raw={"sprints": sprints}), "sprint") == ("value", Fraction(1))
+    # one more reads as unknown, never truncated
+    assert norm(stored(raw={"labels": [*labels, "x"]}), "labels", st)[0] == "unknown"
+    assert norm(stored(raw={"sprints": [*sprints, CLOSED]}), "sprint")[0] == "unknown"
 
 
 # -- epic -------------------------------------------------------------------------------------

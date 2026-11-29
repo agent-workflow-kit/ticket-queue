@@ -62,7 +62,7 @@ AGE_FULL_DAYS = 90
 DUE_FULL_DAYS = 3  # at or under: 1
 DUE_ZERO_DAYS = 30  # at or over: 0
 SIZE_SCALE = 13
-MAX_ITEMS = 10_000  # a stored list is read up to this many elements (labels, sprints, fields)
+MAX_ITEMS = 10_000  # a stored list longer than this reads as unknown (labels, sprints, fields)
 _RAW_READ = 256  # characters of a ticket text read into a display value
 _RAW_SHOWN = 200  # characters shown (markers count one)
 _MAP_ENTRIES = 1024  # a config map is read up to this many entries (config caps it lower)
@@ -253,11 +253,11 @@ def _sprint(f: FieldsView, st: ScoreSettings) -> Term:
     sprints = f.get("sprints")
     if not f.known("sprints") or not isinstance(sprints, list):
         return _unknown("sprint", st)
+    if len(sprints) > MAX_ITEMS:
+        return _unknown("sprint", st)
     if not sprints:
         return _none("sprint", st)
-    states = [
-        s["state"] for s in islice(sprints, MAX_ITEMS) if isinstance(s, dict) and "state" in s
-    ]
+    states = [s["state"] for s in sprints if isinstance(s, dict) and "state" in s]
     if not any(isinstance(x, str) for x in states):
         return _unknown("sprint", st)
     if any(x == "active" for x in states):
@@ -358,8 +358,10 @@ def _labels(f: FieldsView, st: ScoreSettings) -> Term:
     labels = f.get("labels")
     total = _ZERO
     hits: list[str] = []
+    if isinstance(labels, list) and len(labels) > MAX_ITEMS:
+        return _unknown("labels", st)
     if isinstance(labels, list) and st.label_bonus:
-        for label in sorted({x for x in islice(labels, MAX_ITEMS) if isinstance(x, str)}):
+        for label in sorted({x for x in labels if isinstance(x, str)}):
             bonus = st.label_bonus.get(label)
             if bonus is not None:
                 total += bonus
