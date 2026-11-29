@@ -224,7 +224,7 @@ def test_an_auth_failure_is_a_ticketctl_failure_with_the_lower_error(
                     "error": {
                         "code": "auth_required",
                         "message": "\x1b[31mEVIL",
-                        "reason": "account_mismatch",
+                        "reason": None,
                         "retryable": False,
                         "retry_after_s": None,
                         "outcome_unknown": False,
@@ -239,12 +239,12 @@ def test_an_auth_failure_is_a_ticketctl_failure_with_the_lower_error(
     res = fetch()
     assert res.account is None and res.failure is not None
     f = res.failure
-    assert (f.kind, f.code, f.reason) == ("ticketctl", "auth_required", "account_mismatch")
+    assert (f.kind, f.code, f.reason) == ("ticketctl", "auth_required", None)
     assert f.lower_error == {
         "tool": "ticketctl",
         "exit": 20,
         "code": "auth_required",
-        "reason": "account_mismatch",
+        "reason": None,
     }
     assert "EVIL" not in f.message
 
@@ -298,9 +298,7 @@ def test_the_call_uses_the_configured_config_and_pass_env(
         return gateway.ToolResult("ticketctl", list(args), 0, "{}", "", {})
 
     monkeypatch.setattr(gateway, "ticketctl", fake)
-    accounts.fetch_whoami(
-        "main", ticketctl=Ticketctl(config="/c.yaml", pass_env=["TOK"]), now=NOW
-    )
+    accounts.fetch_whoami("main", ticketctl=Ticketctl(config="/c.yaml", pass_env=["TOK"]), now=NOW)
     assert seen["config"] == "/c.yaml" and seen["pass_env"] == ["TOK"]
     assert seen["timeout"] == accounts.WHOAMI_TIMEOUT
 
@@ -437,9 +435,7 @@ def test_a_hostile_answer_does_not_replace_a_stored_account(
         assert accounts.account_id(conn, "main") == "acct-1"
 
 
-def test_dry_run_fetches_but_stores_nothing(
-    store: Store, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_dry_run_fetches_but_stores_nothing(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
     scripted(monkeypatch, who())
     res = accounts.refresh_account(store, "main", ticketctl=Ticketctl(), persist=False)
     assert res.fresh and res.account_id == "acct-1"

@@ -92,7 +92,9 @@ def _text(value: Any) -> str | None:
 
 
 def _invalid(site: str, reason: str, message: str) -> WhoamiResult:
-    return WhoamiResult(site, failure=WhoamiFailure("invalid_response", reason=reason, message=message))
+    return WhoamiResult(
+        site, failure=WhoamiFailure("invalid_response", reason=reason, message=message)
+    )
 
 
 def fetch_whoami(
@@ -144,9 +146,7 @@ def fetch_whoami(
     display = data.get("display_name", ...)
     if display is ... or not (display is None or isinstance(display, str)):
         return _invalid(site, "display_name", "ticketctl whoami returned an invalid display_name")
-    return WhoamiResult(
-        site, account=Account(site, ident, _display(display), format_ts(now))
-    )
+    return WhoamiResult(site, account=Account(site, ident, _display(display), format_ts(now)))
 
 
 def _display(raw: str | None) -> str | None:
