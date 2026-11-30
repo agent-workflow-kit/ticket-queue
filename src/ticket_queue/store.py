@@ -404,6 +404,11 @@ class Tx:
         return record
 
 
+def exists(directory: Path | None = None) -> bool:
+    """True when the state database file exists (nothing is created or opened)."""
+    return os.path.lexists(Path(os.path.abspath(directory or statedir.state_directory())) / DB_NAME)
+
+
 class Store:
     """An open store: one connection, one ``now``, read and write transactions."""
 

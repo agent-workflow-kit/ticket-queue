@@ -4,7 +4,8 @@ Registered in ``cli.HANDLERS`` by name (see ``cli._lazy``). Each board's entry i
 store in one read transaction (``boardstate``): status, ``refreshed_at``, ``stale``,
 ``last_full_at``, pool size, the stored error with the seconds left before a rate-limited board is
 called again, and the board warnings. A board never refreshed keeps the short shape (``ok``,
-``refreshed_at`` null, stale); a board with ``enabled: false`` is ``excluded`` and never stale.
+``refreshed_at`` null, stale); a missing store is not created (every board has the short shape);
+a board with ``enabled: false`` is ``excluded`` and never stale.
 
 TODO(#30): ``undelivered_events`` is the outbox count.
 TODO(#23): ``eligible``, ``claimed``, ``pinned`` and ``skipped`` counts come with
@@ -19,6 +20,7 @@ from typing import Any
 from . import boardstate, failures, render
 from .cli import Context, Outcome
 from .store import Store
+from .store import exists as store_exists
 
 
 def _text(boards: list[dict[str, Any]]) -> str:
@@ -35,8 +37,11 @@ def boards(ctx: Context) -> Outcome:
     cfg = ctx.cfg
     names = [n for n, b in cfg.boards.items() if ctx.site is None or b.site == ctx.site]
     now = datetime.now(UTC)
-    with Store.open(now=now) as store, store.read() as conn:
-        states = [boardstate.board_state(conn, cfg, n, now) for n in names]
+    if store_exists():  # a missing store is not created by a read
+        with Store.open(now=now) as store, store.read() as conn:
+            states = [boardstate.board_state(conn, cfg, n, now) for n in names]
+    else:
+        states = [boardstate.board_state(None, cfg, n, now) for n in names]
     data: dict[str, Any] = {
         "count": len(states),
         "undelivered_events": 0,  # TODO(#30): the outbox

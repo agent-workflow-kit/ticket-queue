@@ -21,8 +21,11 @@ TODO(#32): board rows and member rows of removed, renamed or excluded boards are
 
 from __future__ import annotations
 
+import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from . import accounts, boardrun, boardstate, failures, leases, logs, render
@@ -30,6 +33,7 @@ from .cli import Context, Outcome
 from .exitcodes import EXIT_OK, TqError
 from .refresh import CommitCounts
 from .store import Store
+from .store import exists as store_exists
 
 
 def _now() -> datetime:
@@ -42,7 +46,6 @@ class _Ran:
     board: str
     already_running: bool = False
     run: boardrun.BoardRun | None = None
-    duration_ms: int = 0
 
 
 def _select(ctx: Context) -> list[str]:
@@ -62,8 +65,9 @@ def _select(ctx: Context) -> list[str]:
     ]
 
 
-def _whoami(ctx: Context, site: str, notes: list[str]) -> None:
-    with Store.open(now=_now()) as store:
+def _whoami(ctx: Context, site: str, notes: list[str], open_store: Callable[[], Store]) -> bool:
+    """Run ``whoami`` for ``site``; True when an account (fresh or stored) is known after it."""
+    with open_store() as store:
         found = accounts.refresh_account(
             store,
             site,
@@ -77,10 +81,17 @@ def _whoami(ctx: Context, site: str, notes: list[str]) -> None:
             f"whoami failed for site {site}; the stored account is used and may be out of date"
         )
     # no account at all: the boards of the site report me_unknown (boardstate)
+    return found.account is not None
 
 
 def _run_board(
-    ctx: Context, name: str, first: bool, log: logs.LogFile, done: set[str], notes: list[str]
+    ctx: Context,
+    name: str,
+    first: bool,
+    log: logs.LogFile,
+    done: dict[str, bool],
+    notes: list[str],
+    open_store: Callable[[], Store],
 ) -> _Ran:
     cfg = ctx.cfg
     site = cfg.boards[name].site
@@ -88,14 +99,12 @@ def _run_board(
 
     def go(lease: leases.Lease | None) -> _Ran:
         if site not in done:
-            done.add(site)
-            _whoami(ctx, site, notes)
-        started = _now()
+            done[site] = _whoami(ctx, site, notes, open_store)
         result = boardrun.run_board(
             board=name,
             site=site,
             cfg=cfg,
-            open_store=lambda: Store.open(now=_now()),
+            open_store=open_store,
             log=log,
             lease=lease,
             now=_now,
@@ -104,11 +113,11 @@ def _run_board(
             dry_run=ctx.dry_run,
             decision_ids=ctx.decision_ids,
         )
-        return _Ran(name, run=result, duration_ms=int((_now() - started).total_seconds() * 1000))
+        return _Ran(name, run=result)
 
     if ctx.dry_run:  # nothing is written, so no lease row either
         return go(None)
-    with Store.open(now=_now()) as store, leases.held(store, "refresh", name) as lease:
+    with open_store() as store, leases.held(store, "refresh", name) as lease:
         if lease is None:
             return _Ran(name, already_running=True)
         return go(lease)
@@ -124,9 +133,11 @@ def _final_status(ran: _Ran, shown: dict[str, Any]) -> str:
     return str(shown["status"])
 
 
-def _entry(ran: _Ran, shown: dict[str, Any], dry_run: bool) -> dict[str, Any]:
+def _entry(ran: _Ran, shown: dict[str, Any], dry_run: bool, me_known: bool) -> dict[str, Any]:
     entry = dict(shown)
     entry["already_running"] = ran.already_running
+    if dry_run and me_known:  # a real run stores the account this run's whoami just returned
+        entry["warnings"] = [w for w in entry["warnings"] if w["code"] != "me_unknown"]
     run = ran.run
     if run is None:
         return entry
@@ -141,7 +152,7 @@ def _entry(ran: _Ran, shown: dict[str, Any], dry_run: bool) -> dict[str, Any]:
     entry["pages"] = fetched.pages
     counts = run.commit.counts if run.commit is not None else CommitCounts()
     entry["counts"] = counts.to_json()
-    entry["duration_ms"] = ran.duration_ms
+    entry["duration_ms"] = run.duration_ms
     if counts.departures_unchecked:
         entry["warnings"] = [
             *entry["warnings"],
@@ -157,10 +168,20 @@ def _entry(ran: _Ran, shown: dict[str, Any], dry_run: bool) -> dict[str, Any]:
         lower = run.failure.lower_error
         if lower is not None:
             entry["lower_error"] = lower
+    elif dry_run:  # a real run clears the stored failure, so the entry shows none
+        entry.pop("error", None)
+        entry.pop("lower_error", None)
+        if "retry_after" in entry:
+            entry["retry_after"] = None
     return entry
 
 
-def _line(e: dict[str, Any]) -> str:
+def _line(e: dict[str, Any], dry_run: bool = False) -> str:
+    text = _plain_line(e)
+    return f"{text} (dry run)" if dry_run else text
+
+
+def _plain_line(e: dict[str, Any]) -> str:
     if e["already_running"]:
         return f"{e['board']} already running"
     if "fetch" not in e:
@@ -183,13 +204,34 @@ def refresh(ctx: Context) -> Outcome:
     firsts: dict[str | None, str] = {}
     for name in selected:
         firsts.setdefault(cfg.boards[name].site, name)
-    done: set[str] = set()
-    ran = [_run_board(ctx, n, firsts[cfg.boards[n].site] == n, log, done, notes) for n in selected]
+    done: dict[str, bool] = {}
+    # A dry run on a fresh state directory must create nothing, not even the directory: it works
+    # on a throwaway store that is deleted when the command ends.
+    scratch = (
+        tempfile.TemporaryDirectory(prefix="tq-dry-run-")
+        if ctx.dry_run and not store_exists()
+        else None
+    )
+    scratch_dir = Path(scratch.name) if scratch is not None else None
 
-    now = _now()
-    with Store.open(now=now) as store, store.read() as conn:
-        shown = [boardstate.board_state(conn, cfg, r.board, now) for r in ran]
-    entries = [_entry(r, s, ctx.dry_run) for r, s in zip(ran, shown, strict=True)]
+    def open_store() -> Store:
+        return Store.open(scratch_dir, now=_now())
+
+    try:
+        ran = [
+            _run_board(ctx, n, firsts[cfg.boards[n].site] == n, log, done, notes, open_store)
+            for n in selected
+        ]
+        now = _now()
+        with open_store() as store, store.read() as conn:
+            shown = [boardstate.board_state(conn, cfg, r.board, now) for r in ran]
+    finally:
+        if scratch is not None:
+            scratch.cleanup()
+    entries = [
+        _entry(r, s, ctx.dry_run, done.get(str(cfg.boards[r.board].site), False))
+        for r, s in zip(ran, shown, strict=True)
+    ]
 
     statuses = {
         r.board: str(e["status"])
@@ -232,5 +274,5 @@ def refresh(ctx: Context) -> Outcome:
         "boards": entries,
         "dry_run": ctx.dry_run,
     }
-    text = "".join(f"{render.sanitize_line(_line(e))}\n" for e in entries)
+    text = "".join(f"{render.sanitize_line(_line(e, ctx.dry_run))}\n" for e in entries)
     return Outcome(exit_code=exit_code, data=data, text=text, notes=notes)

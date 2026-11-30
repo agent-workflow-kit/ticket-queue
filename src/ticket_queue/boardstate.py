@@ -5,7 +5,10 @@ caller's read transaction and returns the members both commands share; ``refresh
 members of its own run (``already_running``, ``mode``, ``fetch``, ``counts``, ...) on top.
 
 A board with no stored row (never refreshed) keeps the short shape: ``status`` ok, ``refreshed_at``
-null, ``stale`` true. Only text this tool wrote reaches the output: the stored ``error_json`` is the
+null, ``stale`` true, and (in an existing store) the ``me_unknown`` warning while its site has no
+stored account. With no store at all (``conn`` is None: the state database does not exist yet) every
+board has the short shape and no warning, because nothing was ever stored to warn about.
+Only text this tool wrote reaches the output: the stored ``error_json`` is the
 fixed-message body of ``failures.Failure.error_body``.
 
 TODO(#23): ``eligible``, ``claimed``, ``pinned``, ``pinned_blocked`` and ``skipped`` need the
@@ -72,11 +75,13 @@ def _error(row: dict[str, Any]) -> dict[str, Any] | None:
     return body if isinstance(body, dict) else None
 
 
-def board_state(conn: sqlite3.Connection, cfg: Config, name: str, now: datetime) -> dict[str, Any]:
+def board_state(
+    conn: sqlite3.Connection | None, cfg: Config, name: str, now: datetime
+) -> dict[str, Any]:
     """The shared members of one configured board's entry (see the module docstring)."""
     board = cfg.boards[name]
     enabled = board.enabled
-    row = stored_state(conn, name)
+    row = stored_state(conn, name) if conn is not None else None
     refreshed = row.get("last_refresh_at") if row else None
     status = "excluded" if not enabled else (row.get("status") if row else None) or "ok"
     state: dict[str, Any] = {
@@ -88,6 +93,7 @@ def board_state(conn: sqlite3.Connection, cfg: Config, name: str, now: datetime)
     }
     warnings: list[dict[str, Any]] = []
     if row is not None:
+        assert conn is not None
         state["last_full_at"] = row.get("last_full_at")
         state["pool"] = conn.execute(
             "SELECT COUNT(*) FROM board_members WHERE board = ?", (name,)
@@ -101,7 +107,7 @@ def board_state(conn: sqlite3.Connection, cfg: Config, name: str, now: datetime)
                 state["lower_error"] = lower
     state["source"] = board.source.model_dump(exclude_none=True)
     state["rerank"] = "off" if not cfg.rerank_enabled(name) else "none"
-    if enabled:
+    if enabled and conn is not None:
         if (
             board.site is not None
             and not conn.execute(

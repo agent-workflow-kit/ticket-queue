@@ -202,3 +202,47 @@ def test_estimate_ambiguous_and_me_unknown_are_board_warnings(
     _, body = run_json(capsys, cfg, "boards")
     main = next(b for b in body["boards"] if b["board"] == "main")
     assert main["warnings"] == []
+
+
+def _tree(root: Path) -> list[str]:
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*")) if root.exists() else []
+
+
+def test_boards_on_a_fresh_state_dir_creates_nothing_and_keeps_the_short_shape(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import os
+
+    root = Path(os.environ["XDG_STATE_HOME"])
+    cfg = write_config(tmp_path, TWO_BOARDS)
+    before = _tree(root)
+    code, body = run_json(capsys, cfg, "boards")
+    assert code == 0 and _tree(root) == before and not (root / "ticket-queue").exists()
+    assert all(b["warnings"] == [] for b in body["boards"])  # no store: nothing is known to warn
+
+
+def test_boards_leave_a_populated_store_byte_identical(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ticket_queue import statedir
+
+    seed_pool(fakebin)
+    cfg = refresh_config(tmp_path)
+    run(capsys, cfg, "refresh")
+    files = sorted(statedir.state_directory().iterdir())
+    before = {p.name: p.read_bytes() for p in files}
+    assert run(capsys, cfg, "boards")[0] == 0
+    assert {p.name: p.read_bytes() for p in sorted(statedir.state_directory().iterdir())} == before
+
+
+def test_an_existing_store_without_an_account_still_warns_me_unknown(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from .test_failures import canned, err
+
+    seed_pool(fakebin, responses=[{**canned(12, err("unavailable")), "match": ["whoami"]}])
+    cfg = refresh_config(tmp_path)
+    run(capsys, cfg, "refresh")
+    _, body = run_json(capsys, cfg, "boards")
+    main = next(b for b in body["boards"] if b["board"] == "main")
+    assert "me_unknown" in [w["code"] for w in main["warnings"]]

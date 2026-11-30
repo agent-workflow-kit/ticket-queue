@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from ticket_queue import boardrun, cmd_refresh, leases
+from ticket_queue import boardrun, cmd_refresh, leases, statedir
 from ticket_queue.store import Store
 
 from .cmdhelpers import run
@@ -196,17 +196,126 @@ def test_a_stored_account_survives_a_failed_whoami_with_a_note_not_me_unknown(
 # --- dry run -----------------------------------------------------------------------------------
 
 
-def test_dry_run_on_a_fresh_store_commits_nothing(
+def test_dry_run_on_a_fresh_state_dir_writes_nothing_not_even_the_directory(
     tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
 ) -> None:
     seed_pool(fakebin)
     cfg = config(tmp_path)
+    state = statedir.state_directory()
+    assert not state.exists() and not state.parent.exists()
+    before = _tree(Path(os.environ["XDG_STATE_HOME"]))
     code, body, _ = refresh(capsys, cfg, "--dry-run")
     assert code == 0 and body["dry_run"] is True
     assert board(body, "main")["counts"]["upserted"] == 2  # the real counts
-    for table in ("tickets", "board_members", "boards", "accounts", "leases", "claims"):
-        assert rows(f"SELECT COUNT(*) FROM {table}") == [(0,)], table
-    assert log_records() == []
+    assert not state.exists()
+    assert _tree(Path(os.environ["XDG_STATE_HOME"])) == before
+
+
+def _tree(root: Path) -> list[str]:
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*")) if root.exists() else []
+
+
+def test_dry_run_hides_the_stored_failure_when_the_fetch_would_succeed(
+    tmp_path: Path,
+    fakebin: FakeBins,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = Clock(monkeypatch)
+    seed_pool(
+        fakebin,
+        responses=[
+            {
+                **canned(12, err("rate_limited", retry=90)),
+                "match": ["search", "--project=APP"],
+                "times": 1,
+            }
+        ],
+    )
+    cfg = config(tmp_path)
+    assert refresh(capsys, cfg)[0] == 12
+    clock.advance(seconds=120)  # the retry window has passed
+    before = dump()
+    code, body, _ = refresh(capsys, cfg, "--dry-run")
+    assert code == 0
+    main = board(body, "main")
+    assert main["status"] == "ok" and main["fetch"] == "complete"
+    assert "error" not in main and "lower_error" not in main and main["retry_after"] is None
+    validate_against("cli/refresh.json", body)
+    assert dump() == before  # the stored failure row stands
+
+
+def test_dry_run_on_a_fresh_store_does_not_warn_me_unknown_when_whoami_answers(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_pool(fakebin)
+    code, body, _ = refresh(capsys, config(tmp_path), "--dry-run")
+    assert code == 0
+    for name in ("main", "second"):
+        assert all(w["code"] != "me_unknown" for w in board(body, name)["warnings"])
+
+
+def test_dry_run_keeps_me_unknown_when_whoami_fails_and_nothing_is_stored(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_pool(fakebin, responses=[{"match": ["whoami"], "exit": 12, "stdout": err("unavailable")}])
+    code, body, _ = refresh(capsys, config(tmp_path), "--dry-run")
+    assert code == 0
+    assert "me_unknown" in [w["code"] for w in board(body, "main")["warnings"]]
+
+
+def test_dry_run_text_output_is_marked(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_pool(fakebin)
+    cfg = config(tmp_path)
+    code, out, _ = run(capsys, cfg, "refresh", "--dry-run")
+    assert code == 0 and all(line.endswith(" (dry run)") for line in out.splitlines()) and out
+    _, real, _ = run(capsys, cfg, "refresh")
+    assert "(dry run)" not in real
+
+
+def test_dry_run_of_a_held_board_reports_the_hold_and_calls_nothing(
+    tmp_path: Path,
+    fakebin: FakeBins,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = Clock(monkeypatch)
+    seed_pool(
+        fakebin,
+        responses=[
+            {
+                **canned(12, err("rate_limited", retry=90)),
+                "match": ["search", "--project=APP"],
+                "times": 1,
+            }
+        ],
+    )
+    cfg = config(tmp_path)
+    refresh(capsys, cfg)
+    clock.advance(seconds=30)
+    searches = sum(1 for a in fakebin.argvs("ticketctl") if "search" in a)
+    before = dump()
+    code, body, _ = refresh(capsys, cfg, "--dry-run")
+    assert code == 12
+    main = board(body, "main")
+    assert main["retry_after"] == 60 and main["status"] == "refresh_failed" and "fetch" not in main
+    assert main["already_running"] is False and "duration_ms" not in main
+    assert (
+        sum(1 for a in fakebin.argvs("ticketctl") if "search" in a) == searches + 1
+    )  # second only
+    assert dump() == before
+
+
+def test_the_output_duration_is_the_logged_duration(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_pool(fakebin)
+    code, body, _ = refresh(capsys, config(tmp_path))
+    assert code == 0
+    logged = {r["board"]: r["duration_ms"] for r in log_records() if r["event"] == "refresh"}
+    assert logged and all(board(body, n)["duration_ms"] == d for n, d in logged.items())
 
 
 def test_dry_run_leaves_a_populated_store_byte_identical(
@@ -251,7 +360,7 @@ def test_dry_run_reports_the_would_be_failure_and_stores_nothing(
         board(body, "main")["status"] == "refresh_failed"
         and board(body, "main")["fetch"] == "failed"
     )
-    assert rows("SELECT COUNT(*) FROM boards") == [(0,)] and log_records() == []
+    assert not statedir.state_directory().exists() and log_records() == []
 
 
 # --- failures and exit codes -------------------------------------------------------------------
@@ -576,6 +685,24 @@ def test_a_held_board_that_was_failing_does_not_make_the_run_exit_12(
         mine.release()
     assert code == 0 and board(body, "main")["already_running"] is True
     assert board(body, "main")["status"] == "refresh_failed"
+
+
+def test_an_already_running_board_stays_out_of_the_exit_12_details(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_pool(
+        fakebin, responses=[{**canned(12, err("forbidden")), "match": ["search", "--project=BCK"]}]
+    )
+    cfg = config(tmp_path)
+    with Store.open() as s:
+        mine = leases.try_acquire(s, "refresh", "main", heartbeat=False)
+    assert mine is not None
+    try:
+        code, body, _ = refresh(capsys, cfg)
+    finally:
+        mine.release()
+    assert code == 12 and board(body, "main")["already_running"] is True
+    assert [b["board"] for b in body["errors"][0]["details"]["boards"]] == ["second"]
 
 
 def _start(cfg: Path, home: Path, *args: str) -> subprocess.Popen[str]:

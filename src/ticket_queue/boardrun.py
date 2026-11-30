@@ -36,6 +36,7 @@ class BoardRun:
     commit: refresh.CommitResult | None = None
     failure: failures.Failure | None = None
     transition: failures.Transition | None = None  # the stored status change of a failure
+    duration_ms: int = 0  # the run's duration: the one the refresh log record carries too
 
 
 def _ms(started: float) -> int:
@@ -83,6 +84,7 @@ def run_board(
         assert fetched.failure is not None
         failure = failures.classify(fetched.failure)
         transition = None
+        duration = _ms(started)
         if not dry_run:
             with open_store() as store, store.write() as tx:
                 if lease is not None:
@@ -94,10 +96,12 @@ def run_board(
                         "actor": refresh.ACTOR,
                         "actor_source": refresh.ACTOR_SOURCE,
                         "decision_ids": list(decision_ids),
-                        **refresh.failure_record(fetched, failure, duration_ms=_ms(started)),
+                        **refresh.failure_record(fetched, failure, duration_ms=duration),
                     },
                 )
-        return BoardRun(board, fetched=fetched, failure=failure, transition=transition)
+        return BoardRun(
+            board, fetched=fetched, failure=failure, transition=transition, duration_ms=duration
+        )
 
     with open_store() as store, store.read() as conn:
         keys = departures.reread_keys(
@@ -106,9 +110,10 @@ def run_board(
         )  # fmt: skip
     reread = departures.reread(site, keys, ticketctl=cfg.ticketctl, now=now)
 
+    duration = _ms(started)
     with open_store() as store:
         commit = refresh.commit_board(
             store, fetched, hidden=hidden, lease=lease, log=log, departures=reread,
-            dry_run=dry_run, decision_ids=decision_ids, duration_ms=_ms(started),
+            dry_run=dry_run, decision_ids=decision_ids, duration_ms=duration,
         )  # fmt: skip
-    return BoardRun(board, fetched=fetched, rereads=reread, commit=commit)
+    return BoardRun(board, fetched=fetched, rereads=reread, commit=commit, duration_ms=duration)
