@@ -394,6 +394,7 @@ HANDLERS: dict[str, Handler] = {spec.key: _not_implemented(spec) for spec in SPE
 HANDLERS["export"] = _export
 HANDLERS["boards"] = _lazy("cmd_boards", "boards")
 HANDLERS["validate"] = _lazy("cmd_validate", "validate")
+HANDLERS["refresh"] = _lazy("cmd_refresh", "refresh")
 for _name in ("pin", "unpin", "move", "skip", "unskip"):
     HANDLERS[_name] = _lazy("manual", _name)
 

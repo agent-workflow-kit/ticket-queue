@@ -39,7 +39,7 @@ from .store import Store, Tx, format_ts
 
 # Departure re-reads (step 3): the fetch phase's ``DepartureResult`` is applied in ``_commit``
 # between the upserts and the removal; the failure table is ``failures.py``.
-# TODO(#21): the refresh command, --dry-run output and the boards output.
+# The refresh command (cmd_refresh.py) wires these pieces together (issue #21).
 # TODO(#30): write a ``post-release`` outbox event for every ``ended_claims`` record below.
 # todo(#32): delete board_members/boards rows of removed, renamed or disabled boards (prune, or
 #   the next refresh); ``commit_board`` only maintains the boards it is given.

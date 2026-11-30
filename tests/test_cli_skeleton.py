@@ -78,6 +78,7 @@ def test_registry_matches_the_interface_command_table() -> None:
 IMPLEMENTED = {
     "boards",
     "validate",
+    "refresh",
     "export",
     "cron install",
     "cron uninstall",

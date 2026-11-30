@@ -122,3 +122,127 @@ def test_invalid_config_exits_2_naming_the_key(
     code, body = run_json(capsys, config, "boards")
     assert code == 2
     assert "boards.a.weights.priority" in body["error"]["message"]
+
+
+# --- stored state (issue #21) ---------------------------------------------------------------
+
+from datetime import UTC, datetime, timedelta  # noqa: E402
+
+from ticket_queue.store import Store, format_ts  # noqa: E402
+
+from .fakes import FakeBins, ticket  # noqa: E402
+from .refreshhelpers import config as refresh_config  # noqa: E402
+from .refreshhelpers import seed_pool  # noqa: E402
+
+
+def test_boards_read_the_refreshed_state(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_pool(fakebin)
+    cfg = refresh_config(tmp_path)
+    assert run(capsys, cfg, "refresh")[0] == 0
+    code, body = run_json(capsys, cfg, "boards")
+    assert code == 0
+    validate_against("cli/boards.json", body)
+    main = next(b for b in body["boards"] if b["board"] == "main")
+    assert (main["status"], main["stale"], main["pool"], main["warnings"]) == ("ok", False, 2, [])
+    assert main["last_full_at"] is not None and main["retry_after"] is None
+    off = next(b for b in body["boards"] if b["board"] == "off")
+    assert off["status"] == "excluded" and off["stale"] is False
+    assert body["stale"] is False and body["complete"] is True
+
+
+def test_a_board_goes_stale_after_stale_after(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_pool(fakebin)
+    cfg = refresh_config(tmp_path)
+    run(capsys, cfg, "refresh")
+    old = format_ts(datetime.now(UTC) - timedelta(minutes=31))
+    with Store.open() as s, s.write() as tx:
+        tx.conn.execute("UPDATE boards SET last_refresh_at = ? WHERE name = 'main'", (old,))
+    _, body = run_json(capsys, cfg, "boards")
+    stale = {b["board"]: b["stale"] for b in body["boards"]}
+    assert stale == {"main": True, "off": False, "second": False} and body["stale"] is True
+
+
+def test_a_failed_board_shows_error_retry_after_and_marks_the_output_incomplete(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from .test_failures import canned, err
+
+    seed_pool(
+        fakebin,
+        responses=[
+            {**canned(12, err("rate_limited", retry=90)), "match": ["search", "--project=APP"]}
+        ],
+    )
+    cfg = refresh_config(tmp_path)
+    assert run(capsys, cfg, "refresh")[0] == 12
+    code, body = run_json(capsys, cfg, "boards")
+    assert code == 0  # boards exits 0 whenever config and store can be read
+    main = next(b for b in body["boards"] if b["board"] == "main")
+    assert main["status"] == "refresh_failed" and main["error"]["code"] == "lower_failed"
+    assert 0 < main["retry_after"] <= 90 and main["lower_error"]["code"] == "rate_limited"
+    assert body["complete"] is False
+    validate_against("cli/boards.json", body)
+
+
+def test_estimate_ambiguous_and_me_unknown_are_board_warnings(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fakebin.scenario("ticketctl", tickets=[ticket("APP-1", estimate=None, incomplete=["estimate"])])
+    cfg = refresh_config(tmp_path)
+    run(capsys, cfg, "refresh", "--board", "main")
+    _, body = run_json(capsys, cfg, "boards")
+    main = next(b for b in body["boards"] if b["board"] == "main")
+    assert {"estimate_ambiguous"} <= {w["code"] for w in main["warnings"]}
+    seed_pool(fakebin)  # the fake now has an account: whoami is stored by the next refresh
+    run(capsys, cfg, "refresh", "--board", "main", "--full")
+    _, body = run_json(capsys, cfg, "boards")
+    main = next(b for b in body["boards"] if b["board"] == "main")
+    assert main["warnings"] == []
+
+
+def _tree(root: Path) -> list[str]:
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*")) if root.exists() else []
+
+
+def test_boards_on_a_fresh_state_dir_creates_nothing_and_keeps_the_short_shape(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import os
+
+    root = Path(os.environ["XDG_STATE_HOME"])
+    cfg = write_config(tmp_path, TWO_BOARDS)
+    before = _tree(root)
+    code, body = run_json(capsys, cfg, "boards")
+    assert code == 0 and _tree(root) == before and not (root / "ticket-queue").exists()
+    assert all(b["warnings"] == [] for b in body["boards"])  # no store: nothing is known to warn
+
+
+def test_boards_leave_a_populated_store_byte_identical(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ticket_queue import statedir
+
+    seed_pool(fakebin)
+    cfg = refresh_config(tmp_path)
+    run(capsys, cfg, "refresh")
+    files = sorted(statedir.state_directory().iterdir())
+    before = {p.name: p.read_bytes() for p in files}
+    assert run(capsys, cfg, "boards")[0] == 0
+    assert {p.name: p.read_bytes() for p in sorted(statedir.state_directory().iterdir())} == before
+
+
+def test_an_existing_store_without_an_account_still_warns_me_unknown(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from .test_failures import canned, err
+
+    seed_pool(fakebin, responses=[{**canned(12, err("unavailable")), "match": ["whoami"]}])
+    cfg = refresh_config(tmp_path)
+    run(capsys, cfg, "refresh")
+    _, body = run_json(capsys, cfg, "boards")
+    main = next(b for b in body["boards"] if b["board"] == "main")
+    assert "me_unknown" in [w["code"] for w in main["warnings"]]
