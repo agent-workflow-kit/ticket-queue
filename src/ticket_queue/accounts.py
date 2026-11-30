@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -95,6 +95,11 @@ def _text(value: Any) -> str | None:
 
 def _clock() -> datetime:
     return datetime.now(UTC)
+
+
+# The one shape of ``fetched_at`` (``format_ts`` output); any other stored stamp is malformed.
+_TS = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+_TS_GLOB = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z"
 
 
 def _invalid(site: str, reason: str, message: str) -> WhoamiResult:
@@ -183,7 +188,8 @@ def save_account(tx: Tx, account: Account) -> None:
     if not _valid(account):
         raise ValueError("invalid account")
     newer = tx.conn.execute(
-        "SELECT 1 FROM accounts WHERE site = ? AND typeof(fetched_at) = 'text' AND fetched_at > ?",
+        "SELECT 1 FROM accounts WHERE site = ? AND typeof(fetched_at) = 'text' "
+        f"AND fetched_at GLOB '{_TS_GLOB}' AND fetched_at > ?",
         (account.site, account.fetched_at),
     ).fetchone()
     if newer is not None:  # a later run already stored a newer answer: keep it (and one row)
@@ -215,6 +221,7 @@ def stored_account(conn: sqlite3.Connection, site: str) -> Account | None:
         not isinstance(ident, str)
         or not (display is None or isinstance(display, str))
         or not isinstance(fetched, str)
+        or _TS.fullmatch(fetched) is None
         or row_site != site
         or not _valid(account)
     ):
@@ -245,6 +252,7 @@ def refresh_account(
     ticketctl: Ticketctl,
     refresh: bool = False,
     persist: bool = True,
+    clock: Callable[[], datetime] = _clock,
 ) -> SiteAccount:
     """Read the site's account once: store a good answer, else keep the stored account.
 
@@ -255,7 +263,7 @@ def refresh_account(
     if res.account is not None:
         # Stamp when the call returned, not at command start: a slower, older run must not
         # overwrite a newer account (save_account keeps the newer row).
-        account = replace(res.account, fetched_at=format_ts(_clock()))
+        account = replace(res.account, fetched_at=format_ts(clock()))
         if persist:
             with store.write() as tx:
                 save_account(tx, account)

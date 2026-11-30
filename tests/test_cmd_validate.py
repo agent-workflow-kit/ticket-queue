@@ -762,6 +762,23 @@ def test_field_problems_fail_the_fields_check_and_name_only_the_logical_fields(
     assert "EVIL" not in out and checks(body)["whoami.main"]["ok"] is True
 
 
+def test_logical_field_names_echo_dotted_and_uppercase_but_not_hostile_ones(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fakebin.scenario(
+        "ticketctl",
+        field_problems=[
+            {"logical": "Story.Points_2", "problem": "missing"},
+            {"logical": "bad\x1b[31mname", "problem": "missing"},
+        ],
+    )
+    config = write_config(tmp_path, ONE_BOARD)
+    _, out, _ = run(capsys, config, "validate", "--json")
+    message = checks(json.loads(out))["fields.main"]["message"]
+    assert "Story.Points_2" in message and "?" in message
+    assert "\x1b" not in out and "bad" not in out
+
+
 def test_a_failed_fields_check_call_fails_the_check(
     tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
 ) -> None:

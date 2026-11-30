@@ -41,7 +41,10 @@ SIBLING_TIMEOUT = 30.0  # seconds for one ``--version`` call (only)
 # One ``fields check`` call: above ticketctl's own 120 s whole-command deadline, so ticketctl
 # reports its ``timeout`` envelope before this tool kills it.
 FIELDS_CHECK_TIMEOUT = 130.0
-_LOGICAL = re.compile(r"[a-z][a-z0-9_]{0,63}")  # ticketctl's snake-case field name grammar
+# Wider than ticketctl's pinned field-name grammar (display names may be dotted or mixed case).
+_LOGICAL = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,63}")
+    r"[A-Za-z_][A-Za-z0-9_.]{0,63}"
+)  # wider than ticketctl's pinned grammar
 MESSAGE_MAX = 1024  # schemas/defs.json: check and warning messages
 GOALS_CAP = inputfile.GOALS_CAP
 _VERSION = re.compile(r"^(?P<tool>[a-z-]+) (?P<version>[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})$")

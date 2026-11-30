@@ -509,8 +509,7 @@ def test_a_changed_account_is_replaced_and_stamped_when_the_call_returns(
     with store.write() as tx:
         accounts.save_account(tx, acct(account_id="old"))
     scripted(monkeypatch, who(account_id="new"))
-    monkeypatch.setattr(accounts, "_clock", lambda: LATER)
-    res = accounts.refresh_account(store, "main", ticketctl=Ticketctl())
+    res = accounts.refresh_account(store, "main", ticketctl=Ticketctl(), clock=lambda: LATER)
     with store.read() as conn:
         row = accounts.stored_account(conn, "main")
     assert row is not None and row.account_id == "new"
@@ -524,12 +523,36 @@ def test_a_run_that_fetched_earlier_does_not_overwrite_a_newer_account(
     with store.write() as tx:
         accounts.save_account(tx, accounts.Account("main", "newer", None, "2026-11-29T14:00:00Z"))
     scripted(monkeypatch, who(account_id="older"))
-    monkeypatch.setattr(accounts, "_clock", lambda: LATER)  # 13:00, before the stored 14:00
-    res = accounts.refresh_account(store, "main", ticketctl=Ticketctl())
+    # 13:00, before the stored 14:00
+    res = accounts.refresh_account(store, "main", ticketctl=Ticketctl(), clock=lambda: LATER)
     assert res.fresh and res.account_id == "older"
     with store.read() as conn:
         assert accounts.account_id(conn, "main") == "newer"
         assert conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 1
+
+
+def test_a_malformed_stored_stamp_does_not_block_a_fresh_write(store: Store) -> None:
+    with store.write() as tx:
+        tx.conn.execute(
+            "INSERT INTO accounts(site, account_id, display_name, fetched_at) "
+            "VALUES ('main', 'old', NULL, 'zzz')"
+        )
+    with store.read() as conn:
+        assert accounts.stored_account(conn, "main") is None
+    with store.write() as tx:
+        accounts.save_account(tx, acct(account_id="fresh"))
+    with store.read() as conn:
+        row = accounts.stored_account(conn, "main")
+        assert row is not None and row.account_id == "fresh"
+        assert conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 1
+
+
+def test_a_far_future_well_formed_stamp_is_still_kept(store: Store) -> None:
+    with store.write() as tx:
+        accounts.save_account(tx, accounts.Account("main", "future", None, "2999-01-01T00:00:00Z"))
+        accounts.save_account(tx, acct(account_id="now"))
+    with store.read() as conn:
+        assert accounts.account_id(conn, "main") == "future"
 
 
 def test_save_account_keeps_one_row_when_it_skips_a_stale_write(store: Store) -> None:
