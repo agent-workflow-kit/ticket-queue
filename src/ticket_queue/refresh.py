@@ -4,7 +4,8 @@ The fetch phase lives in ``fetch.py`` (``fetch_board`` returns a ``FetchResult``
 holds the commit phase (docs/interface.md, refresh, steps 2 and 4 plus the board's bookkeeping):
 
 ``commit_board`` applies one board's ``FetchResult`` in ONE ``BEGIN IMMEDIATE`` transaction and
-makes no ticketctl call. Inside it, in this order: the lease is asserted (a lost lease is exit 12 and
+makes no ticketctl call. Inside it, in this order: the lease is asserted (a lost lease is exit 12
+and
 nothing is written), a changed ``hidden.*`` config is swept (tombstones, and the re-rank results
 that name them are dropped), every fetched ticket goes through the single writer
 (``ticketstore.write_ticket``, in key order so the result never depends on page order), a complete
