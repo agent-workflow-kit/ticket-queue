@@ -689,6 +689,88 @@ def test_concurrent_processes_open_a_fresh_store_and_share_one_seq_counter(
     assert mode(d) == 0o700 and mode(d / "state.db") == 0o600
 
 
+OPEN_ONCE = """
+import sys
+from pathlib import Path
+from ticket_queue.store import Store
+Store.open(Path(sys.argv[1]), busy_timeout_ms=300).close()
+"""
+
+
+def _open_while_another_process_migrates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, between_pragmas: bool
+) -> Path:
+    """Open a fresh store while a second process opens (and so migrates) the same directory in the
+    middle of the first one's header probes. No timing: the hook waits for that process to exit.
+    With one read snapshot it cannot commit meanwhile and gives up on its short busy timeout."""
+    d = state(tmp_path)
+    fired = False
+    real = store._version
+
+    def hook() -> None:
+        nonlocal fired
+        if fired:
+            return
+        fired = True
+        other = run_child(OPEN_ONCE, str(d), home=tmp_path)
+        try:
+            other.communicate(timeout=120)
+        finally:
+            if other.poll() is None:
+                other.kill()  # exactly the process this test started
+                other.wait(timeout=30)
+
+    def version(conn: sqlite3.Connection) -> tuple[int, int]:
+        if not between_pragmas:
+            result = real(conn)
+            hook()
+            return result
+        app = int(conn.execute("PRAGMA application_id").fetchone()[0])
+        hook()
+        return app, int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+    monkeypatch.setattr(store, "_version", version)
+    with Store.open(d, now=NOW) as s, s.read() as conn:
+        assert store.get_meta(conn, "seq") == "0"
+    monkeypatch.undo()
+    assert user_version(d / "state.db") == store.SCHEMA_VERSION
+    return d
+
+
+def test_a_migration_between_the_two_header_pragmas_does_not_make_the_store_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _open_while_another_process_migrates(tmp_path, monkeypatch, between_pragmas=True)
+
+
+def test_a_migration_between_the_header_and_the_table_probe_does_not_make_the_store_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _open_while_another_process_migrates(tmp_path, monkeypatch, between_pragmas=False)
+
+
+def test_a_busy_probe_inside_the_snapshot_is_rolled_back_and_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = store._version
+    calls: list[bool] = []
+
+    def version(conn: sqlite3.Connection) -> tuple[int, int]:
+        calls.append(conn.in_transaction)
+        if len(calls) == 1:
+            exc = sqlite3.OperationalError("database is locked")
+            exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise exc
+        return real(conn)
+
+    monkeypatch.setattr(store, "_version", version)
+    d = state(tmp_path)
+    with Store.open(d, now=NOW) as s, s.read() as conn:
+        assert store.get_meta(conn, "seq") == "0"
+    assert calls[:2] == [True, True]  # the probes run in the read transaction, then again
+    assert user_version(d / "state.db") == store.SCHEMA_VERSION
+
+
 ONE_WRITE = """
 import sys
 from pathlib import Path

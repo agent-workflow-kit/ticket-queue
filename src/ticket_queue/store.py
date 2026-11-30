@@ -579,26 +579,39 @@ def _check_ours(conn: sqlite3.Connection, version: int, directory: Path) -> None
 
 
 def _classify(conn: sqlite3.Connection, directory: Path) -> int:
-    """Check the file is ours or fresh; return its version (0 for a fresh file)."""
+    """Check the file is ours or fresh; return its version (0 for a fresh file).
+
+    Every probe reads one snapshot: another process may migrate a fresh file between two
+    autocommit statements, and mixed before/after reads look like a file that is not ours. The
+    read transaction ends here, before the WAL switch and the migration (neither can run in one)."""
     try:
-        app, version = _version(conn)  # raises for a file that is not a database
-        if app != APPLICATION_ID:
-            # not ours, whatever its user_version: never migrated, never called "newer"
-            if app != 0 or version != 0:
-                raise _unreadable(directory)
-            if conn.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]:
-                raise _unreadable(directory)
-            return 0
-        if version > SCHEMA_VERSION:
-            raise _newer(version)
-        if version == 0:
-            if conn.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]:
-                raise _unreadable(directory)
-            return 0
-        _check_ours(conn, version, directory)
-        return version
+        conn.execute("BEGIN")  # deferred: the first read fixes the snapshot for all the probes
+        try:
+            return _classify_snapshot(conn, directory)
+        finally:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
     except sqlite3.Error as exc:
         raise _probe_failure(exc, directory) from None
+
+
+def _classify_snapshot(conn: sqlite3.Connection, directory: Path) -> int:
+    app, version = _version(conn)  # raises for a file that is not a database
+    if app != APPLICATION_ID:
+        # not ours, whatever its user_version: never migrated, never called "newer"
+        if app != 0 or version != 0:
+            raise _unreadable(directory)
+        if conn.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]:
+            raise _unreadable(directory)
+        return 0
+    if version > SCHEMA_VERSION:
+        raise _newer(version)
+    if version == 0:
+        if conn.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]:
+            raise _unreadable(directory)
+        return 0
+    _check_ours(conn, version, directory)
+    return version
 
 
 def _set_wait(conn: sqlite3.Connection, deadline: float) -> None:
