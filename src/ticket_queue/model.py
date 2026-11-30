@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -90,3 +91,10 @@ def from_row(site: str, key: str, row: Any) -> StoredTicket:
         last_seen=row[9],
         updated_remote=row[10],
     )
+
+
+def load_all(conn: sqlite3.Connection) -> Iterator[StoredTicket]:
+    """Every stored row, tombstones included, in ``(site, key)`` order."""
+    rows = conn.execute(f"SELECT site, key, {_COLUMNS} FROM tickets ORDER BY site, key")
+    for row in rows:
+        yield from_row(row[0], row[1], row[2:])

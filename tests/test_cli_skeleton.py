@@ -79,6 +79,8 @@ IMPLEMENTED = {
     "boards",
     "validate",
     "refresh",
+    "list",
+    "show",
     "export",
     "cron install",
     "cron uninstall",

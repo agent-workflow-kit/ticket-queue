@@ -8,8 +8,8 @@ called again, and the board warnings. A board never refreshed keeps the short sh
 a board with ``enabled: false`` is ``excluded`` and never stale.
 
 TODO(#30): ``undelivered_events`` is the outbox count.
-TODO(#23): ``eligible``, ``claimed``, ``pinned`` and ``skipped`` counts come with
-the candidate evaluation of the read commands.
+``eligible``, ``claimed``, ``pinned``, ``pinned_blocked`` and ``skipped`` are counted from the
+same evaluation as ``list`` (``readview``), so the two agree.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from . import boardstate, failures, render
+from . import boardstate, failures, readview, render
 from .cli import Context, Outcome
 from .store import Store
 from .store import exists as store_exists
@@ -39,7 +39,12 @@ def boards(ctx: Context) -> Outcome:
     now = datetime.now(UTC)
     if store_exists():  # a missing store is not created by a read
         with Store.open(now=now) as store, store.read() as conn:
-            states = [boardstate.board_state(conn, cfg, n, now) for n in names]
+            enabled = [n for n, b in cfg.boards.items() if b.enabled]
+            counts = readview.load(conn, ctx, now, enabled).counts()
+            states = [
+                boardstate.board_state(conn, cfg, n, now, counts=counts.get(n, boardstate.ZERO))
+                for n in names
+            ]
     else:
         states = [boardstate.board_state(None, cfg, n, now) for n in names]
     data: dict[str, Any] = {

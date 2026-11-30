@@ -1,0 +1,245 @@
+"""The evaluated pools the read commands print (``list``, ``show``, ``boards`` counts; issue #23).
+
+``load`` reads, inside the caller's one read transaction, every stored ticket that a selected board
+owns (plus any extra keys, a ticket in no pool for ``show``), joins the claim, pin, skip, failure
+and account rows, evaluates the rules and the deterministic score with the owner board's settings,
+and returns the ``ordering.rank`` of them. Nothing is written: a claim, pin or skip past its end is
+simply not live (``rules.is_live`` at the command's one ``now``).
+
+Ownership is computed when read: the first enabled board, in config order, with a member row.
+Member rows of an excluded or removed board are ignored. A ticket the ``hidden`` rule fails (a
+tombstone, or a row the current config hides) is never part of a view: it is not printed and not
+counted; ``View.hidden`` names the extra keys that were dropped so ``show`` can refuse them.
+
+A pin is "pinned" (``StoreFacts.pinned``, the pin tier, the query field) only when it is live and
+an enabled board owns the ticket; a live pin of a ticket in no pool is dormant, reported by the
+pin object (``manual._pin_object``) and nothing else (coordinator decision of the #22 review).
+
+TODO(#34): a stored re-rank result sets ``Candidate.effective_score`` and ``rerank_index`` here.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from . import accounts, model
+from .cli import Context
+from .exitcodes import TqError
+from .hiddenrules import HiddenRules
+from .ordering import Ranked, make_candidate, rank
+from .rules import RuleInputs, StoreFacts, is_live
+from .scoring import ScoreSettings
+
+Ident = tuple[str, str]
+
+
+@dataclass(frozen=True)
+class ClaimRow:
+    claimed_key: str | None
+    holder: str | None
+    labels: tuple[str, ...]  # ``k=v`` strings
+    claimed_at: str
+    renewed_at: str
+    expires_at: str
+    ttl_s: int
+
+
+@dataclass(frozen=True)
+class PinRow:
+    position: int  # 1-based rank among the live pins, by stored ``pin_position``
+    created_at: str
+    expires_at: str | None
+
+
+@dataclass(frozen=True)
+class SkipRow:
+    source: str
+    reason: str | None
+    until: str | None
+    created_at: str
+
+
+@dataclass(frozen=True)
+class Joined:
+    """What the store says about one ticket outside its row (live rows only)."""
+
+    claim: ClaimRow | None
+    pin: PinRow | None
+    skip: SkipRow | None
+    failures: int
+    account_id: str | None
+
+
+@dataclass
+class View:
+    now: datetime
+    ranked: list[Ranked]  # the full order of the loaded set, the ineligible tail included
+    joined: dict[Ident, Joined]
+    hidden: set[Ident]  # requested extra keys that the hidden rule dropped
+
+    def of(self, r: Ranked) -> Joined:
+        t = r.candidate.ticket
+        return self.joined[(t.site, t.key)]
+
+    def find(self, site: str, key: str) -> Ranked | None:
+        for r in self.ranked:
+            t = r.candidate.ticket
+            if (t.site, t.key) == (site, key):
+                return r
+        return None
+
+    def counts(self) -> dict[str, dict[str, int]]:
+        """Per owner board: the ``eligible``, ``claimed``, ``pinned``, ``pinned_blocked`` and
+        ``skipped`` numbers of ``board_state`` (``pinned``: a live pin no hard rule blocks)."""
+        out: dict[str, dict[str, int]] = {}
+        for r in self.ranked:
+            c = r.candidate
+            if c.board is None:
+                continue
+            n = out.setdefault(
+                c.board,
+                {"eligible": 0, "claimed": 0, "pinned": 0, "pinned_blocked": 0, "skipped": 0},
+            )
+            j = self.of(r)
+            n["eligible"] += r.position is not None
+            n["claimed"] += j.claim is not None
+            n["skipped"] += j.skip is not None
+            if c.eligibility.pinned_blocked:
+                n["pinned_blocked"] += 1
+            elif c.pin_index is not None:
+                n["pinned"] += 1
+        return out
+
+
+def select_boards(ctx: Context) -> list[str]:
+    """The boards a ``--board`` / ``--site`` selection names (enabled ones, in config order)."""
+    cfg = ctx.cfg
+    wanted: str | None = ctx.args.board
+    if wanted is not None:
+        found = cfg.boards.get(wanted)
+        if found is None:
+            raise TqError("not_found", f"board {wanted} is not configured")
+        if not found.enabled:
+            raise TqError("not_found", f"board {wanted} is excluded (enabled: false)")
+        if ctx.site is not None and found.site != ctx.site:
+            raise TqError("not_found", f"board {wanted} is not on site {ctx.site}")
+        return [wanted]
+    return [
+        n for n, b in cfg.boards.items() if b.enabled and (ctx.site is None or b.site == ctx.site)
+    ]
+
+
+def _labels(raw: Any) -> tuple[str, ...]:
+    try:
+        items = json.loads(raw)
+    except (TypeError, ValueError):
+        return ()
+    return tuple(i for i in items if isinstance(i, str)) if isinstance(items, list) else ()
+
+
+def _owners(conn: sqlite3.Connection, order: Sequence[str]) -> dict[Ident, str]:
+    rank_of = {name: i for i, name in enumerate(order)}
+    best: dict[Ident, str] = {}
+    for site, key, board in conn.execute("SELECT site, key, board FROM board_members"):
+        if board not in rank_of:
+            continue
+        held = best.get((site, key))
+        if held is None or rank_of[board] < rank_of[held]:
+            best[(site, key)] = board
+    return best
+
+
+def _live_rows(
+    conn: sqlite3.Connection, now: datetime
+) -> tuple[dict[Ident, ClaimRow], dict[Ident, PinRow], dict[Ident, SkipRow], dict[Ident, int]]:
+    claims: dict[Ident, ClaimRow] = {}
+    for r in conn.execute(
+        "SELECT site, key, claimed_key, holder, labels_json, claimed_at, renewed_at, expires_at, "
+        "ttl_s FROM claims"
+    ):
+        if is_live(r[7], now):
+            claims[(r[0], r[1])] = ClaimRow(r[2], r[3], _labels(r[4]), r[5], r[6], r[7], r[8])
+    pins: dict[Ident, PinRow] = {}
+    live = [
+        r
+        for r in conn.execute(
+            "SELECT site, key, pin_position, created_at, expires_at FROM pins ORDER BY pin_position"
+        )
+        if is_live(r[4], now)
+    ]
+    for rank_, r in enumerate(live, start=1):  # a lapsed, unswept pin leaves no gap
+        pins[(r[0], r[1])] = PinRow(rank_, r[3], r[4])
+    skips: dict[Ident, SkipRow] = {}
+    for r in conn.execute('SELECT site, key, source, reason, "until", created_at FROM skips'):
+        if is_live(r[4], now):
+            skips[(r[0], r[1])] = SkipRow(r[2], r[3], r[4], r[5])
+    failures = {
+        (r[0], r[1]): int(r[2])
+        for r in conn.execute("SELECT site, key, consecutive_failures FROM ticket_state")
+    }
+    return claims, pins, skips, failures
+
+
+def load(
+    conn: sqlite3.Connection,
+    ctx: Context,
+    now: datetime,
+    scope: Iterable[str],
+    extra: Iterable[Ident] = (),
+) -> View:
+    """The evaluated and ranked tickets owned by the boards of ``scope`` and the ``extra`` keys."""
+    cfg = ctx.cfg
+    order = [n for n, b in cfg.boards.items() if b.enabled]
+    owners = _owners(conn, order)
+    chosen = set(scope)
+    extra_keys = set(extra)
+    wanted = {k for k, b in owners.items() if b in chosen} | extra_keys
+    claims, pins, skips, failures = _live_rows(conn, now)
+    sites = {site for site, _ in wanted}
+    account_of = accounts.account_ids(conn, sorted(sites))
+    hidden = HiddenRules(projects=cfg.hidden.projects, labels=cfg.hidden.labels)
+    settings = {n: ScoreSettings.from_board(cfg.boards[n]) for n in order}
+    default_settings = ScoreSettings.default()
+    candidates = []
+    joined: dict[Ident, Joined] = {}
+    dropped: set[Ident] = set()
+    for t in model.load_all(conn):
+        ident = (t.site, t.key)
+        if ident not in wanted:
+            continue
+        board = owners.get(ident)
+        account_id = account_of.get(t.site)
+        inputs = (
+            RuleInputs.for_board(cfg.boards[board], hidden, account_id)
+            if board is not None
+            else RuleInputs.default(hidden, account_id)
+        )
+        pin = pins.get(ident)
+        facts = StoreFacts(
+            claimed=ident in claims,
+            skipped=ident in skips,
+            pinned=pin is not None and board is not None,
+        )
+        c = make_candidate(
+            t,
+            board=board,
+            inputs=inputs,
+            facts=facts,
+            settings=settings[board] if board is not None else default_settings,
+            account_id=account_id,
+            now=now,
+            pin_index=None if pin is None else pin.position - 1,
+        )
+        if c.eligibility.verdicts["hidden"].result != "pass":
+            dropped.add(ident)
+            continue
+        candidates.append(c)
+        joined[ident] = Joined(
+            claims.get(ident), pin, skips.get(ident), failures.get(ident, 0), account_id
+        )
+    return View(now, rank(candidates), joined, dropped & extra_keys)
