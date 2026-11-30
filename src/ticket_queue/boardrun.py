@@ -14,7 +14,8 @@ around it (board selection, ``whoami``, the lease, the output and the exit code)
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -37,6 +38,10 @@ class BoardRun:
     transition: failures.Transition | None = None  # the stored status change of a failure
 
 
+def _ms(started: float) -> int:
+    return max(0, int((time.monotonic() - started) * 1000))
+
+
 def run_board(
     *,
     board: str,
@@ -49,6 +54,7 @@ def run_board(
     full: bool = False,
     unowned_claims: bool = False,
     dry_run: bool = False,
+    decision_ids: Sequence[str] = (),
 ) -> BoardRun:
     """Refresh ``board`` of ``site`` (see the module docstring).
 
@@ -56,6 +62,7 @@ def run_board(
     the fetch); ``unowned_claims`` is true on the first selected board of the site. ``tool_missing``
     propagates as ``TqError``.
     """
+    started = time.monotonic()
     config = cfg.boards[board]
     if not config.enabled:
         raise ValueError(f"board {board} is not enabled")
@@ -86,8 +93,8 @@ def run_board(
                     {
                         "actor": refresh.ACTOR,
                         "actor_source": refresh.ACTOR_SOURCE,
-                        "decision_ids": [],
-                        **refresh.failure_record(fetched, failure),
+                        "decision_ids": list(decision_ids),
+                        **refresh.failure_record(fetched, failure, duration_ms=_ms(started)),
                     },
                 )
         return BoardRun(board, fetched=fetched, failure=failure, transition=transition)
@@ -101,6 +108,7 @@ def run_board(
 
     with open_store() as store:
         commit = refresh.commit_board(
-            store, fetched, hidden=hidden, lease=lease, log=log, departures=reread, dry_run=dry_run
-        )
+            store, fetched, hidden=hidden, lease=lease, log=log, departures=reread,
+            dry_run=dry_run, decision_ids=decision_ids, duration_ms=_ms(started),
+        )  # fmt: skip
     return BoardRun(board, fetched=fetched, rereads=reread, commit=commit)
