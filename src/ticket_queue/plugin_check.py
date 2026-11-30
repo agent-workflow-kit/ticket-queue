@@ -15,7 +15,7 @@ The launch-time half lives here as well (issue #37): ``check_launch_dir`` applie
 rule and a not-world-writable rule to the bundled directory too, ``plugin_dir_hash`` is the hash
 walker (it enforces the limits on the bytes it reads), ``read_marker`` and ``effective_marker``
 give the marker. Each raises ``LaunchFailed``, which the re-rank runner reports as
-``launch_failed`` (TODO(#33)).
+``launch_failed`` (TODO(#36): the bundled runner does the mapping).
 """
 
 from __future__ import annotations
