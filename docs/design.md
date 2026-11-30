@@ -130,7 +130,11 @@ Still to verify (conservative defaults in place):
 | `ordering.py` | the order of a candidate set: pin tier, effective score, tie-breaks, positions, the `--all` tail; `make_candidate` |
 | `ticketfields.py` | the query engine's `TicketFields` adapter over a stored ticket and its joined facts |
 | `query/` | grammar, parser, evaluator, sort keys, the field table (UI-free; shared by the CLI and the TUI) |
-| `refresh.py` | board fetch, incremental and full, departures, the one failure-mapping table |
+| `refresh.py` | the commit phase of a board's refresh (one transaction) |
+| `fetch.py` | the fetch phase: search calls, paging, the cursor restart |
+| `departures.py` | the re-read set (claimed, pinned, unowned claims, top 100), the batched `get` and its per-key mapping, and the commit-phase apply |
+| `failures.py` | the one failure-mapping table: board status, error code, `retry_after`, `status_since` |
+| `boardrun.py` | one board's refresh: hold check, fetch, re-reads, commit or failure record |
 | `claims.py` | claims, releases, auto-skip, claim state |
 | `manual.py` | pins, moves, skips |
 | `rerank/` | the input and output documents, validation, the custom-command runner, the bundled claude-session run, the process-group runner |
@@ -174,7 +178,7 @@ Per-board leases for `refresh` and `rerank`; one `BEGIN IMMEDIATE` transaction p
 
 ## Error handling
 
-Every ticketctl and claude-session failure is mapped once, in `gateway.py` and the one table in `refresh.py` / `rerank/`, to the codes and reasons in the interface; nothing guesses. A failing board keeps its data and is marked stale, a failed fetch commits nothing, and a board that failed with a configuration error stays `disabled` and is retried on every refresh until one succeeds (a board with `enabled: false` is `excluded` and never affects an exit code); a stub ticket never overwrites stored fields; a failing re-rank keeps the deterministic order; a failing hook is retried with backoff and logged; an unreadable store exits 12 with a hint. ticketctl output is read through a 64 MiB cap and ticketctl children are killed after 300 s. Untrusted text is sanitized wherever it is printed, with markers for control, format and invisible characters, and never reaches argv, environment or labels; every file the tool reads from a user path follows ticketctl's reader rules, opened without following links and size-capped ([Trust boundary](interface.md#trust-boundary)).
+Every ticketctl and claude-session failure is mapped once, in `gateway.py` and the one table in `failures.py` (and `rerank/`), to the codes and reasons in the interface; nothing guesses. A failing board keeps its data and is marked stale, a failed fetch commits nothing, and a board that failed with a configuration error stays `disabled` and is retried on every refresh until one succeeds (a board with `enabled: false` is `excluded` and never affects an exit code); a stub ticket never overwrites stored fields; a failing re-rank keeps the deterministic order; a failing hook is retried with backoff and logged; an unreadable store exits 12 with a hint. ticketctl output is read through a 64 MiB cap and ticketctl children are killed after 300 s. Untrusted text is sanitized wherever it is printed, with markers for control, format and invisible characters, and never reaches argv, environment or labels; every file the tool reads from a user path follows ticketctl's reader rules, opened without following links and size-capped ([Trust boundary](interface.md#trust-boundary)).
 
 ## Dependencies
 

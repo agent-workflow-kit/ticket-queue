@@ -48,6 +48,7 @@ TEXT_MAX = 64  # untrusted ticketctl code and reason, as the lower_error schema
 
 _CURSOR = re.compile(r"[A-Za-z0-9_-]+={0,2}")
 _TS = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _CURSOR_CODES = frozenset({"cursor_expired", "cursor_invalid"})
 _MIN_WATERMARK = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -215,6 +216,7 @@ class FetchFailure:
     lower_error: dict[str, Any] | None = None
     retry_after_s: int | None = None
     tq_error: TqError | None = None
+    token_env: str | None = None  # ticketctl's ``details.token_env`` when it is an env var name
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -300,6 +302,15 @@ def _retry_after(error: dict[str, Any]) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int):
         return None
     return None if value < 0 else min(value, MAX_RETRY_AFTER_S)
+
+
+def _token_env(error: dict[str, Any]) -> str | None:
+    """``details.token_env`` of an error, only when it is a plain environment variable name."""
+    details = error.get("details")
+    value = details.get("token_env") if isinstance(details, dict) else None
+    if isinstance(value, str) and _ENV_NAME.fullmatch(value):
+        return value
+    return None
 
 
 def _text(value: Any) -> str | None:
@@ -455,6 +466,7 @@ def fetch_board(
                         "ticketctl", code=code, reason=reason,
                         message=f"ticketctl search failed with exit {res.returncode}",
                         lower_error=res.lower_error(), retry_after_s=_retry_after(error),
+                        token_env=_token_env(error),
                     )
                 )  # fmt: skip
             total_bytes += _size(res.stdout) + _size(res.stderr)
