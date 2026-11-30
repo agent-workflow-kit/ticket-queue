@@ -116,11 +116,11 @@ def classify(failure: FetchFailure) -> Failure:
         )
     tokens = {t for t in (failure.code, failure.reason) if t}
     if "rate_limited" in tokens:
-        return Failure(
-            "refresh_failed", "lower_failed", None,
-            "ticketctl is rate limited; the board is not called until retry_after", lower,
-            retry_after_s=_retry(failure.retry_after_s),
-        )  # fmt: skip
+        retry = _retry(failure.retry_after_s)
+        message = "ticketctl is rate limited"
+        if retry is not None:
+            message += "; the board is not called until retry_after"
+        return Failure("refresh_failed", "lower_failed", None, message, lower, retry_after_s=retry)
     if tokens & _CURSOR:
         return Failure(
             "refresh_failed", "lower_failed", None,
@@ -157,10 +157,10 @@ def record_failure(tx: Tx, board: str, failure: Failure) -> Transition:
     )
     error = json.dumps(failure.error_body(), sort_keys=True, separators=(",", ":"))
     tx.conn.execute(
-        "INSERT INTO boards (name, status, status_since, error_json, retry_after) "
-        "VALUES (?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET status=excluded.status, "
+        "INSERT INTO boards (name, status, status_since, error_json, retry_after, truncated) "
+        "VALUES (?,?,?,?,?,0) ON CONFLICT(name) DO UPDATE SET status=excluded.status, "
         "status_since=excluded.status_since, error_json=excluded.error_json, "
-        "retry_after=excluded.retry_after",
+        "retry_after=excluded.retry_after, truncated=0",
         (board, failure.status, since, error, retry),
     )
     return Transition(board, old_status, failure.status, since, old_status != failure.status)
@@ -169,8 +169,9 @@ def record_failure(tx: Tx, board: str, failure: Failure) -> Transition:
 def retry_remaining(row: Mapping[str, Any] | None, now: Any) -> int | None:
     """Seconds until a rate-limited board may be called again; ``None`` when it may be now.
 
-    Only a ``refresh_failed`` board is held, and an unreadable stored time holds nothing. A time
-    more than a day ahead (the clock stepped back) counts as a day.
+    Only a ``refresh_failed`` board is held, and an unreadable stored time holds nothing. A stored
+    ``retry_after`` is at most a day ahead of its write, so a time more than a day ahead (the
+    clock stepped back) holds nothing.
     """
     if row is None or row.get("status") != "refresh_failed":
         return None
@@ -180,7 +181,8 @@ def retry_remaining(row: Mapping[str, Any] | None, now: Any) -> int | None:
     seconds = (until - now).total_seconds()
     if seconds <= 0:
         return None
-    return min(math.ceil(seconds), MAX_RETRY_AFTER_S)
+    remaining = math.ceil(seconds)
+    return None if remaining > MAX_RETRY_AFTER_S else remaining
 
 
 def affects_exit(status: str | None) -> bool:

@@ -13,13 +13,16 @@ deleted, reassigned) is caught by re-reading the tickets that matter with ``tick
 * ``reread`` (the fetch phase: ticketctl, no store) reads the keys in batches of 50 and maps each
   key on its own: a ticket, ``not_found`` (gone), or unchecked (any other per-key error, a key the
   answer does not mention, a conflicting answer). An exit 10 or 12 with ``details.errors`` is read
-  per key the same way; a single-key batch's own error envelope is that key's error; any other
-  failure marks the whole batch unchecked. A failed re-read never fails the refresh.
+  per key the same way; a single-key batch's own exit 10 error envelope is that key's error; any
+  other failure marks the whole batch unchecked. A list longer than the number of keys asked, a
+  ``not_found`` at exit 0 with no ticket read, and a stub (a ticket ``get`` could not parse) are
+  unchecked too. A failed re-read never fails the refresh.
 * ``apply`` (the commit phase: store, no ticketctl) stores the results through the single writer.
   It never adds or removes a member row.
 
 ticketctl's answer is untrusted: a key it names that was not asked for is ignored, nothing it
-prints is echoed, and the number of entries looked at is bounded.
+prints is echoed, and an answer with more entries than keys asked is not looked at.
+The re-read phase has its own 600 s wall budget and 64 MiB output cap, separate from the fetch's.
 """
 
 from __future__ import annotations
@@ -29,7 +32,6 @@ import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from itertools import islice
 from typing import Any
 
 from . import accounts, gateway, grammars, model, ticketstore
@@ -47,7 +49,6 @@ from .store import Tx, format_ts
 BATCH_SIZE = 50
 TOP_CANDIDATES = 100
 GET_FIELDS = FIELDS + ",description"
-MAX_ENTRIES = 1000  # entries of one answer's lists that are looked at
 DEADLINE_S = 600.0  # wall-clock bound of all of one board's re-reads
 _PER_KEY_EXITS = (10, 12)
 
@@ -212,10 +213,6 @@ class DepartureResult:
 Outcome = tuple[str, Any]
 
 
-def _entries(value: Any) -> list[Any]:
-    return list(islice(value, MAX_ENTRIES)) if isinstance(value, list) else []
-
-
 def _batch_outcomes(site: str, asked: Sequence[str], res: gateway.ToolResult) -> dict[str, Outcome]:
     """The outcome of every key of one batch that the answer settles; a key missing from the
     result (or settled two ways) is unchecked."""
@@ -227,22 +224,27 @@ def _batch_outcomes(site: str, asked: Sequence[str], res: gateway.ToolResult) ->
         raw_tickets, raw_errors = data.get("tickets"), data.get("errors")
         if not isinstance(raw_tickets, list) or not isinstance(raw_errors, list):
             return {}
-        tickets, errors = _entries(raw_tickets), _entries(raw_errors)
+        if not raw_tickets:  # exit 0 reads at least one ticket (a not_found-only answer is exit 10)
+            return {}
+        tickets, errors = raw_tickets, raw_errors
     elif res.returncode in _PER_KEY_EXITS and error is not None:
         details = error.get("details")
         listed = details.get("errors") if isinstance(details, dict) else None
         if isinstance(listed, list):
-            errors = _entries(listed)
-        elif len(asked) == 1 and error.get("key") == asked[0]:
+            errors = listed
+        elif res.returncode == 10 and len(asked) == 1 and error.get("key") == asked[0]:
             errors = [{"key": asked[0], "error": error}]  # a single key's own envelope
         else:
             return {}
     else:
         return {}
+    if len(tickets) > len(asked) or len(errors) > len(asked):
+        return {}  # a window over a longer list could hide an entry that conflicts
 
     wanted = set(asked)
     out: dict[str, Outcome] = {}
     conflicted: set[str] = set()
+    landed: set[str] = set()  # canonical keys of the tickets returned
 
     def put(key: str, value: Outcome) -> None:
         if key in out and out[key] != value:
@@ -261,7 +263,11 @@ def _batch_outcomes(site: str, asked: Sequence[str], res: gateway.ToolResult) ->
         except TqError:
             put(target, (_UNCHECKED, None))
             continue
+        if "ticket" in read.incomplete:  # a stub verified nothing
+            put(target, (_UNCHECKED, None))
+            continue
         moved = read.key != target
+        landed.add(read.key)
         put(target, (_TICKET, (raw, target if moved else None)))
     for entry in errors:
         if not isinstance(entry, dict):
@@ -273,6 +279,9 @@ def _batch_outcomes(site: str, asked: Sequence[str], res: gateway.ToolResult) ->
         put(key, (_GONE, None) if code == "not_found" else (_UNCHECKED, None))
     for key in conflicted:
         out[key] = (_UNCHECKED, None)
+    for key, (kind, _payload) in list(out.items()):
+        if kind == _GONE and key in landed:  # a moved ticket now lives under this key
+            out[key] = (_UNCHECKED, None)
     return out
 
 
@@ -291,12 +300,17 @@ def reread(
     batch unchecked.
     """
     valid: list[str] = []
+    seen: set[str] = set()
     bad = 0
-    for key in dict.fromkeys(keys):
+    for key in keys:
         try:
-            valid.append(grammars.ticket_key(key, "a ticket key"))
+            norm = grammars.ticket_key(key, "a ticket key")
         except TqError:
             bad += 1
+            continue
+        if norm not in seen:  # de-duplicate after upper-casing
+            seen.add(norm)
+            valid.append(norm)
     tickets: list[RereadTicket] = []
     gone: list[GoneKey] = []
     unchecked = bad
@@ -320,6 +334,9 @@ def reread(
         except TqError as exc:
             if exc.code == "tool_missing":
                 raise
+            if exc.reason == "output_too_large":  # the flood counts as the whole cap
+                total += MAX_TOTAL_BYTES
+                stop = True
             unchecked += len(asked)
             continue
         calls += 1
@@ -356,12 +373,14 @@ class Applied:
 def apply(tx: Tx, result: DepartureResult, *, hidden: HiddenRules) -> Applied:
     """Store the re-read results in the commit transaction (no ticketctl call, no member row).
 
-    A key whose row is gone since the set was computed (a prune) counts as unchecked: the re-read
-    never creates a ticket.
+    A key whose row is gone since the set was computed (a prune), a write the newer-read-wins rule
+    refused, and a gone key a re-read ticket of this result landed on count as unchecked: the
+    re-read never creates a ticket.
     """
     checked = 0
     unchecked = result.unchecked
     ended: list[dict[str, Any]] = []
+    written: set[tuple[str, str]] = set()  # canonical keys the re-read tickets landed on
     for item in sorted(result.tickets, key=lambda t: (t.site, t.key)):
         if model.load_ticket(tx.conn, item.site, item.key) is None:
             unchecked += 1
@@ -370,14 +389,23 @@ def apply(tx: Tx, result: DepartureResult, *, hidden: HiddenRules) -> Applied:
             tx, item.raw, read_at=item.read_at, hidden=hidden, board=None,
             requested_key=item.requested_key,
         )  # fmt: skip
+        written.add((res.site, res.key))
         ended.extend(res.ended_claims)
-        checked += 1
+        if res.applied:
+            checked += 1
+        else:  # a newer read won: this one verified nothing
+            unchecked += 1
     for departed in sorted(result.gone, key=lambda g: (g.site, g.key)):
+        if (departed.site, departed.key) in written:  # a moved ticket now lives there
+            unchecked += 1
+            continue
         if model.load_ticket(tx.conn, departed.site, departed.key) is None:
             unchecked += 1
             continue
-        ticketstore.mark_gone(tx, departed.site, departed.key, read_at=departed.read_at)
-        checked += 1
+        if ticketstore.mark_gone(tx, departed.site, departed.key, read_at=departed.read_at).applied:
+            checked += 1
+        else:
+            unchecked += 1
     return Applied(checked, unchecked, tuple(ended))
 
 

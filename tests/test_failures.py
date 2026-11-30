@@ -196,10 +196,38 @@ def test_an_unreadable_retry_after_holds_nothing(stored: Any) -> None:
     )
 
 
-def test_a_retry_after_far_in_the_future_is_capped(st: Store) -> None:
-    # the local clock stepped back after the failure: never hold longer than a day
+def test_a_retry_after_more_than_a_day_ahead_holds_nothing(st: Store) -> None:
+    # a stored retry_after is at most a day ahead of its write, so more means the clock stepped
+    # back: the board is called again instead of being held for a clamped day
+    day = format_ts(NOW + timedelta(days=1))
+    assert failures.retry_remaining({"status": "refresh_failed", "retry_after": day}, NOW) == 86400
+    over = format_ts(NOW + timedelta(days=1, seconds=1))
+    assert failures.retry_remaining({"status": "refresh_failed", "retry_after": over}, NOW) is None
     far = format_ts(NOW + timedelta(days=400))
-    assert failures.retry_remaining({"status": "refresh_failed", "retry_after": far}, NOW) == 86400
+    assert failures.retry_remaining({"status": "refresh_failed", "retry_after": far}, NOW) is None
+
+
+def test_the_rate_limited_message_promises_a_hold_only_with_a_retry_after() -> None:
+    held = failures.classify(
+        FetchFailure("ticketctl", code="rate_limited", message="m", retry_after_s=30)
+    )
+    assert "until retry_after" in held.message
+    plain = failures.classify(FetchFailure("ticketctl", code="rate_limited", message="m"))
+    assert plain.retry_after_s is None
+    assert plain.message == "ticketctl is rate limited"
+    bad = failures.classify(
+        FetchFailure("ticketctl", code="rate_limited", message="m", retry_after_s=-5)
+    )
+    assert bad.message == "ticketctl is rate limited"
+
+
+def test_a_failure_never_leaves_truncated_set(fakebin: FakeBins, st: Store) -> None:
+    with st.write() as tx:
+        tx.conn.execute(
+            "INSERT INTO boards (name, status, truncated) VALUES ('main', 'truncated', 1)"
+        )
+    fail(st, fetch_with(fakebin, responses=[canned(12, err("forbidden"))]))
+    assert (row(st)["status"], row(st)["truncated"]) == ("refresh_failed", 0)
 
 
 def test_retry_after_only_holds_a_refresh_failed_board() -> None:

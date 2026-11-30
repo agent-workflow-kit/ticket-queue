@@ -220,6 +220,58 @@ def test_a_moved_ticket_carries_its_requested_key(monkeypatch: pytest.MonkeyPatc
     assert (t.key, t.requested_key, t.raw["key"]) == ("APP-1", "APP-1", "NEW-7")
 
 
+def test_a_moved_ticket_and_a_not_found_for_its_new_key_leave_the_new_key_unchecked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    moved = ticket("APP-2", requested_key="APP-1")
+    Script(
+        monkeypatch,
+        answer(0, {"tickets": [moved], "errors": [per_key("APP-2", "not_found")]}),
+    )
+    res = reread(["APP-1", "APP-2"])
+    assert [t.key for t in res.tickets] == ["APP-1"]
+    assert res.gone == () and res.unchecked == 1
+
+
+def test_a_single_key_not_found_envelope_counts_only_at_exit_10(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Script(monkeypatch, answer(12, {"error": env("not_found", "APP-1")}))
+    res = reread(["APP-1"])
+    assert (res.gone, res.unchecked) == ((), 1)
+
+
+def test_not_found_at_exit_0_needs_a_read_ticket(monkeypatch: pytest.MonkeyPatch) -> None:
+    Script(monkeypatch, answer(0, {"tickets": [], "errors": [per_key("APP-1", "not_found")]}))
+    res = reread(["APP-1"])
+    assert (res.gone, res.unchecked) == ((), 1)
+
+
+def test_keys_are_normalised_before_they_are_de_duplicated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    s = Script(monkeypatch, answer(0, {"tickets": got("APP-1"), "errors": []}))
+    res = reread(["app-1", "APP-1"])
+    assert s.calls[0][3:-1] == ["APP-1"]
+    assert (res.checked, res.unchecked) == (1, 0)
+
+
+def test_an_output_too_large_call_stops_the_later_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    keys = [f"APP-{n}" for n in range(1, 121)]
+    s = Script(monkeypatch, TqError("lower_failed", "x", reason="output_too_large"))
+    res = reread(keys)
+    assert len(s.calls) == 1 and (res.checked, res.unchecked) == (0, 120)
+
+
+def test_a_stub_is_unchecked(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub = ticket("APP-1", incomplete=["ticket"])
+    Script(monkeypatch, answer(0, {"tickets": [stub, *got("APP-2")], "errors": []}))
+    res = reread(["APP-1", "APP-2"])
+    assert [t.key for t in res.tickets] == ["APP-2"] and res.unchecked == 1
+
+
 # --- hostile answers ----------------------------------------------------------------------------
 
 
@@ -270,9 +322,14 @@ def test_a_key_answered_two_ways_is_unchecked(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_the_same_answer_twice_is_one_answer(monkeypatch: pytest.MonkeyPatch) -> None:
-    Script(monkeypatch, answer(0, {"tickets": [], "errors": [per_key("APP-1", "not_found")] * 3}))
-    res = reread(["APP-1"])
-    assert len(res.gone) == 1 and res.unchecked == 0
+    Script(
+        monkeypatch,
+        answer(
+            0, {"tickets": got("APP-2", "APP-3"), "errors": [per_key("APP-1", "not_found")] * 3}
+        ),
+    )
+    res = reread(["APP-1", "APP-2", "APP-3"])
+    assert len(res.gone) == 1 and len(res.tickets) == 2 and res.unchecked == 0
 
 
 @pytest.mark.parametrize(
@@ -300,33 +357,48 @@ def test_malformed_per_key_errors_are_unchecked_never_gone(
     assert res.gone == () and res.unchecked == 2
 
 
-def test_a_huge_error_list_is_read_up_to_a_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_list_longer_than_the_asked_keys_makes_the_batch_unchecked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a window over a long list could hide the entry that conflicts with a not_found
     junk = [{"key": f"X-{n}", "error": env("forbidden")} for n in range(50_000)]
-    late = [per_key("APP-2", "not_found")]  # beyond the bound: never looked at
+    listed = {"errors": [per_key("APP-1", "not_found"), *junk]}
+    Script(monkeypatch, answer(12, {"error": env("not_found", None, listed)}))
+    res = reread(["APP-1", "APP-2"])
+    assert (res.checked, res.unchecked) == (0, 2)
     Script(
         monkeypatch,
         answer(
-            12,
+            0, {"tickets": got("APP-1", "X-1", "X-2"), "errors": [per_key("APP-2", "not_found")]}
+        ),
+    )
+    res = reread(["APP-1", "APP-2"])  # three tickets for two asked keys
+    assert (res.checked, res.unchecked) == (0, 2)
+    Script(
+        monkeypatch,
+        answer(0, {"tickets": got("APP-1"), "errors": [per_key("APP-2", "not_found")] + junk[:2]}),
+    )
+    res = reread(["APP-1", "APP-2"])  # three errors for two asked keys
+    assert (res.checked, res.unchecked) == (0, 2)
+
+
+def test_odd_bytes_in_the_answer_are_never_echoed(monkeypatch: pytest.MonkeyPatch) -> None:
+    evil = "\x1b[2J\u202eEVIL"
+    # a ticket of an unasked key whose text would be stored or echoed if it were used
+    stranger = ticket("OTHER-1", title=evil, labels=[evil])
+    Script(
+        monkeypatch,
+        answer(
+            0,
             {
-                "error": env(
-                    "not_found", None, {"errors": [per_key("APP-1", "not_found"), *junk, *late]}
-                )
+                "tickets": [stranger, *got("APP-2")],
+                "errors": [{"key": "APP-1" + evil, "error": env("not_found", evil)}],
             },
         ),
     )
     res = reread(["APP-1", "APP-2"])
-    assert [g.key for g in res.gone] == ["APP-1"] and res.unchecked == 1
-
-
-def test_odd_bytes_in_the_answer_are_never_echoed(monkeypatch: pytest.MonkeyPatch) -> None:
-    evil = "APP-1\x1b[2J‮\ud800"
-    Script(
-        monkeypatch,
-        answer(0, {"tickets": [], "errors": [{"key": evil, "error": env("not_found", evil)}]}),
-    )
-    res = reread(["APP-1"])
-    assert res.gone == () and res.unchecked == 1
-    assert "\x1b" not in repr(res)
+    assert res.gone == () and res.unchecked == 1 and [t.key for t in res.tickets] == ["APP-2"]
+    assert "EVIL" not in repr(res) and "\x1b" not in repr(res)
 
 
 def test_the_deadline_leaves_the_rest_unchecked(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -375,6 +447,20 @@ def test_the_fake_ticketctl_all_keys_failing_uses_details_errors(fakebin: FakeBi
     )
     res = reread(["APP-1", "APP-2"])
     assert [g.key for g in res.gone] == ["APP-1"] and res.unchecked == 1
+
+
+def test_the_fake_ticketctl_moved_ticket_asked_under_both_keys(fakebin: FakeBins) -> None:
+    fakebin.scenario(
+        "ticketctl", tickets=[ticket("APP-2", title="moved")], aliases={"APP-1": "APP-2"}
+    )
+    res = reread(["APP-1", "APP-2"])
+    assert sorted((t.key, t.requested_key) for t in res.tickets) == [
+        ("APP-1", "APP-1"),
+        ("APP-2", None),
+    ]
+    assert res.gone == () and res.unchecked == 0
+    only_old = reread(["APP-1"])
+    assert [(t.key, t.requested_key) for t in only_old.tickets] == [("APP-1", "APP-1")]
 
 
 # --- the commit ----------------------------------------------------------------------------------
@@ -490,14 +576,57 @@ def test_a_forbidden_per_key_error_leaves_the_row_and_counts_unchecked(
 def test_an_older_reread_does_not_overwrite_a_newer_row(st: Store) -> None:
     commit(st, fr(tickets("APP-1", title="fresh")))
     stale = ticket("APP-1", title="stale")
-    commit(
+    result = commit(
         st,
         fr((), mode="incremental"),
         departures=dep(
-            tickets=(departures.RereadTicket("main", "APP-1", stale, START - timedelta(hours=1)),)
+            tickets=(departures.RereadTicket("main", "APP-1", stale, START - timedelta(hours=1)),),
+            gone=(departures.GoneKey("main", "APP-1", START - timedelta(hours=1)),),
         ),
     )
-    assert stored_fields(st, "APP-1")["title"] == "fresh"
+    assert stored_fields(st, "APP-1")["title"] == "fresh" and gone_at(st, "APP-1") is None
+    # a write the newer read refused verified nothing
+    assert (result.counts.departures_checked, result.counts.departures_unchecked) == (0, 2)
+
+
+def test_a_gone_key_a_moved_reread_wrote_is_not_marked_gone(st: Store) -> None:
+    commit(st, fr(tickets("APP-1", "APP-2")))
+    at = NOW - timedelta(seconds=1)
+    moved = ticket("APP-2", title="moved here")
+    result = commit(
+        st,
+        fr((), mode="incremental"),
+        departures=dep(
+            tickets=(departures.RereadTicket("main", "APP-1", moved, at, "APP-1"),),
+            gone=(departures.GoneKey("main", "APP-2", at),),
+        ),
+    )
+    assert gone_at(st, "APP-2") is None and stored_fields(st, "APP-2")["title"] == "moved here"
+    assert (result.counts.departures_checked, result.counts.departures_unchecked) == (1, 1)
+
+
+def test_a_claimed_ticket_reread_as_moved_logs_a_merged_release(st: Store) -> None:
+    commit(st, fr(tickets("APP-1", "APP-9")))
+    seed_claim(st, "APP-1")
+    seed_claim(st, "APP-9")  # both live: the old key's claim ends, merged
+    moved = ticket("APP-9", title="moved")
+    result = commit(
+        st,
+        fr((), mode="incremental"),
+        departures=dep(
+            tickets=(
+                departures.RereadTicket(
+                    "main", "APP-1", moved, NOW - timedelta(seconds=1), "APP-1"
+                ),
+            )
+        ),
+    )
+    assert [c["reason"] for c in result.ended_claims] == ["merged"]
+    events = [json.loads(x) for x in (st.directory / "log.jsonl").read_text().splitlines()]
+    last = events[-2:]
+    assert [e["event"] for e in last] == ["release", "refresh"]  # the release comes first
+    assert (last[0]["reason"], last[0]["key"]) == ("merged", "APP-1")
+    assert last[1]["counts"]["departures_checked"] == 1
 
 
 def test_a_dry_run_counts_the_reread_and_writes_nothing(st: Store) -> None:

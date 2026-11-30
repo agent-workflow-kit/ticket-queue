@@ -6,8 +6,9 @@ around it (board selection, ``whoami``, the lease, the output and the exit code)
 1. a ``rate_limited`` board is not called until its ``retry_after`` (``held_for`` says how long);
 2. the fetch phase: ``fetch.fetch_board``, then, when it did not fail, the re-read set and the
    re-reads (``departures``); no store transaction is open during any ticketctl call;
-3. a failed fetch is mapped by the failure table (``failures``) and stored on the board's row
-   (never under ``dry_run``), and nothing else is committed; otherwise the commit phase runs in a
+3. a failed fetch is mapped by the failure table (``failures``) and stored on the board's row,
+   with its ``refresh`` log record, under the lease (never under ``dry_run``), and nothing else
+   is committed; otherwise the commit phase runs in a
    store opened after the fetch (``refresh.commit_board``), and a failed re-read never skips it.
 """
 
@@ -77,7 +78,18 @@ def run_board(
         transition = None
         if not dry_run:
             with open_store() as store, store.write() as tx:
+                if lease is not None:
+                    lease.assert_held(tx)  # a lost lease writes nothing
                 transition = failures.record_failure(tx, board, failure)
+                tx.append_log(
+                    log,
+                    {
+                        "actor": refresh.ACTOR,
+                        "actor_source": refresh.ACTOR_SOURCE,
+                        "decision_ids": [],
+                        **refresh.failure_record(fetched, failure),
+                    },
+                )
         return BoardRun(board, fetched=fetched, failure=failure, transition=transition)
 
     with open_store() as store, store.read() as conn:

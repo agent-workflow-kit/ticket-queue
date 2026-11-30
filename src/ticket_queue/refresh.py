@@ -1,7 +1,9 @@
-"""Board refresh: commit phase, departures and failure mapping (Stage 2).
+"""Board refresh: the commit phase (steps 2, 3 and 4; Stage 2).
 
-The fetch phase lives in ``fetch.py`` (``fetch_board`` returns a ``FetchResult``). This module
-holds the commit phase (docs/interface.md, refresh, steps 2 and 4 plus the board's bookkeeping):
+The fetch phase lives in ``fetch.py`` (``fetch_board`` returns a ``FetchResult``), the departure
+re-reads (step 3) in ``departures.py`` and the failure table in ``failures.py``. This module
+holds the commit phase (docs/interface.md, refresh, steps 2, 3 and 4 plus the board's
+bookkeeping; step 3 is ``departures.apply``):
 
 ``commit_board`` applies one board's ``FetchResult`` in ONE ``BEGIN IMMEDIATE`` transaction and
 makes no ticketctl call. Inside it, in this order: the lease is asserted (a lost lease is exit 12
@@ -13,8 +15,9 @@ full rebuild removes the board's members that the fetch did not return, a ``sour
 drops the board's re-rank result, the ``boards`` row is updated and the log records are appended.
 Any error rolls the whole transaction back, so the store is exactly as before.
 
-A failed fetch commits nothing and needs no lease (the failure table of #19 decides the board's
-status). ``dry_run`` runs the same code and rolls it back, so its counts are the real ones.
+A failed fetch commits nothing here (``boardrun.run_board`` stores the failure under the lease,
+by the failure table of #19). ``dry_run`` runs the same code and rolls it back, so its counts are
+the real ones.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from typing import Any
 
 from . import departures as departures_mod
 from . import leases, logs, ticketstore
+from .failures import Failure
 from .fetch import FetchResult, parse_ts
 from .hiddenrules import HiddenRules
 from .leases import Lease
@@ -224,6 +228,16 @@ def _refresh_record(
         "mode": fetched.mode,
         "counts": counts.to_json(),
         "duration_ms": duration_ms,
+    }
+
+
+def failure_record(
+    fetched: FetchResult, failure: Failure, *, duration_ms: int = 0
+) -> dict[str, Any]:
+    """The ``refresh`` log record of a failed fetch: zero counts and the board's error code."""
+    return {
+        **_refresh_record(fetched, failure.status, CommitCounts(), duration_ms),
+        "error_code": failure.code,
     }
 
 

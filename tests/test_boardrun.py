@@ -12,6 +12,7 @@ import pytest
 
 from ticket_queue import boardrun, leases, refresh
 from ticket_queue.config_model import ConfigModel
+from ticket_queue.exitcodes import TqError
 from ticket_queue.logs import LogFile
 from ticket_queue.store import Store, format_ts
 
@@ -177,6 +178,46 @@ def test_a_failed_fetch_commits_nothing_and_a_dry_run_not_even_the_status(
     assert res.failure is not None and res.transition is None
     with Store.open(rn.directory, now=T0) as s, s.read() as conn:
         assert board_row_of(conn) is None
+
+
+def log_lines(rn: Runner) -> list[dict[str, Any]]:
+    path = rn.directory / "log.jsonl"
+    return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+
+
+def test_a_failed_fetch_appends_a_refresh_log_record(fakebin: FakeBins, rn: Runner) -> None:
+    two(fakebin, responses=[canned(12, err("forbidden"))])
+    rn.run()
+    (rec,) = log_lines(rn)
+    assert rec["event"] == "refresh" and rec["board"] == "main"
+    assert (rec["status"], rec["mode"], rec["error_code"]) == (
+        "refresh_failed",
+        "full",
+        "lower_failed",
+    )
+    assert rec["counts"] == {
+        "fetched": 0, "upserted": 0, "members_removed": 0,
+        "departures_checked": 0, "departures_unchecked": 0,
+    }  # fmt: skip
+
+
+def test_a_failed_dry_run_appends_no_record(fakebin: FakeBins, rn: Runner) -> None:
+    two(fakebin, responses=[canned(12, err("forbidden"))])
+    rn.run(dry_run=True)
+    assert log_lines(rn) == []
+
+
+def test_a_failure_with_a_lost_lease_writes_nothing(fakebin: FakeBins, rn: Runner) -> None:
+    two(fakebin, responses=[canned(12, err("forbidden"))])
+    assert rn.lease is not None
+    with Store.open(rn.directory, now=T0) as s, s.write() as tx:
+        tx.conn.execute("DELETE FROM leases WHERE object = ?", (rn.lease.object,))
+    with pytest.raises(TqError) as caught:
+        rn.run()
+    assert caught.value.code == "unavailable"
+    with Store.open(rn.directory, now=T0) as s, s.read() as conn:
+        assert board_row_of(conn) is None
+    assert log_lines(rn) == []
 
 
 def board_row_of(conn: Any) -> Any:
