@@ -25,7 +25,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from . import ticketstore
+from . import leases, ticketstore
 from .fetch import FetchResult, parse_ts
 from .hiddenrules import HiddenRules
 from .leases import Lease
@@ -37,6 +37,8 @@ from .store import Store, Tx, format_ts
 #   ``departures_checked`` / ``departures_unchecked`` to ``CommitCounts`` and the log counts.
 # TODO(#21): the refresh command, --dry-run output and the boards output.
 # TODO(#30): write a ``post-release`` outbox event for every ``ended_claims`` record below.
+# todo(#32): delete board_members/boards rows of removed, renamed or disabled boards (prune, or
+#   the next refresh); ``commit_board`` only maintains the boards it is given.
 
 ACTOR = "auto:ticket-queue"
 ACTOR_SOURCE = "system"
@@ -64,7 +66,9 @@ class CommitResult:
 
     ``committed`` is true only for a real commit; a failed fetch is neither committed nor a dry
     run's plan (``status`` is ``None``). ``refreshed_at``, ``last_full_at``, ``watermark`` and
-    ``source_hash`` are the board row's values after the commit.
+    ``source_hash`` are the board row's values after the commit. ``tombstoned`` and
+    ``rerank_deleted`` cover the hidden sweep and the board's source change only: tickets a fetch
+    tombstones through the writer are not listed.
     """
 
     board: str
@@ -91,15 +95,18 @@ class _DryRun(Exception):
         self.result = result
 
 
-def _strings(value: Any) -> Iterable[str]:
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for item in value.values():
-            yield from _strings(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from _strings(item)
+def _named_keys(value: Any) -> Iterable[str]:
+    """The ticket keys a stored re-rank result names: ``ranking[].key`` and ``excluded[].key``
+    (schemas/rerank-output.json). A reason or any other string names nothing."""
+    if not isinstance(value, dict):
+        return
+    for part in ("ranking", "excluded"):
+        entries = value.get(part)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if isinstance(entry, dict) and isinstance(entry.get("key"), str):
+                yield entry["key"]
 
 
 def _delete_rerank_naming(tx: Tx, keys: set[str]) -> int:
@@ -111,7 +118,7 @@ def _delete_rerank_naming(tx: Tx, keys: set[str]) -> int:
         "SELECT board, input_hash, result_json FROM rerank_results ORDER BY board, input_hash"
     ).fetchall():
         try:
-            names = set(_strings(json.loads(text)))
+            names = set(_named_keys(json.loads(text)))
         except ValueError:
             names = set()  # an unreadable result names nothing; the rerank module validates it
         if names & keys:
@@ -149,9 +156,10 @@ def _update_board(tx: Tx, fetched: FetchResult, now: str) -> dict[str, str | Non
     if mark is not None:
         if fetched.outcome == "complete":
             new_mark = format_ts(mark)
-        else:  # a truncated incremental fetch never moves the watermark backward
+        else:  # a truncated incremental fetch never moves the watermark backward, nor ahead
             stored = parse_ts(old_mark)
-            new_mark = format_ts(mark if stored is None or mark > stored else stored)
+            best = mark if stored is None or mark > stored else stored
+            new_mark = format_ts(min(best, fetched.started_at))
     full = fetched.completes_full_rebuild
     new_full = format_ts(fetched.started_at) if full else old_full
     new_hash = fetched.source_hash if full else old_hash  # a truncated rebuild stays "changed"
@@ -189,7 +197,39 @@ def _release_record(tx: Tx, board: str, ended: dict[str, Any]) -> dict[str, Any]
     }
     if ended.get("holder") is not None:
         rec["holder"] = ended["holder"]
+    if ended.get("labels") is not None:
+        rec["labels"] = list(ended["labels"])
     return rec
+
+
+def _refresh_record(
+    fetched: FetchResult, status: str, counts: CommitCounts, duration_ms: int
+) -> dict[str, Any]:
+    return {
+        "event": "refresh",
+        "board": fetched.board,
+        "status": status,
+        "mode": fetched.mode,
+        "counts": counts.to_json(),
+        "duration_ms": duration_ms,
+    }
+
+
+def _check_lease(lease: Lease, store: Store, board: str) -> None:
+    if lease.object != leases.lease_object("refresh", board) or lease.directory != store.directory:
+        raise ValueError(f"the lease {lease.object} is not the refresh lease of board {board}")
+
+
+def _check_clock(store: Store, fetched: FetchResult) -> None:
+    if store.now < fetched.started_at:
+        raise ValueError("the store must be opened after the fetch: store.now < started_at")
+    later = [
+        t
+        for t in (fetched.watermark, fetched.started_at if fetched.completes_full_rebuild else None)
+        if t is not None and t > store.now
+    ]
+    if later:
+        raise ValueError("a watermark or last_full_at later than the commit time")
 
 
 def _commit(
@@ -204,6 +244,7 @@ def _commit(
     dry_run: bool,
 ) -> CommitResult:
     if lease is not None:
+        _check_lease(lease, tx.store, fetched.board)
         lease.assert_held(tx)  # the authoritative check: nothing is written after a lost lease
     now = format_ts(tx.store.now)
 
@@ -251,20 +292,17 @@ def _commit(
     )
     if dry_run:
         raise _DryRun(result)
-    for claim in ended:  # TODO(#30): the outbox event goes in this transaction too
-        tx.append_log(log, {**log_fields, **_release_record(tx, fetched.board, claim)})
-    tx.append_log(
-        log,
-        {
-            **log_fields,
-            "event": "refresh",
-            "board": fetched.board,
-            "status": status,
-            "mode": fetched.mode,
-            "counts": counts.to_json(),
-            "duration_ms": duration_ms,
-        },
-    )
+    # Build and check every record before appending any, so a failure to build one leaves no
+    # orphan line. A COMMIT failure after the appends can still leave orphan lines; the log's
+    # floor_seq/tail scan keeps ``seq`` unique and the gap is normal.
+    records = [  # TODO(#30): the outbox event goes in this transaction too
+        {**log_fields, **_release_record(tx, fetched.board, claim)} for claim in ended
+    ]
+    records.append({**log_fields, **_refresh_record(fetched, status, counts, duration_ms)})
+    for rec in records:
+        json.dumps(rec, allow_nan=False)
+    for rec in records:
+        tx.append_log(log, rec)
     return result
 
 
@@ -288,6 +326,14 @@ def commit_board(
     A lost lease raises ``TqError("unavailable")`` and writes nothing. A failed fetch returns a
     result with ``committed`` false and does not open a transaction. With ``dry_run`` the work is
     done and rolled back: the result carries the real counts, nothing is written or logged.
+
+    ``store`` must be opened AFTER the fetch finished: ``store.now`` is the commit time (the board's
+    ``last_refresh_at`` and the read clamp of the writer), so a ``store.now`` earlier than
+    ``fetched.started_at`` is a caller bug (``ValueError``), as is a ``last_full_at`` or watermark
+    that would be later than ``store.now``. ``lease`` must be this board's refresh lease in this
+    store (``ValueError`` otherwise). ``CommitResult.tombstoned`` and ``rerank_deleted`` cover the
+    housekeeping sweep and the board's own source change only: tickets a fetch tombstones through
+    the writer are not listed.
     """
     if fetched.outcome == "failed":
         return CommitResult(
@@ -297,6 +343,9 @@ def commit_board(
         )  # fmt: skip
     if lease is None and not dry_run:
         raise ValueError("a commit needs the board's refresh lease")
+    if lease is not None:
+        _check_lease(lease, store, fetched.board)
+    _check_clock(store, fetched)
     log_fields: dict[str, Any] = {
         "actor": actor,
         "actor_source": actor_source,
@@ -314,9 +363,10 @@ def commit_board(
 
 def stored_state(conn: sqlite3.Connection, board: str) -> dict[str, Any] | None:
     """The board's stored row as a dict (for the boards output and tests)."""
+    previous = conn.row_factory
     conn.row_factory = sqlite3.Row
     try:
         row = conn.execute("SELECT * FROM boards WHERE name = ?", (board,)).fetchone()
     finally:
-        conn.row_factory = None
+        conn.row_factory = previous
     return None if row is None else dict(row)

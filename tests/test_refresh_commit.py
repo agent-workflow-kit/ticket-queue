@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import sys
 import textwrap
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -121,7 +123,7 @@ def put_rerank(s: Store, board: str, input_hash: str, keys: list[str]) -> None:
     with s.write() as tx:
         tx.conn.execute(
             "INSERT INTO rerank_results(board, input_hash, result_json) VALUES (?,?,?)",
-            (board, input_hash, json.dumps({"order": [{"key": k} for k in keys]})),
+            (board, input_hash, json.dumps({"ranking": [{"key": k, "reason": "r"} for k in keys]})),
         )
 
 
@@ -226,7 +228,7 @@ def test_complete_incremental_keeps_members_and_last_full_at(st: Store) -> None:
     commit(st, fr(tickets("APP-1", "APP-2")))
     first = board_row(st)
     assert first is not None
-    later = START + timedelta(minutes=10)
+    later = START + timedelta(seconds=30)
     inc = fr(tickets("APP-1"), mode="incremental")
     object.__setattr__(inc, "started_at", later)
     res = commit(st, inc)
@@ -525,7 +527,7 @@ def test_claims_ended_by_the_writer_are_logged_as_release_records(
                 "site": "main",
                 "key": "OLD-1",
                 "holder": "agent-1",
-                "labels": [],
+                "labels": ["color=red"],
                 "claimed_at": "2026-11-29T10:00:00Z",
                 "expires_at": "2026-11-29T13:00:00Z",
                 "reason": "merged",
@@ -544,7 +546,32 @@ def test_claims_ended_by_the_writer_are_logged_as_release_records(
         "agent-1",
         False,
     )
+    assert recs[0]["labels"] == ["color=red"]
     assert len(res.ended_claims) == 1
+
+
+def test_a_failure_building_the_refresh_record_appends_no_release_line(
+    st: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = ticketstore.write_ticket
+
+    def merging(tx: Any, raw: Any, **k: Any) -> Any:
+        res = real(tx, raw, **k)
+        res.ended_claims.append(
+            {"site": "main", "key": "OLD-1", "holder": "a", "labels": [], "reason": "merged"}
+        )
+        return res
+
+    def broken(*a: Any, **k: Any) -> Any:
+        raise RuntimeError("cannot build")
+
+    monkeypatch.setattr(ticketstore, "write_ticket", merging)
+    monkeypatch.setattr(refresh, "_refresh_record", broken)
+    before = dump(st)
+    with pytest.raises(RuntimeError):
+        commit(st, fr(tickets("APP-1")))
+    assert log_records(st) == []
+    assert dump(st) == before
 
 
 # -- size, determinism, processes ---------------------------------------------------------------
@@ -597,3 +624,219 @@ def test_two_processes_one_board_one_wins(st: Store, tmp_path: Path) -> None:
         st, fr(tickets("APP-1")), lease=lease, log=log_of(st), hidden=NO_HIDDEN
     )
     assert res.committed
+
+
+# -- review fixes (R1, R4, R5, R7, R12) ----------------------------------------------------------
+
+
+def test_a_store_opened_before_the_fetch_is_refused(st: Store) -> None:
+    late = fr(tickets("APP-1"))
+    object.__setattr__(late, "started_at", NOW + timedelta(seconds=1))
+    before = dump(st)
+    with pytest.raises(ValueError, match="opened after the fetch"):
+        commit(st, late)
+    assert dump(st) == before
+
+
+def test_a_watermark_or_last_full_at_later_than_the_commit_time_is_refused(
+    st: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(FetchResult, "watermark", property(lambda self: NOW + timedelta(days=1)))
+    before = dump(st)
+    with pytest.raises(ValueError, match="later than the commit time"):
+        commit(st, fr(tickets("APP-1")))
+    assert dump(st) == before
+
+
+def test_truncated_incremental_pulls_a_stored_future_watermark_back_to_the_fetch_start(
+    st: Store,
+) -> None:
+    commit(st, fr(tickets("APP-1")))
+    with st.write() as tx:
+        tx.conn.execute("UPDATE boards SET watermark = ?", (format_ts(NOW + timedelta(days=3)),))
+    commit(
+        st,
+        fr(
+            tickets("APP-1"),
+            mode="incremental",
+            outcome="truncated",
+            max_updated=START - timedelta(hours=1),
+        ),
+    )
+    row = board_row(st)
+    assert row is not None and row["watermark"] == format_ts(START)
+
+
+def test_another_boards_lease_is_refused(st: Store) -> None:
+    other = leases.try_acquire(st, "refresh", "other", heartbeat=False)
+    assert other is not None
+    before = dump(st)
+    with pytest.raises(ValueError, match="refresh lease"):
+        refresh.commit_board(
+            st, fr(tickets("APP-1")), lease=other, log=log_of(st), hidden=NO_HIDDEN
+        )
+    assert dump(st) == before
+
+
+def test_a_rerank_lease_is_refused(st: Store) -> None:
+    rr = leases.try_acquire(st, "rerank", "main", heartbeat=False)
+    assert rr is not None
+    with pytest.raises(ValueError, match="refresh lease"):
+        refresh.commit_board(st, fr(tickets("APP-1")), lease=rr, log=log_of(st), hidden=NO_HIDDEN)
+
+
+def test_a_lease_of_another_directory_is_refused(st: Store, tmp_path: Path) -> None:
+    with Store.open(tmp_path / "elsewhere", now=NOW) as other:
+        foreign = leases.try_acquire(other, "refresh", "main", heartbeat=False)
+        assert foreign is not None
+        with pytest.raises(ValueError, match="refresh lease"):
+            refresh.commit_board(
+                st, fr(tickets("APP-1")), lease=foreign, log=log_of(st), hidden=NO_HIDDEN
+            )
+
+
+def test_a_reason_equal_to_a_tombstoned_key_does_not_drop_a_rerank_result(st: Store) -> None:
+    commit(st, fr(tickets("APP-1", "SECRET-1")))
+    with st.write() as tx:
+        tx.conn.execute(
+            "INSERT INTO rerank_results(board, input_hash, result_json) VALUES (?,?,?)",
+            (
+                "main",
+                "reason",
+                json.dumps(
+                    {"ranking": [{"key": "APP-1", "reason": "SECRET-1"}], "run_id": "SECRET-1"}
+                ),
+            ),
+        )
+        tx.conn.execute(
+            "INSERT INTO rerank_results(board, input_hash, result_json) VALUES (?,?,?)",
+            (
+                "main",
+                "excluded",
+                json.dumps({"ranking": [], "excluded": [{"key": "SECRET-1", "reason": "x"}]}),
+            ),
+        )
+    commit(st, fr(tickets("APP-1"), mode="incremental"), hidden=HiddenRules(projects=["SECRET"]))
+    assert rerank_boards(st) == [("main", "reason")]
+
+
+def test_stored_state_restores_the_previous_row_factory(st: Store) -> None:
+    commit(st, fr(tickets("APP-1")))
+    with st.read() as conn:
+        conn.row_factory = sqlite3.Row
+        assert refresh.stored_state(conn, "main") is not None
+        assert conn.row_factory is sqlite3.Row
+
+
+# -- the issue's process and ownership criteria (R3) ----------------------------------------------
+
+
+def _wait_for(path: Path, proc: subprocess.Popen[str], seconds: float = 60.0) -> None:
+    deadline = time.monotonic() + seconds
+    while not path.exists():
+        assert proc.poll() is None, "the child exited early"
+        assert time.monotonic() < deadline, "the child never signalled readiness"
+        time.sleep(0.05)
+
+
+def _child(code: str, home: Path) -> subprocess.Popen[str]:
+    home.mkdir(exist_ok=True)
+    return subprocess.Popen(
+        [sys.executable, "-I", "-c", textwrap.dedent(code)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=clean_env(home),
+    )
+
+
+def test_a_process_killed_mid_commit_leaves_the_store_unchanged_and_usable(
+    st: Store, tmp_path: Path
+) -> None:
+    commit(st, fr(tickets("APP-1")))
+    before = dump(st)
+    ready = tmp_path / "ready"
+    proc = _child(
+        f"""
+        import time
+        from datetime import datetime, timezone
+        from pathlib import Path
+        from ticket_queue.store import Store
+        with Store.open(Path({str(st.directory)!r}), now=datetime.now(timezone.utc)) as s:
+            with s.write() as tx:
+                tx.conn.execute("DELETE FROM board_members")
+                tx.conn.execute("DELETE FROM tickets")
+                tx.conn.execute("UPDATE boards SET status = 'refresh_failed'")
+                Path({str(ready)!r}).write_text("x")
+                time.sleep(600)
+        """,
+        tmp_path / "home1",
+    )
+    try:
+        _wait_for(ready, proc)
+        proc.kill()  # the exact PID this test started
+        proc.wait(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+    assert dump(st) == before
+    res = commit(st, fr(tickets("APP-1", "APP-2"), mode="incremental"))
+    assert res.committed and ticket_keys(st) == ["APP-1", "APP-2"]
+
+
+def test_a_claim_style_write_does_not_wait_during_another_processs_fetch_phase(
+    st: Store, tmp_path: Path
+) -> None:
+    ready = tmp_path / "ready"
+    proc = _child(
+        f"""
+        import time
+        from datetime import datetime, timezone
+        from pathlib import Path
+        from ticket_queue.store import Store
+        with Store.open(Path({str(st.directory)!r}), now=datetime.now(timezone.utc)) as s:
+            Path({str(ready)!r}).write_text("x")  # the fetch phase: open, but no transaction
+            time.sleep(600)
+        """,
+        tmp_path / "home2",
+    )
+    try:
+        _wait_for(ready, proc)
+        started = time.monotonic()
+        with st.write() as tx:
+            ticketstore.write_ticket(
+                tx, ticket("APP-5"), read_at=START, hidden=NO_HIDDEN, board="main"
+            )
+        assert time.monotonic() - started < 5.0
+    finally:
+        proc.kill()
+        proc.wait(timeout=30)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+    assert ticket_keys(st) == ["APP-5"]
+
+
+def _owner(s: Store, key: str, config_order: list[str]) -> str | None:
+    """Ownership as the interface defines it: the first board, in config order, whose pool holds
+    the ticket (computed when read; nothing about it is stored)."""
+    with s.read() as conn:
+        pools = {
+            r[0] for r in conn.execute("SELECT board FROM board_members WHERE key = ?", (key,))
+        }
+    return next((b for b in config_order if b in pools), None)
+
+
+def test_a_config_reorder_flips_the_owner_of_a_shared_ticket_with_identical_rows(
+    st: Store,
+) -> None:
+    commit(st, fr(tickets("APP-1"), board="a"))
+    commit(st, fr(tickets("APP-1"), board="b"))
+    before = dump(st)
+    assert _owner(st, "APP-1", ["a", "b"]) == "a"
+    assert _owner(st, "APP-1", ["b", "a"]) == "b"
+    assert dump(st) == before
