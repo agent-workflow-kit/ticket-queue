@@ -13,19 +13,23 @@ failed and, for a sibling, the exit code.
 
 TODO(#38): ``validate --probe`` (one real re-rank on the sample tickets; the ``probe`` object).
 TODO(#11): ``undelivered_events`` and the ``orphan_events`` warning come from the store.
-TODO(#20): ``whoami`` and ``fields check`` per configured site (they need the whoami identity and
-account storage).
+The per-site checks follow the ``ticketctl`` check: ``whoami.<site>`` (``ticketctl whoami``, read
+through ``accounts.fetch_whoami``, nothing is stored) and ``fields.<site>`` (``ticketctl fields
+check``: ok when it lists no problem) for each site of an enabled board. They are skipped when the
+``ticketctl`` check itself failed (it already fails the run). Only fixed text, exit codes and
+logical field names appear in their messages.
 """
 
 from __future__ import annotations
 
 import os
 import re
+from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from . import cron, gateway, inputfile, render
+from . import accounts, cron, gateway, inputfile, render
 from .cli import Context, Outcome
 from .config import Config
 from .exitcodes import TqError
@@ -33,7 +37,12 @@ from .plugin_check import LaunchFailed, bundled_plugin_dir, check_plugin_dir, ef
 from .profile_check import allows_skill, load_profile
 
 CLAUDE_SESSION_FLOOR = (0, 37, 0)
-SIBLING_TIMEOUT = 30.0  # seconds for one ``--version`` call
+SIBLING_TIMEOUT = 30.0  # seconds for one ``--version`` call (only)
+# One ``fields check`` call: above ticketctl's own 120 s whole-command deadline, so ticketctl
+# reports its ``timeout`` envelope before this tool kills it.
+FIELDS_CHECK_TIMEOUT = 130.0
+# Wider than ticketctl's pinned field-name grammar (display names may be dotted or mixed case).
+_LOGICAL = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,63}")
 MESSAGE_MAX = 1024  # schemas/defs.json: check and warning messages
 GOALS_CAP = inputfile.GOALS_CAP
 _VERSION = re.compile(r"^(?P<tool>[a-z-]+) (?P<version>[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})$")
@@ -163,6 +172,80 @@ def _call(tool: str, cfg: Config) -> Any:
         raise
 
 
+def _sites(cfg: Config) -> list[str]:
+    """The sites of the enabled boards, sorted (a board's site is resolved by the loader)."""
+    return sorted({b.site for b in cfg.boards.values() if b.enabled and b.site is not None})
+
+
+def _whoami_check(cfg: Config, site: str) -> Check:
+    name = f"whoami.{site}"
+    try:
+        res = accounts.fetch_whoami(
+            site, ticketctl=cfg.ticketctl, now=datetime.now(UTC), refresh=True
+        )
+    except TqError as err:
+        if err.code in ("tool_missing", "lower_failed"):
+            return _check(name, False, err.message)
+        raise
+    if res.account is not None:
+        return _check(name, True, "account resolved")
+    failure = res.failure
+    assert failure is not None
+    return _check(name, False, failure.message)
+
+
+def _logical(name: str) -> str:
+    """A logical field name from the child, echoed only when it is of the field-name grammar."""
+    return name if _LOGICAL.fullmatch(name) else "?"
+
+
+_FIELD_PROBLEMS = {"missing", "ambiguous", "type_mismatch"}
+
+
+def _fields_check(cfg: Config, site: str) -> Check:
+    name = f"fields.{site}"
+    try:
+        res = gateway.ticketctl(
+            ["--site", site, "fields", "check"],
+            pass_env=cfg.ticketctl.pass_env,
+            config=cfg.ticketctl.config,
+            timeout=FIELDS_CHECK_TIMEOUT,
+        )
+    except TqError as err:
+        if err.code in ("tool_missing", "lower_failed"):
+            return _check(name, False, err.message)
+        raise
+    if res.returncode != 0 or res.error is not None:
+        return _check(name, False, f"fields check exited {res.lower_error()['exit']}")
+    data = res.data
+    problems = data.get("problems") if data is not None else None
+    if (
+        data is None
+        or data.get("site") != site
+        or not isinstance(problems, list)
+        or not all(
+            isinstance(p, dict)
+            and isinstance(p.get("logical"), str)
+            and p.get("problem") in _FIELD_PROBLEMS
+            for p in problems
+        )
+    ):
+        return _check(name, False, "fields check printed an unrecognized answer")
+    if not problems:
+        return _check(name, True, "mappings are sound")
+    shown = ", ".join(f"{_logical(p['logical'])} ({p['problem']})" for p in problems[:5])
+    more = f" and {len(problems) - 5} more" if len(problems) > 5 else ""
+    return _check(name, False, f"{len(problems)} field problem(s): {shown}{more}")
+
+
+def _site_checks(cfg: Config) -> list[Check]:
+    result: list[Check] = []
+    for site in _sites(cfg):
+        result.append(_whoami_check(cfg, site))
+        result.append(_fields_check(cfg, site))
+    return result
+
+
 def _version_tuple(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.split("."))
 
@@ -249,6 +332,8 @@ def validate(ctx: Context) -> Outcome:
     checks += _cron_checks(cfg)
     tc_check, tc_version = _sibling("ticketctl", _call("ticketctl", cfg))
     checks.append(tc_check)
+    if tc_check["ok"]:
+        checks += _site_checks(cfg)
     cs_version: str | None = None
     if _claude_session_needed(cfg):
         cs_check, cs_version = _sibling("claude-session", _call("claude-session", cfg))
