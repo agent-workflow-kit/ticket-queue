@@ -13,7 +13,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from . import fetch, manual, model, render, ticketstore
+from . import boardstate, failures, fetch, manual, model, render, ticketstore
 from .cli import Context
 from .ordering import Ranked
 from .readview import ClaimRow, Joined, View
@@ -155,6 +155,41 @@ def ticket_object(
 
 def _over(c: Any, rule: str) -> bool:
     return rule in c.eligibility.overridden
+
+
+def rerank_summary(ctx: Context, board: str) -> dict[str, Any]:
+    """The ``rerank_summary`` of a board.
+
+    TODO(#34): the inactive summary until a re-rank result can be stored.
+    """
+    return {
+        "enabled": ctx.cfg.rerank_enabled(board),
+        "applied": False,
+        "expired": False,
+        "made_at": None,
+        "age_s": None,
+    }
+
+
+def board_states(
+    conn: sqlite3.Connection, ctx: Context, view: View, names: list[str]
+) -> list[dict[str, Any]]:
+    """The ``board_state`` entries of ``names`` with this view's counts (one snapshot)."""
+    counts = view.counts()
+    return [
+        boardstate.board_state(conn, ctx.cfg, n, view.now, counts=counts.get(n, boardstate.ZERO))
+        for n in names
+    ]
+
+
+def freshness(states: list[dict[str, Any]]) -> dict[str, Any]:
+    """The ``refreshed_at``, ``stale``, ``complete`` and ``errors`` members every read prints."""
+    return {
+        "refreshed_at": {s["board"]: s["refreshed_at"] for s in states},
+        "stale": any(s["stale"] for s in states),
+        "complete": not any(failures.affects_exit(s["status"]) for s in states),
+        "errors": [],
+    }
 
 
 # --- text ----------------------------------------------------------------------------------------

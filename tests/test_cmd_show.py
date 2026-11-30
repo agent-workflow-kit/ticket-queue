@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -128,6 +129,18 @@ def test_a_hidden_ticket_is_refused(tmp_path: Path, capsys: pytest.CaptureFixtur
     cfg = config_file(tmp_path, CONFIG + "hidden:\n  projects: [SECRET]\n")
     body = fails(capsys, cfg, "show", "SECRET-1", code=20, error="refused", reason="hidden")
     assert "SECRET-1" in body["error"]["message"] or body["error"]["message"]
+
+
+def test_a_hidden_refusal_echoes_only_the_key_typed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_ok("SECRET-1")
+    sql("INSERT INTO aliases(site, alias_key, key) VALUES ('main', 'OLD-5', 'SECRET-1')")
+    cfg = config_file(tmp_path, CONFIG + "hidden:\n  projects: [SECRET]\n")
+    code, out, err = run(capsys, cfg, "show", "OLD-5", "--json")
+    assert code == 20
+    assert json.loads(out)["error"]["details"]["key"] == "OLD-5"
+    assert "SECRET-1" not in out + err
 
 
 def test_a_tombstone_is_refused_as_hidden(

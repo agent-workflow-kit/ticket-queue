@@ -81,6 +81,8 @@ IMPLEMENTED = {
     "refresh",
     "list",
     "show",
+    "why",
+    "next",
     "export",
     "cron install",
     "cron uninstall",
@@ -108,7 +110,7 @@ def test_unimplemented_command_exits_12_not_implemented(
 def test_not_implemented_without_json_prints_only_stderr(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    code, out, err = run_main(["why", "ABC-1"], capsys)
+    code, out, err = run_main(["claim", "ABC-1"], capsys)
     assert (code, out) == (12, "")
     assert "not implemented" in err
 
@@ -535,7 +537,7 @@ def test_outcome_rejects_other_exit_codes() -> None:
 def test_error_with_quiet_still_prints(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    code, out, err = run_main(["why", "ABC-1", "--quiet", "--json"], capsys)
+    code, out, err = run_main(["claim", "ABC-1", "--quiet", "--json"], capsys)
     assert code == 12
     assert json.loads(out)["error"]["code"] == "not_implemented"
     assert err != ""
@@ -610,7 +612,7 @@ def test_real_process_exit_2(tmp_path: Path) -> None:
 
 
 def test_real_process_exit_12(tmp_path: Path) -> None:
-    proc = run_cli(["why", "ABC-1", "--json"], tmp_path)
+    proc = run_cli(["claim", "ABC-1", "--json"], tmp_path)
     assert proc.returncode == 12
     assert json.loads(proc.stdout)["error"]["code"] == "not_implemented"
 
@@ -810,7 +812,7 @@ def test_closed_stdout_pipe_keeps_the_exit_code(tmp_path: Path) -> None:
     read_fd, write_fd = os.pipe()
     os.close(read_fd)
     try:
-        proc = run_code(tmp_path, "", "['why', 'ABC-1', '--json']", stdout=write_fd)
+        proc = run_code(tmp_path, "", "['claim', 'ABC-1', '--json']", stdout=write_fd)
     finally:
         os.close(write_fd)
     assert proc.returncode == 12
@@ -819,7 +821,7 @@ def test_closed_stdout_pipe_keeps_the_exit_code(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("closed", ["1", "2"])
 def test_closed_standard_stream_keeps_the_exit_code(tmp_path: Path, closed: str) -> None:
-    proc = run_code(tmp_path, "", "['why', 'ABC-1', '--json']", shell_suffix=f"{closed}>&-")
+    proc = run_code(tmp_path, "", "['claim', 'ABC-1', '--json']", shell_suffix=f"{closed}>&-")
     assert proc.returncode == 12
     assert "Traceback" not in proc.stderr
 
@@ -937,9 +939,7 @@ def test_valid_actor_is_accepted(actor: str, monkeypatch: pytest.MonkeyPatch) ->
     assert seen[0].actor == actor
 
 
-def test_next_not_implemented_names_the_owner_by_claim(capsys: pytest.CaptureFixture[str]) -> None:
-    _, out, err = run_main(["next", "--json"], capsys)
-    assert json.loads(out)["error"]["details"]["issue"] == 24 and "#24" in err
+def test_next_claim_not_implemented_names_its_owner(capsys: pytest.CaptureFixture[str]) -> None:
     _, out, err = run_main(["next", "--claim", "--json"], capsys)
     assert json.loads(out)["error"]["details"]["issue"] == 27 and "#27" in err
 

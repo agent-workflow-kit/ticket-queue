@@ -17,6 +17,9 @@
         "requested_keys": {
           "$ref": "../defs.json#/$defs/requested_keys"
         },
+        "ref": {
+          "$ref": "../defs.json#/$defs/ref"
+        },
         "title": {
           "type": "string",
           "maxLength": 4096,
@@ -30,7 +33,8 @@
       "required": [
         "key",
         "site",
-        "requested_keys"
+        "requested_keys",
+        "ref"
       ]
     },
     "board": {

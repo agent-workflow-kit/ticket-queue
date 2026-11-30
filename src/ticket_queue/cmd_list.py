@@ -63,16 +63,7 @@ def list_(ctx: Context) -> Outcome:
         "query": None
         if compiled.text is None
         else render.sanitize_line(compiled.text, max_chars=1000),
-        "rerank": {
-            n: {
-                "enabled": cfg.rerank_enabled(n),
-                "applied": False,
-                "expired": False,
-                "made_at": None,
-                "age_s": None,
-            }
-            for n in names
-        },  # fmt: skip
+        "rerank": {n: ticketout.rerank_summary(ctx, n) for n in names},
         "warnings": compiled.warnings,
         "refreshed_at": {s["board"]: s["refreshed_at"] for s in states},
         "stale": any(s["stale"] for s in states),

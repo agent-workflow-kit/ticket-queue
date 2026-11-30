@@ -17,7 +17,7 @@ from . import inputfile, render
 from .cli import Context
 from .exitcodes import TqError
 from .ordering import Ranked, sort_ranked
-from .query import Query, matches, parse
+from .query import OrderKey, Query, matches, order_by_allowed, parse
 from .query import join as join_queries
 from .query.lexer import tokenize
 from .readview import View
@@ -48,6 +48,15 @@ def _split(text: str) -> tuple[str, str]:
     return text.strip(), ""
 
 
+def _has_order_by(text: str) -> bool:
+    """Whether the text has the keywords ORDER BY outside string literals."""
+    toks = tokenize(text)
+    return any(
+        t.kind == "word" and t.value == "order" and nxt.kind == "word" and nxt.value == "by"
+        for t, nxt in zip(toks, toks[1:], strict=False)
+    )
+
+
 def effective_text(default_text: str | None, user_text: str | None) -> str | None:
     """The text of the query as applied: both filters ANDed, the user's ORDER BY winning."""
     parts = [_split(t) for t in (default_text, user_text) if t is not None]
@@ -58,8 +67,19 @@ def effective_text(default_text: str | None, user_text: str | None) -> str | Non
     return " ".join(x for x in (" AND ".join(filters), order) if x)
 
 
-def compile_query(ctx: Context) -> Compiled:
+def _warn_default(message: str) -> dict[str, Any]:
+    return {
+        "code": "browse_query_invalid",
+        "message": render.sanitize_line(message, max_chars=1000),
+    }
+
+
+def compile_query(ctx: Context, *, filters_only: bool = False) -> Compiled:
+    """The query of the command; ``filters_only`` (``next``) refuses a user ORDER BY and drops the
+    default query's (``browse_query_invalid`` warning, the filter still applies)."""
     user_text = _user_text(ctx)
+    if filters_only and user_text is not None and _has_order_by(user_text):
+        order_by_allowed(Query(None, (OrderKey("position"),)))  # the one refusal, worded once
     user = None if user_text is None else parse(user_text)
     default_text = ctx.cfg.browse.query
     warnings: list[dict[str, Any]] = []
@@ -68,14 +88,15 @@ def compile_query(ctx: Context) -> Compiled:
         try:
             default = parse(default_text)
         except TqError as exc:
-            warnings.append(
-                {
-                    "code": "browse_query_invalid",
-                    "message": render.sanitize_line(
-                        f"browse.query was not applied: {exc.message}", max_chars=1000
-                    ),
-                }
-            )
+            warnings.append(_warn_default(f"browse.query was not applied: {exc.message}"))
+        else:
+            if filters_only and default.order_by:
+                warnings.append(
+                    _warn_default(
+                        "browse.query has an ORDER BY: it was dropped, the filter applies"
+                    )
+                )
+                default = Query(default.where)
     if default is not None and user is not None:
         query = join_queries(default, user)
     else:
