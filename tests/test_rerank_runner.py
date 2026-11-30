@@ -561,3 +561,15 @@ def test_it_runs_through_the_gateway(tmp_path: Path, monkeypatch: pytest.MonkeyP
 def test_without_a_command_it_is_refused() -> None:
     with pytest.raises(ValueError, match="command"):
         run_command(Rerank(enabled=True), doc2())
+
+
+def test_remove_tree_never_chmods_the_parent_of_a_locked_workdir(tmp_path: Path) -> None:
+    parent = tmp_path / "tmpdir"
+    parent.mkdir()
+    parent.chmod(0o755)
+    workdir = parent / "work"
+    workdir.mkdir()
+    workdir.chmod(0)  # what `chmod 0 .` in the command leaves behind
+    runner._remove_tree(str(workdir))
+    assert not workdir.exists()
+    assert parent.stat().st_mode & 0o777 == 0o755

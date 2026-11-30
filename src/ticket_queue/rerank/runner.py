@@ -129,6 +129,8 @@ def _remove_tree(path: str) -> None:
 
     def unlock(_func: Any, failed: str, _exc: BaseException) -> None:
         for target in (failed, os.path.dirname(failed)):
+            if target != path and not target.startswith(path + os.sep):
+                continue  # never touch anything outside the private workdir
             try:
                 if not stat.S_ISLNK(os.lstat(target).st_mode):
                     os.chmod(target, 0o700)
