@@ -130,7 +130,11 @@ Still to verify (conservative defaults in place):
 | `ordering.py` | the order of a candidate set: pin tier, effective score, tie-breaks, positions, the `--all` tail; `make_candidate` |
 | `ticketfields.py` | the query engine's `TicketFields` adapter over a stored ticket and its joined facts |
 | `query/` | grammar, parser, evaluator, sort keys, the field table (UI-free; shared by the CLI and the TUI) |
-| `refresh.py` | board fetch, incremental and full, departures, the one failure-mapping table |
+| `refresh.py` | the commit phase of a board's refresh (one transaction) |
+| `fetch.py` | the fetch phase: search calls, paging, the cursor restart |
+| `departures.py` | the re-read set (claimed, pinned, unowned claims, top 100), the batched `get` and its per-key mapping, and the commit-phase apply |
+| `failures.py` | the one failure-mapping table: board status, error code, `retry_after`, `status_since` |
+| `boardrun.py` | one board's refresh: hold check, fetch, re-reads, commit or failure record |
 | `claims.py` | claims, releases, auto-skip, claim state |
 | `manual.py` | pins, moves, skips |
 | `rerank/` | the input and output documents, validation, the custom-command runner, the bundled claude-session run, the process-group runner |
