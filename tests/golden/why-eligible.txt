@@ -1,0 +1,16 @@
+main:AB-1 Fix the login
+board: zeta  position: 2  eligible: yes
+score: 60.00  deterministic: 60.00
+signals:
+  priority  value   raw=High  normalized=0.7500  weight=40  contribution=30.00
+  sprint    value   raw=active  normalized=1.0000  weight=25  contribution=25.00
+  epic      value   raw=-  normalized=0.0000  weight=20  contribution=0.00
+  due       none    raw=-  normalized=0.0000  weight=20  contribution=0.00
+  assignee  unknown raw=-  normalized=-  weight=10  contribution=0.00
+  age       value   raw=2020-01-01T00:00:00Z  normalized=1.0000  weight=5  contribution=5.00
+  labels    value   raw=-  normalized=0.0000  weight=0  contribution=0.00
+  size      value   raw=3  normalized=0.7692  weight=0  contribution=0.00
+rules: all pass
+failures: 0 (last: never)
+rerank: none
+refreshed: zeta never

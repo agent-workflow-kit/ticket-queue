@@ -397,6 +397,8 @@ HANDLERS["validate"] = _lazy("cmd_validate", "validate")
 HANDLERS["refresh"] = _lazy("cmd_refresh", "refresh")
 HANDLERS["list"] = _lazy("cmd_list", "list_")
 HANDLERS["show"] = _lazy("cmd_show", "show")
+HANDLERS["why"] = _lazy("cmd_why", "why")
+HANDLERS["next"] = _lazy("cmd_next", "next_")
 for _name in ("pin", "unpin", "move", "skip", "unskip"):
     HANDLERS[_name] = _lazy("manual", _name)
 

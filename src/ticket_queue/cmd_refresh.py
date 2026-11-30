@@ -195,8 +195,16 @@ def _plain_line(e: dict[str, Any]) -> str:
 
 
 def refresh(ctx: Context) -> Outcome:
+    return run_boards(ctx, _select(ctx))
+
+
+def run_boards(ctx: Context, selected: list[str]) -> Outcome:
+    """Refresh ``selected`` (enabled boards in config order); ``next --refresh`` calls this too.
+
+    ``ctx.args`` needs ``full`` and ``rerank`` (a caller that has no such flags passes a copy
+    with both false).
+    """
     cfg = ctx.cfg
-    selected = _select(ctx)
     log = logs.LogFile.from_config(cfg)
     notes: list[str] = []
     if ctx.args.rerank:
