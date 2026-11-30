@@ -14,7 +14,7 @@ default actor).
 from __future__ import annotations
 
 import re
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 from . import render
 from .exitcodes import TqError
@@ -216,3 +216,40 @@ def cron_interval(raw: str, what: str = "--interval") -> str:
         f"{what} must be one of {', '.join(CRON_INTERVALS)}, got '{shown}'",
         reason="invalid_interval",
     )
+
+
+# --- instants -------------------------------------------------------------------------------------
+
+_INSTANT = re.compile(
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,9}))?"
+    r"(?:Z|([+-])([0-9]{2}):([0-9]{2}))"
+)
+INSTANT_MAX = 40
+
+
+def instant(raw: str, what: str = "a time") -> datetime:
+    """An RFC 3339 instant (``T`` and ``Z`` upper-case, an offset or ``Z`` required) as UTC.
+
+    The result is whole seconds: a fraction rounds up, so a time is never earlier than asked. An
+    unreadable, out-of-range or too long value exits 2 ``invalid_argument``.
+    """
+    expected = "an RFC 3339 time with an offset, like 2026-12-01T09:30:00Z"
+    if not isinstance(raw, str) or len(raw) > INSTANT_MAX:
+        raise _fail(what, expected, raw if isinstance(raw, str) else "")
+    m = _INSTANT.fullmatch(raw)
+    if m is None:
+        raise _fail(what, expected, raw)
+    year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
+    sign, off_h, off_m = m.group(8), m.group(9), m.group(10)
+    try:
+        moment = datetime(year, month, day, hour, minute, second, tzinfo=UTC)
+        if m.group(7) is not None and m.group(7).strip("0"):
+            moment += timedelta(seconds=1)
+        if sign is not None:
+            if int(off_h) > 23 or int(off_m) > 59:
+                raise ValueError("offset")
+            delta = timedelta(hours=int(off_h), minutes=int(off_m))
+            moment = moment - delta if sign == "+" else moment + delta
+    except (ValueError, OverflowError):
+        raise _fail(what, expected, raw) from None
+    return moment
