@@ -75,7 +75,18 @@ def test_registry_matches_the_interface_command_table() -> None:
 
 
 # Commands whose owner issue has landed (their handlers have their own tests).
-IMPLEMENTED = {"boards", "validate", "export", "cron install", "cron uninstall"}
+IMPLEMENTED = {
+    "boards",
+    "validate",
+    "export",
+    "cron install",
+    "cron uninstall",
+    "pin",
+    "unpin",
+    "move",
+    "skip",
+    "unskip",
+}
 
 
 @pytest.mark.parametrize("key", sorted(set(MINIMAL) - IMPLEMENTED))
@@ -934,10 +945,10 @@ def test_move_anchor_same_ticket_rules(capsys: pytest.CaptureFixture[str]) -> No
     assert run_main(["move", "A-1", "--before", "A-1"], capsys)[0] == 2
     assert run_main(["move", "s1:A-1", "--after", "s1:a-1"], capsys)[0] == 2
     assert run_main(["move", "A-1", "--site", "s1", "--before", "s1:A-1"], capsys)[0] == 2
-    # different sites: different tickets, so the parser lets them through to the handler
-    assert run_main(["move", "A-1", "--site", "s1", "--before", "s2:A-1"], capsys)[0] == 12
-    assert run_main(["move", "s1:A-1", "--before", "s2:A-1"], capsys)[0] == 12
-    # an unknown site on either side may resolve to the other side's site: same ticket
+    # the handler judges identity from the store: here nothing is pinned, so the anchor is not
+    # pinned (exit 2), whatever its site
+    assert run_main(["move", "A-1", "--site", "s1", "--before", "s2:A-1"], capsys)[0] == 2
+    assert run_main(["move", "s1:A-1", "--before", "s2:A-1"], capsys)[0] == 2
     assert run_main(["move", "A-1", "--before", "s2:A-1"], capsys)[0] == 2
     assert run_main(["move", "s1:A-1", "--before", "A-1"], capsys)[0] == 2
     assert run_main(["move", "A-1", "--before", "s1:A-1"], capsys)[0] == 2
