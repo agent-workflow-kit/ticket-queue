@@ -669,7 +669,7 @@ def _error(code: str, exit_: int) -> dict[str, Any]:
                 "outcome_unknown": False,
                 "site": None,
                 "key": None,
-                "details": None,
+                "details": {"token_env": "JIRA_TOKEN"} if code == "auth_required" else None,
             }
         },
     }
@@ -685,9 +685,9 @@ def test_a_healthy_site_gets_a_whoami_and_a_fields_check(
     assert named["whoami.main"]["ok"] is True and named["fields.main"]["ok"] is True
     validate_against("cli/validate.json", body)
     calls = [a for a in fakebin.argvs("ticketctl") if "whoami" in a or "fields" in a]
-    assert ["--json", "--site", "main", "whoami"] in calls
+    assert ["--json", "--site", "main", "whoami", "--refresh"] in calls
     assert ["--json", "--site", "main", "fields", "check"] in calls
-    assert not any("--refresh" in a for a in calls)
+    assert not any("--refresh" in a for a in calls if "fields" in a)
 
 
 def test_each_enabled_boards_site_is_checked_once_even_with_an_uppercase_name(
@@ -707,13 +707,13 @@ def test_each_enabled_boards_site_is_checked_once_even_with_an_uppercase_name(
 def test_a_failed_whoami_fails_validate_without_echoing_the_child(
     tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    fakebin.scenario("ticketctl", responses=[_error("auth_required", 20)])
+    fakebin.scenario("ticketctl", responses=[_error("auth_required", 12)])
     config = write_config(tmp_path, ONE_BOARD)
     code, out, err = run(capsys, config, "validate", "--json")
     body = json.loads(out)
     assert code == 12 and body["ok"] is False
     check = checks(body)["whoami.main"]
-    assert check["ok"] is False and "20" in check["message"]
+    assert check["ok"] is False and "12" in check["message"]
     assert checks(body)["fields.main"]["ok"] is True
     assert "EVIL" not in out and "EVIL" not in err
 
@@ -810,8 +810,72 @@ def test_a_site_check_that_cannot_run_is_a_failed_check(
 
 
 def test_validate_does_not_write_the_account(
+    tmp_path: Path,
+    fakebin: FakeBins,
+    capsys: pytest.CaptureFixture[str],
+    _isolated_home: Path,
+) -> None:
+    config = write_config(tmp_path, ONE_BOARD)
+    code, _ = run_json(capsys, config, "validate")
+    assert code == 0
+    state = _isolated_home / "state"  # XDG_STATE_HOME of the test
+    assert not state.exists() or not any(state.rglob("*"))
+    assert not list(tmp_path.rglob("state.db"))
+
+
+def test_validate_asks_the_provider_with_refresh(
     tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
 ) -> None:
     config = write_config(tmp_path, ONE_BOARD)
     run_json(capsys, config, "validate")
-    assert not (tmp_path / "state").exists() or not list((tmp_path / "state").rglob("*.db"))
+    assert ["--json", "--site", "main", "whoami", "--refresh"] in fakebin.argvs("ticketctl")
+
+
+def test_a_hostile_logical_field_name_is_not_echoed(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fakebin.scenario(
+        "ticketctl",
+        field_problems=[
+            {"logical": "\x1b]0;EVIL\x07", "problem": "missing"},
+            {"logical": "Has Space", "problem": "ambiguous"},
+            {"logical": "due_date", "problem": "type_mismatch"},
+        ],
+    )
+    config = write_config(tmp_path, ONE_BOARD)
+    code, out, _ = run(capsys, config, "validate", "--json")
+    check = checks(json.loads(out))["fields.main"]
+    assert code == 12 and check["ok"] is False
+    assert "EVIL" not in out and "\\u001b" not in out and "Has Space" not in out
+    assert "due_date (type_mismatch)" in check["message"]
+    assert "? (missing)" in check["message"]
+
+
+def test_the_site_check_timeouts_exceed_ticketctls_own_deadline() -> None:
+    from ticket_queue import cmd_validate
+
+    assert cmd_validate.FIELDS_CHECK_TIMEOUT == 130.0
+    assert cmd_validate.SIBLING_TIMEOUT == 30.0
+
+
+def test_the_fields_check_call_uses_its_own_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fakebin: FakeBins,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ticket_queue import cmd_validate
+
+    seen: list[tuple[list[str], float]] = []
+    real = gateway.ticketctl
+
+    def spy(args: Any, **kw: Any) -> Any:
+        seen.append((list(args), kw["timeout"]))
+        return real(args, **kw)
+
+    monkeypatch.setattr(gateway, "ticketctl", spy)
+    config = write_config(tmp_path, ONE_BOARD)
+    run_json(capsys, config, "validate")
+    timeouts = {tuple(a): t for a, t in seen}
+    assert timeouts[("--site", "main", "fields", "check")] == cmd_validate.FIELDS_CHECK_TIMEOUT
+    assert timeouts[("--version",)] == cmd_validate.SIBLING_TIMEOUT

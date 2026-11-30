@@ -219,7 +219,7 @@ def test_an_auth_failure_is_a_ticketctl_failure_with_the_lower_error(
         responses=[
             {
                 "match": ["whoami"],
-                "exit": 20,
+                "exit": 12,
                 "stdout": {
                     "error": {
                         "code": "auth_required",
@@ -230,7 +230,7 @@ def test_an_auth_failure_is_a_ticketctl_failure_with_the_lower_error(
                         "outcome_unknown": False,
                         "site": "main",
                         "key": None,
-                        "details": None,
+                        "details": {"token_env": "JIRA_TOKEN"},
                     }
                 },
             }
@@ -242,7 +242,7 @@ def test_an_auth_failure_is_a_ticketctl_failure_with_the_lower_error(
     assert (f.kind, f.code, f.reason) == ("ticketctl", "auth_required", None)
     assert f.lower_error == {
         "tool": "ticketctl",
-        "exit": 20,
+        "exit": 12,
         "code": "auth_required",
         "reason": None,
     }
@@ -262,6 +262,37 @@ def test_exit_zero_with_an_error_envelope_is_a_failure(monkeypatch: pytest.Monke
     scripted(monkeypatch, {"error": {"code": "x", "reason": None}})
     res = fetch()
     assert res.account is None and res.failure is not None and res.failure.kind == "ticketctl"
+
+
+HOSTILE = "a\x1b[31m\x07\u202e\nb"
+
+
+def _no_control(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and value.isprintable())
+
+
+@pytest.mark.parametrize("code", [12, 0])
+def test_the_lower_error_carries_no_hostile_bytes(
+    monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    scripted(monkeypatch, {"error": {"code": HOSTILE, "reason": HOSTILE}}, code=code)
+    res = fetch()
+    assert res.failure is not None and res.failure.lower_error is not None
+    lower = res.failure.lower_error
+    assert lower["tool"] == "ticketctl" and lower["exit"] == code
+    assert _no_control(lower["code"]) and _no_control(lower["reason"])
+    assert lower["code"] is None and lower["reason"] is None
+
+
+def test_a_valid_code_and_reason_reach_the_lower_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    scripted(monkeypatch, {"error": {"code": "unavailable", "reason": "network"}}, code=12)
+    res = fetch()
+    assert res.failure is not None and res.failure.lower_error == {
+        "tool": "ticketctl",
+        "exit": 12,
+        "code": "unavailable",
+        "reason": "network",
+    }
 
 
 def test_a_timeout_is_a_gateway_failure(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -301,6 +332,7 @@ def test_the_call_uses_the_configured_config_and_pass_env(
     accounts.fetch_whoami("main", ticketctl=Ticketctl(config="/c.yaml", pass_env=["TOK"]), now=NOW)
     assert seen["config"] == "/c.yaml" and seen["pass_env"] == ["TOK"]
     assert seen["timeout"] == accounts.WHOAMI_TIMEOUT
+    assert accounts.WHOAMI_TIMEOUT == 130.0  # above ticketctl's own 120 s command deadline
 
 
 # --- storage --------------------------------------------------------------------------------
@@ -389,6 +421,34 @@ def test_lookup_is_exact_not_pattern_matched(store: Store) -> None:
         assert accounts.account_id(conn, "a") is None
 
 
+def _raw_row(store: Store, display: Any, fetched: Any) -> None:
+    with store.write() as tx:
+        tx.conn.execute(
+            "INSERT INTO accounts(site, account_id, display_name, fetched_at) "
+            "VALUES ('main', 'acct-1', ?, ?)",
+            (display, fetched),
+        )
+
+
+@pytest.mark.parametrize(
+    ("display", "fetched"),
+    [(b"blob", "2026-11-29T12:00:00Z"), ("Ann", b"blob")],  # TEXT affinity turns numbers to text
+)
+def test_a_stored_row_with_a_mistyped_column_reads_as_unknown(
+    store: Store, display: Any, fetched: Any
+) -> None:
+    _raw_row(store, display, fetched)
+    with store.read() as conn:
+        assert accounts.stored_account(conn, "main") is None
+        assert accounts.account_id(conn, "main") is None
+
+
+def test_a_stored_row_with_a_null_display_name_is_read(store: Store) -> None:
+    _raw_row(store, None, "2026-11-29T12:00:00Z")
+    with store.read() as conn:
+        assert accounts.account_id(conn, "main") == "acct-1"
+
+
 # --- refresh_account (fetch + store + fallback) ----------------------------------------------
 
 
@@ -405,7 +465,7 @@ def test_a_failing_whoami_keeps_the_stored_account(
 ) -> None:
     with store.write() as tx:
         accounts.save_account(tx, acct())
-    scripted(monkeypatch, stdout="", code=20)
+    scripted(monkeypatch, stdout="", code=12)
     res = accounts.refresh_account(store, "main", ticketctl=Ticketctl())
     assert not res.fresh and res.failure is not None
     assert res.account_id == "acct-1" and not res.me_unknown
@@ -416,7 +476,7 @@ def test_a_failing_whoami_keeps_the_stored_account(
 def test_a_failing_whoami_with_no_stored_account_is_me_unknown(
     store: Store, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    scripted(monkeypatch, stdout="", code=20)
+    scripted(monkeypatch, stdout="", code=12)
     res = accounts.refresh_account(store, "main", ticketctl=Ticketctl())
     assert res.me_unknown and res.account_id is None and res.failure is not None
     with store.read() as conn:
@@ -443,17 +503,49 @@ def test_dry_run_fetches_but_stores_nothing(store: Store, monkeypatch: pytest.Mo
         assert accounts.stored_account(conn, "main") is None
 
 
-def test_a_changed_account_is_replaced_and_timestamped_with_the_store_clock(
+def test_a_changed_account_is_replaced_and_stamped_when_the_call_returns(
     store: Store, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with store.write() as tx:
         accounts.save_account(tx, acct(account_id="old"))
     scripted(monkeypatch, who(account_id="new"))
-    accounts.refresh_account(store, "main", ticketctl=Ticketctl())
+    monkeypatch.setattr(accounts, "_clock", lambda: LATER)
+    res = accounts.refresh_account(store, "main", ticketctl=Ticketctl())
     with store.read() as conn:
         row = accounts.stored_account(conn, "main")
     assert row is not None and row.account_id == "new"
-    assert row.fetched_at == "2026-11-29T12:00:00Z"
+    assert row.fetched_at == "2026-11-29T13:00:00Z"  # LATER, not the command-start NOW
+    assert res.account is not None and res.account.fetched_at == row.fetched_at
+
+
+def test_a_run_that_fetched_earlier_does_not_overwrite_a_newer_account(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with store.write() as tx:
+        accounts.save_account(tx, accounts.Account("main", "newer", None, "2026-11-29T14:00:00Z"))
+    scripted(monkeypatch, who(account_id="older"))
+    monkeypatch.setattr(accounts, "_clock", lambda: LATER)  # 13:00, before the stored 14:00
+    res = accounts.refresh_account(store, "main", ticketctl=Ticketctl())
+    assert res.fresh and res.account_id == "older"
+    with store.read() as conn:
+        assert accounts.account_id(conn, "main") == "newer"
+        assert conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 1
+
+
+def test_save_account_keeps_one_row_when_it_skips_a_stale_write(store: Store) -> None:
+    with store.write() as tx:
+        for ident in ("x", "y"):  # two rows, the newer one dated 14:00
+            tx.conn.execute(
+                "INSERT INTO accounts(site, account_id, display_name, fetched_at) "
+                "VALUES ('main', ?, NULL, '2026-11-29T14:00:00Z')",
+                (ident,),
+            )
+        accounts.save_account(tx, acct(account_id="z"))  # fetched 12:00: older, skipped
+    with store.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM accounts WHERE site='main'").fetchone()[0] == 1
+        assert conn.execute("SELECT fetched_at FROM accounts").fetchone()[0] == (
+            "2026-11-29T14:00:00Z"
+        )
 
 
 def test_a_missing_ticketctl_propagates_and_keeps_the_stored_account(
@@ -477,3 +569,17 @@ def test_the_accounts_table_is_the_v1_table(store: Store) -> None:
         cols = [r[1] for r in conn.execute("PRAGMA table_info(accounts)")]
     assert cols == ["site", "account_id", "display_name", "fetched_at"]
     assert sqlite3.sqlite_version  # no migration is needed: the module adds none
+
+
+def test_the_schema_site_name_is_the_config_grammar() -> None:
+    import re
+
+    from .helpers import SCHEMAS
+
+    pattern = json.loads((SCHEMAS / "defs.json").read_text(encoding="utf-8"))["$defs"]["site_name"][
+        "pattern"
+    ]
+    assert re.fullmatch(pattern, "Other-2") and re.fullmatch(pattern, "0Site_x")
+    assert re.fullmatch(pattern, "x" * 64) and not re.fullmatch(pattern, "x" * 65)
+    assert not re.fullmatch(pattern, "-site") and not re.fullmatch(pattern, "bad site")
+    assert pattern == "^" + accounts.SITE.pattern + "$"

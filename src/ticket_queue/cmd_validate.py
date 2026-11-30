@@ -37,7 +37,11 @@ from .plugin_check import LaunchFailed, bundled_plugin_dir, check_plugin_dir, ef
 from .profile_check import allows_skill, load_profile
 
 CLAUDE_SESSION_FLOOR = (0, 37, 0)
-SIBLING_TIMEOUT = 30.0  # seconds for one ``--version`` call
+SIBLING_TIMEOUT = 30.0  # seconds for one ``--version`` call (only)
+# One ``fields check`` call: above ticketctl's own 120 s whole-command deadline, so ticketctl
+# reports its ``timeout`` envelope before this tool kills it.
+FIELDS_CHECK_TIMEOUT = 130.0
+_LOGICAL = re.compile(r"[a-z][a-z0-9_]{0,63}")  # ticketctl's snake-case field name grammar
 MESSAGE_MAX = 1024  # schemas/defs.json: check and warning messages
 GOALS_CAP = inputfile.GOALS_CAP
 _VERSION = re.compile(r"^(?P<tool>[a-z-]+) (?P<version>[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})$")
@@ -176,7 +180,7 @@ def _whoami_check(cfg: Config, site: str) -> Check:
     name = f"whoami.{site}"
     try:
         res = accounts.fetch_whoami(
-            site, ticketctl=cfg.ticketctl, now=datetime.now(UTC), refresh=False
+            site, ticketctl=cfg.ticketctl, now=datetime.now(UTC), refresh=True
         )
     except TqError as err:
         if err.code in ("tool_missing", "lower_failed"):
@@ -189,6 +193,11 @@ def _whoami_check(cfg: Config, site: str) -> Check:
     return _check(name, False, failure.message)
 
 
+def _logical(name: str) -> str:
+    """A logical field name from the child, echoed only when it is of the field-name grammar."""
+    return name if _LOGICAL.fullmatch(name) else "?"
+
+
 _FIELD_PROBLEMS = {"missing", "ambiguous", "type_mismatch"}
 
 
@@ -199,7 +208,7 @@ def _fields_check(cfg: Config, site: str) -> Check:
             ["--site", site, "fields", "check"],
             pass_env=cfg.ticketctl.pass_env,
             config=cfg.ticketctl.config,
-            timeout=SIBLING_TIMEOUT,
+            timeout=FIELDS_CHECK_TIMEOUT,
         )
     except TqError as err:
         if err.code in ("tool_missing", "lower_failed"):
@@ -223,7 +232,7 @@ def _fields_check(cfg: Config, site: str) -> Check:
         return _check(name, False, "fields check printed an unrecognized answer")
     if not problems:
         return _check(name, True, "mappings are sound")
-    shown = ", ".join(f"{p['logical'][:64]} ({p['problem']})" for p in problems[:5])
+    shown = ", ".join(f"{_logical(p['logical'])} ({p['problem']})" for p in problems[:5])
     more = f" and {len(problems) - 5} more" if len(problems) > 5 else ""
     return _check(name, False, f"{len(problems)} field problem(s): {shown}{more}")
 

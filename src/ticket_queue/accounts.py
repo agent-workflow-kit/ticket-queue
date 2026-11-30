@@ -17,8 +17,8 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections.abc import Iterable
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Any
 
 from . import gateway, render
@@ -29,7 +29,9 @@ from .store import Store, Tx, format_ts
 ACCOUNT_ID = re.compile(r"[A-Za-z0-9:_.-]{1,128}")  # tests/pinned/ticketctl defs: account_id
 SITE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 DISPLAY_MAX = 256
-WHOAMI_TIMEOUT = 60.0  # seconds for one ``whoami`` call
+# Seconds for one ``whoami`` call: above ticketctl's own 120 s whole-command deadline, so ticketctl
+# reports its ``timeout`` envelope before this tool kills it.
+WHOAMI_TIMEOUT = 130.0
 _RAW_DISPLAY_CAP = 4096  # characters looked at before sanitizing (a hostile name may be huge)
 
 
@@ -91,6 +93,10 @@ def _text(value: Any) -> str | None:
     return value[:64] if isinstance(value, str) and value.isprintable() else None
 
 
+def _clock() -> datetime:
+    return datetime.now(UTC)
+
+
 def _invalid(site: str, reason: str, message: str) -> WhoamiResult:
     return WhoamiResult(
         site, failure=WhoamiFailure("invalid_response", reason=reason, message=message)
@@ -125,14 +131,21 @@ def fetch_whoami(
         )
     if res.returncode != 0 or res.error is not None:
         error = res.error or {}
+        code, reason = _text(error.get("code")), _text(error.get("reason"))
+        exit_code = res.returncode if res.returncode >= 0 else 128 - res.returncode
         return WhoamiResult(
             site,
             failure=WhoamiFailure(
                 "ticketctl",
-                code=_text(error.get("code")),
-                reason=_text(error.get("reason")),
+                code=code,
+                reason=reason,
                 message=f"ticketctl whoami failed with exit {res.returncode}",
-                lower_error=res.lower_error(),
+                lower_error={
+                    "tool": "ticketctl",
+                    "exit": exit_code,
+                    "code": code,
+                    "reason": reason,
+                },
             ),
         )
     data = res.data
@@ -169,6 +182,18 @@ def save_account(tx: Tx, account: Account) -> None:
     """Store ``account`` as the site's only account (inside the caller's write transaction)."""
     if not _valid(account):
         raise ValueError("invalid account")
+    newer = tx.conn.execute(
+        "SELECT 1 FROM accounts WHERE site = ? AND typeof(fetched_at) = 'text' AND fetched_at > ?",
+        (account.site, account.fetched_at),
+    ).fetchone()
+    if newer is not None:  # a later run already stored a newer answer: keep it (and one row)
+        tx.conn.execute(
+            "DELETE FROM accounts WHERE site = ? AND rowid NOT IN ("
+            "SELECT rowid FROM accounts WHERE site = ? "
+            "ORDER BY fetched_at DESC, rowid DESC LIMIT 1)",
+            (account.site, account.site),
+        )
+        return
     tx.conn.execute("DELETE FROM accounts WHERE site = ?", (account.site,))
     tx.conn.execute(
         "INSERT INTO accounts(site, account_id, display_name, fetched_at) VALUES (?, ?, ?, ?)",
@@ -186,7 +211,13 @@ def stored_account(conn: sqlite3.Connection, site: str) -> Account | None:
         return None
     row_site, ident, display, fetched = rows[0]
     account = Account(row_site, ident, display, fetched)
-    if not isinstance(ident, str) or row_site != site or not _valid(account):
+    if (
+        not isinstance(ident, str)
+        or not (display is None or isinstance(display, str))
+        or not isinstance(fetched, str)
+        or row_site != site
+        or not _valid(account)
+    ):
         return None
     return account
 
@@ -222,10 +253,13 @@ def refresh_account(
     """
     res = fetch_whoami(site, ticketctl=ticketctl, now=store.now, refresh=refresh)
     if res.account is not None:
+        # Stamp when the call returned, not at command start: a slower, older run must not
+        # overwrite a newer account (save_account keeps the newer row).
+        account = replace(res.account, fetched_at=format_ts(_clock()))
         if persist:
             with store.write() as tx:
-                save_account(tx, res.account)
-        return SiteAccount(site, res.account, True, None)
+                save_account(tx, account)
+        return SiteAccount(site, account, True, None)
     with store.read() as conn:
         kept = stored_account(conn, site)
     return SiteAccount(site, kept, False, res.failure)
