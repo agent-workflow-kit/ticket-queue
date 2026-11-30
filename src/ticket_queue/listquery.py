@@ -19,6 +19,7 @@ from .exitcodes import TqError
 from .ordering import Ranked, sort_ranked
 from .query import Query, matches, parse
 from .query import join as join_queries
+from .query.lexer import tokenize
 from .readview import View
 from .ticketfields import ClaimFacts, StoredTicketFields, fields_for
 
@@ -26,7 +27,7 @@ from .ticketfields import ClaimFacts, StoredTicketFields, fields_for
 @dataclass(frozen=True)
 class Compiled:
     query: Query
-    text: str | None  # the text the user gave, else the default query that applied
+    text: str | None  # the effective query text that was applied (default and user, joined)
     warnings: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -37,6 +38,24 @@ def _user_text(ctx: Context) -> str | None:
             args.query_file, cap=inputfile.QUERY_CAP, what="--query-file"
         )
     return args.query  # type: ignore[no-any-return]
+
+
+def _split(text: str) -> tuple[str, str]:
+    """The WHERE part and the ORDER BY part of parsed query text (either may be empty)."""
+    for tok in tokenize(text):
+        if tok.kind == "word" and tok.value == "order":
+            return text[: tok.pos].strip(), text[tok.pos :].strip()
+    return text.strip(), ""
+
+
+def effective_text(default_text: str | None, user_text: str | None) -> str | None:
+    """The text of the query as applied: both filters ANDed, the user's ORDER BY winning."""
+    parts = [_split(t) for t in (default_text, user_text) if t is not None]
+    if not parts:
+        return None
+    filters = [f"({w})" if len(parts) > 1 else w for w, _ in parts if w]
+    order = next((o for _, o in reversed(parts) if o), "")
+    return " ".join(x for x in (" AND ".join(filters), order) if x)
 
 
 def compile_query(ctx: Context) -> Compiled:
@@ -61,7 +80,7 @@ def compile_query(ctx: Context) -> Compiled:
         query = join_queries(default, user)
     else:
         query = default or user or Query(None)
-    text = user_text if user_text is not None else (default_text if default is not None else None)
+    text = effective_text(default_text if default is not None else None, user_text)
     return Compiled(query, text, warnings)
 
 

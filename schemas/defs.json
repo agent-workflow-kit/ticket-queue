@@ -47,7 +47,7 @@
       "type": "string",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}:[A-Z][A-Z0-9_]*-[0-9]+$",
       "maxLength": 193,
-      "description": "The ticket's stable id in the form site:KEY (the form ticket-work and ticketctl use for work ids): one string per row for callers whose path language cannot join site and key. Always equals site + ':' + key."
+      "description": "The ticket's stable id in the form site:KEY (the stable `site:KEY` id, ticketctl's work-id form): one string per row for callers whose path language cannot join site and key. Always equals site + ':' + key."
     },
     "cron_interval": {
       "enum": [
@@ -1240,34 +1240,62 @@
           "$ref": "#/$defs/ref"
         },
         "url": {
-          "type": "string",
-          "format": "uri",
-          "maxLength": 2048
+          "oneOf": [
+            {
+              "type": "string",
+              "format": "uri",
+              "maxLength": 2048
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "title": {
-          "type": "string",
-          "maxLength": 4096,
-          "x-untrusted": true
+          "oneOf": [
+            {
+              "type": "string",
+              "maxLength": 4096,
+              "x-untrusted": true
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "type": {
-          "type": "object",
-          "properties": {
-            "name": {
-              "type": "string",
-              "maxLength": 256
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "subtask": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "subtask"
+              ]
             },
-            "subtask": {
-              "type": "boolean"
+            {
+              "type": "null"
             }
-          },
-          "additionalProperties": false,
-          "required": [
-            "name",
-            "subtask"
           ]
         },
         "status": {
-          "$ref": "#/$defs/status"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/status"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "assignee": {
           "oneOf": [
@@ -1365,12 +1393,19 @@
           ]
         },
         "labels": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "maxLength": 256,
-            "x-untrusted": true
-          }
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 256,
+                "x-untrusted": true
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "due_date": {
           "oneOf": [
@@ -1403,7 +1438,14 @@
           ]
         },
         "blocked": {
-          "$ref": "#/$defs/blocked"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/blocked"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "incomplete": {
           "$ref": "#/$defs/incomplete"
@@ -1494,6 +1536,10 @@
             "type": "string",
             "maxLength": 128
           }
+        },
+        "degraded": {
+          "type": "boolean",
+          "description": "true when the stored row is a stub or incomplete (ticketctl could not parse the ticket); url, title, type and status are then null when absent."
         }
       },
       "additionalProperties": false,
@@ -1529,7 +1575,7 @@
         "skipped",
         "warnings"
       ],
-      "description": "ticketctl's ticket plus ticket-queue's own fields; no description (only show prints it). `reasons` (the exclusion reasons) is present with list --all. board, score and position are null for a ticket in no pool (a ticket in no pool has no board, score or position).",
+      "description": "ticketctl's ticket plus ticket-queue's own fields; no description (only show prints it). `reasons` (the exclusion reasons) is present with list --all, --skipped and --claimed. board, score and position are null for a ticket in no pool (a ticket in no pool has no board, score or position).",
       "if": {
         "properties": {
           "board": {
@@ -1567,34 +1613,62 @@
           "$ref": "#/$defs/ref"
         },
         "url": {
-          "type": "string",
-          "format": "uri",
-          "maxLength": 2048
+          "oneOf": [
+            {
+              "type": "string",
+              "format": "uri",
+              "maxLength": 2048
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "title": {
-          "type": "string",
-          "maxLength": 4096,
-          "x-untrusted": true
+          "oneOf": [
+            {
+              "type": "string",
+              "maxLength": 4096,
+              "x-untrusted": true
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "type": {
-          "type": "object",
-          "properties": {
-            "name": {
-              "type": "string",
-              "maxLength": 256
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "subtask": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "subtask"
+              ]
             },
-            "subtask": {
-              "type": "boolean"
+            {
+              "type": "null"
             }
-          },
-          "additionalProperties": false,
-          "required": [
-            "name",
-            "subtask"
           ]
         },
         "status": {
-          "$ref": "#/$defs/status"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/status"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "assignee": {
           "oneOf": [
@@ -1692,12 +1766,19 @@
           ]
         },
         "labels": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "maxLength": 256,
-            "x-untrusted": true
-          }
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 256,
+                "x-untrusted": true
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "due_date": {
           "oneOf": [
@@ -1730,7 +1811,14 @@
           ]
         },
         "blocked": {
-          "$ref": "#/$defs/blocked"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/blocked"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "incomplete": {
           "$ref": "#/$defs/incomplete"
@@ -1845,7 +1933,8 @@
           ]
         },
         "degraded": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "true when the stored row is a stub or incomplete (ticketctl could not parse the ticket); url, title, type and status are then null when absent."
         }
       },
       "additionalProperties": false,

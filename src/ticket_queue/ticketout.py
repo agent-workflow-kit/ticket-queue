@@ -22,7 +22,7 @@ from .scoring import FieldsView
 
 
 def ref(site: str, key: str) -> str:
-    """The stable id ``site:KEY`` (the form ticket-work and ticketctl use for work ids)."""
+    """The stable id ``site:KEY`` (ticketctl's work-id form)."""
     return f"{site}:{key}"
 
 
@@ -93,6 +93,12 @@ def _warnings(r: Ranked, pin: dict[str, Any] | None) -> list[dict[str, Any]]:
     return out
 
 
+_DEGRADABLE = (
+    "url", "title", "type", "status", "assignee", "priority", "estimate", "sprints", "parent",
+    "epic", "labels", "due_date", "created", "updated", "blocked",
+)  # fmt: skip
+
+
 def ticket_object(
     conn: sqlite3.Connection,
     ctx: Context,
@@ -107,6 +113,10 @@ def ticket_object(
     t = c.ticket
     j = view.of(r)
     out: dict[str, Any] = model.sanitize_value(t.fields)
+    for name in _DEGRADABLE:  # a stub row carries none of these: null, never absent
+        out.setdefault(name, None)
+    if t.degraded:
+        out["degraded"] = True
     out["key"] = t.key
     out["site"] = t.site
     out["requested_keys"] = ticketstore.requested_keys(conn, t.site, t.key)
@@ -140,8 +150,6 @@ def ticket_object(
     if full:
         out["description"] = None if t.description is None else render.sanitize_text(t.description)
         out["description_read_at"] = t.description_read_at
-        if t.degraded:
-            out["degraded"] = True
     return out
 
 
@@ -174,7 +182,7 @@ def list_line(o: dict[str, Any]) -> str:
     if not o["eligible"] and "reasons" in o and o["reasons"]:
         marks.append(f"excluded: {o['reasons'][0]}")
     cells.extend(f"[{m}]" for m in marks)
-    cells.append(str(o.get("title", "")))
+    cells.append(str(o.get("title") or "-"))
     return render.sanitize_line(" ".join(cells))
 
 
@@ -184,7 +192,7 @@ def show_text(o: dict[str, Any], refreshed: dict[str, str | None]) -> str:
     verdicts = o["verdicts"]
     bad = [f"{r}={v['result']}" for r, v in verdicts.items() if v["result"] != "pass"]
     lines = [
-        line(f"{o['ref']} {o.get('title', '')}"),
+        line(f"{o['ref']} {o.get('title') or '-'}"),
         line(
             f"board: {o['board'] or '-'}  position: {o['position'] or '-'}  "
             f"score: {'-' if o['score'] is None else format(o['score'], '.2f')}  "
@@ -197,9 +205,10 @@ def show_text(o: dict[str, Any], refreshed: dict[str, str | None]) -> str:
         ),
         line(
             f"assignee: {_name(o.get('assignee'), 'display_name')}  "
-            f"estimate: {o.get('estimate', '-')}  due: {o.get('due_date') or '-'}"
+            f"estimate: {'-' if o.get('estimate') is None else o['estimate']}  "
+            f"due: {o.get('due_date') or '-'}"
         ),
-        line("labels: " + (", ".join(str(x) for x in o.get("labels", [])) or "-")),
+        line("labels: " + (", ".join(str(x) for x in o.get("labels") or []) or "-")),
         line("rules: " + (", ".join(bad) or "all pass")),
     ]
     if o["pinned"] is not None:

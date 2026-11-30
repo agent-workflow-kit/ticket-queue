@@ -37,7 +37,8 @@
         {
           "type": "null"
         }
-      ]
+      ],
+      "description": "The effective query text that was applied: the default query (with --default-query) and the user's text joined as (default) AND (user), the user's ORDER BY winning; trailing whitespace stripped, sanitized, cut to 1000 characters. Null when no query applied."
     },
     "rerank": {
       "type": "object",

@@ -51,7 +51,7 @@ class ClaimRow:
 
 @dataclass(frozen=True)
 class PinRow:
-    position: int  # ``pin_position``, 1-based
+    position: int  # 1-based rank among the live pins, by stored ``pin_position``
     created_at: str
     expires_at: str | None
 
@@ -165,9 +165,15 @@ def _live_rows(
         if is_live(r[7], now):
             claims[(r[0], r[1])] = ClaimRow(r[2], r[3], _labels(r[4]), r[5], r[6], r[7], r[8])
     pins: dict[Ident, PinRow] = {}
-    for r in conn.execute("SELECT site, key, pin_position, created_at, expires_at FROM pins"):
-        if is_live(r[4], now):
-            pins[(r[0], r[1])] = PinRow(r[2], r[3], r[4])
+    live = [
+        r
+        for r in conn.execute(
+            "SELECT site, key, pin_position, created_at, expires_at FROM pins ORDER BY pin_position"
+        )
+        if is_live(r[4], now)
+    ]
+    for rank_, r in enumerate(live, start=1):  # a lapsed, unswept pin leaves no gap
+        pins[(r[0], r[1])] = PinRow(rank_, r[3], r[4])
     skips: dict[Ident, SkipRow] = {}
     for r in conn.execute('SELECT site, key, source, reason, "until", created_at FROM skips'):
         if is_live(r[4], now):

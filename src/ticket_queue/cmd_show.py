@@ -37,18 +37,26 @@ def show(ctx: Context) -> Outcome:
     now = datetime.now(UTC)
     enabled = [n for n, b in cfg.boards.items() if b.enabled]
     with Store.open(now=now) as store, store.read() as conn:
-        found = manual._one(key, manual._find_ticket(conn, site, key))
-        if found is None:
+        found = manual._find_ticket(conn, site, key)
+        if not found:
             raise _not_found(ctx, key)
-        view = readview.load(conn, ctx, now, enabled, extra=[found])
-        ranked = view.find(*found)
-        if ranked is None:  # dropped by the hidden rule
+        view = readview.load(conn, ctx, now, enabled, extra=found)
+        visible = [f for f in found if f not in view.hidden]  # a hidden candidate is never named
+        if not visible:
             raise TqError(
-                "refused", f"{found[1]} is hidden", reason="hidden", details={"key": found[1]}
+                "refused", f"{found[0][1]} is hidden", reason="hidden", details={"key": found[0][1]}
             )
+        chosen = manual._one(key, visible)
+        assert chosen is not None
+        ranked = view.find(*chosen)
+        assert ranked is not None
         obj = ticketout.ticket_object(conn, ctx, view, ranked, full=True)
         owner = ranked.candidate.board
-        names = [owner] if owner is not None else enabled
+        names = (
+            [owner]
+            if owner is not None
+            else [n for n in enabled if cfg.boards[n].site == ranked.candidate.ticket.site]
+        )
         counts = view.counts()
         states = [
             boardstate.board_state(conn, cfg, n, now, counts=counts.get(n, boardstate.ZERO))
