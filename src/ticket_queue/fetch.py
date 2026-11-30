@@ -261,8 +261,9 @@ class FetchResult:
 
         A complete fetch: the time before the first call. A truncated incremental fetch: the largest
         valid ``updated`` returned, never later than the start of the fetch (an ``updated`` in
-        the future must not move the watermark ahead of the clock). A failed fetch or a truncated
-        full rebuild: unchanged.
+        the future must not move the watermark ahead of the clock). The commit never moves a stored
+        watermark backward: it stores ``min(max(stored, this), started_at)``. A failed fetch or a
+        truncated full rebuild: unchanged.
         """
         if self.outcome == "complete":
             return self.started_at
