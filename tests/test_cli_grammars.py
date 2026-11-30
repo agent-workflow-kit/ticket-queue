@@ -107,9 +107,12 @@ def test_label_flag(argv: list[str], bad: str, capsys: pytest.CaptureFixture[str
 
 
 @pytest.mark.parametrize("argv", [["claim", "A-1"], ["next", "--claim"]])
-def test_too_many_labels(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+def test_too_many_labels(
+    argv: list[str], capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     ok = [x for i in range(16) for x in ("--label", f"k{i}=v")]
-    assert main([*argv, *ok]) == 12  # parses; the command is not implemented yet
+    seen_context(monkeypatch, argv[0])
+    assert main([*argv, *ok]) == 0  # parses (the handler is replaced here)
     capsys.readouterr()
     body = _error([*argv, *ok, "--label", "k16=v"], capsys)
     assert body["reason"] == "too_many_labels"

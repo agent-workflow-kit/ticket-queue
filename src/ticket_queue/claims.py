@@ -1,1 +1,255 @@
-"""Claims, releases, auto-skip and claim state (Stage 4)."""
+"""The claim row, its TTL and labels, and the rules a named claim is checked against (issue #25).
+
+docs/interface.md, Claims. The ``claims`` table is owned here (``ticketstore`` only moves or ends a
+row when a moved key merges two tickets); every function runs inside the caller's write
+transaction. ``claim KEY`` (``cmd_claim``) is the first caller; ``next --claim`` (#27) reuses the
+same functions with the full rule set.
+
+TODO(#26): ``release`` and the failure counter (``ticket_state``) live next to these functions.
+TODO(#32): the housekeeping sweep ends every lapsed claim; here only the row of the ticket being
+claimed is ended (``end_lapsed``), which is the one the transaction needs.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
+
+from . import accounts, grammars, logs, ticketstore
+from .cli import Context
+from .exitcodes import TqError
+from .hiddenrules import HiddenRules
+from .model import StoredTicket, load_ticket
+from .rules import HARD, RULES, Eligibility, RuleInputs, StoreFacts, evaluate, is_live
+from .store import Tx, format_ts
+
+SYSTEM_ACTOR = "auto:ticket-queue"
+_COLUMNS = "claimed_key, holder, labels_json, claimed_at, renewed_at, expires_at, ttl_s"
+
+
+@dataclass(frozen=True)
+class ClaimRecord:
+    """One row of ``claims``."""
+
+    site: str
+    key: str
+    claimed_key: str | None
+    holder: str | None
+    labels: tuple[str, ...]
+    claimed_at: str
+    renewed_at: str
+    expires_at: str
+    ttl_s: int
+
+    def live(self, now: datetime) -> bool:
+        return is_live(self.expires_at, now)
+
+    def held_by(self, holder: str | None) -> bool:
+        """A caller holds a claim when both holders are present and equal."""
+        return holder is not None and self.holder is not None and holder == self.holder
+
+
+def get(conn: sqlite3.Connection, site: str, key: str) -> ClaimRecord | None:
+    row = conn.execute(
+        f"SELECT {_COLUMNS} FROM claims WHERE site = ? AND key = ?", (site, key)
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        labels = tuple(x for x in json.loads(row[2]) if isinstance(x, str))
+    except (TypeError, ValueError):
+        labels = ()
+    return ClaimRecord(site, key, row[0], row[1], labels, row[3], row[4], row[5], int(row[6]))
+
+
+# --- TTL and labels ------------------------------------------------------------------------------
+
+
+def seconds(delta: timedelta) -> int:
+    """Whole seconds, rounded up."""
+    return math.ceil(delta.total_seconds())
+
+
+def default_ttl_s(ctx: Context) -> int:
+    return seconds(grammars.parse_duration(ctx.cfg.claim.ttl, "claim.ttl"))
+
+
+def requested_ttl_s(ctx: Context, flag: str | None) -> int | None:
+    """``--ttl`` in whole seconds (rounded up), checked against ``claim.max_ttl``; None if absent.
+
+    The grammar already refused anything below one second; a value above the configured maximum
+    exits 2 ``invalid_argument``.
+    """
+    if flag is None:
+        return None
+    wanted = seconds(grammars.parse_duration(grammars.ttl(flag)))
+    limit = seconds(grammars.parse_duration(ctx.cfg.claim.max_ttl, "claim.max_ttl"))
+    if wanted > limit:
+        raise TqError(
+            "invalid_argument",
+            f"--ttl is above claim.max_ttl ({ctx.cfg.claim.max_ttl})",
+        )
+    return wanted
+
+
+def merge_labels(existing: Sequence[str], added: Sequence[str]) -> list[str]:
+    """The labels of a renewal: the old pairs, then the new ones; an identical pair is a no-op.
+
+    The 16-pair and 2 KiB limits apply to the result (``too_many_labels``).
+    """
+    merged = list(dict.fromkeys([*existing, *added]))
+    grammars.check_labels(merged)
+    return merged
+
+
+# --- rules ---------------------------------------------------------------------------------------
+
+
+def owner_board(conn: sqlite3.Connection, ctx: Context, site: str, key: str) -> str | None:
+    """The first enabled board, in config order, whose pool holds the ticket."""
+    members = {
+        r[0]
+        for r in conn.execute(
+            "SELECT board FROM board_members WHERE site = ? AND key = ?", (site, key)
+        )
+    }
+    for name, board in ctx.cfg.boards.items():
+        if board.enabled and name in members:
+            return name
+    return None
+
+
+def is_hidden(conn: sqlite3.Connection, ctx: Context, site: str, key: str) -> bool:
+    """Whether the stored row is a tombstone or the current config hides it (never described)."""
+    ticket = load_ticket(conn, site, key)
+    if ticket is None:
+        return False
+    hidden = HiddenRules(projects=ctx.cfg.hidden.projects, labels=ctx.cfg.hidden.labels)
+    verdict = evaluate(ticket, RuleInputs.default(hidden, None), StoreFacts()).verdicts["hidden"]
+    return verdict.result != "pass"
+
+
+def skip_live(conn: sqlite3.Connection, site: str, key: str, now: datetime) -> bool:
+    row = conn.execute(
+        'SELECT "until" FROM skips WHERE site = ? AND key = ?', (site, key)
+    ).fetchone()
+    return row is not None and is_live(row[0], now)
+
+
+def evaluate_named(
+    conn: sqlite3.Connection,
+    ctx: Context,
+    ticket: StoredTicket,
+    now: datetime,
+    *,
+    claimed: bool,
+    board: str | None,
+) -> Eligibility:
+    """The rules on ``ticket`` as ``claim KEY`` sees them: its owner board's, else the defaults.
+
+    ``named_claim`` is set: naming a ticket overrides the soft rules as a pin does.
+    """
+    hidden = HiddenRules(projects=ctx.cfg.hidden.projects, labels=ctx.cfg.hidden.labels)
+    account = accounts.account_ids(conn, [ticket.site]).get(ticket.site)
+    inputs = (
+        RuleInputs.for_board(ctx.cfg.boards[board], hidden, account)
+        if board is not None
+        else RuleInputs.default(hidden, account)
+    )
+    facts = StoreFacts(
+        claimed=claimed,
+        skipped=skip_live(conn, ticket.site, ticket.key, now),
+        named_claim=True,
+    )
+    return evaluate(ticket, inputs, facts)
+
+
+def first_hard_failure(eligibility: Eligibility, rules: Sequence[str] = tuple(HARD)) -> str | None:
+    """The first of ``rules`` (in table order) that fails; unknown never happens for a hard rule."""
+    for rule in RULES:
+        if rule in rules and eligibility.verdicts[rule].result != "pass":
+            return rule
+    return None
+
+
+# --- writing -------------------------------------------------------------------------------------
+
+
+def log_release(tx: Tx, ctx: Context, ended: dict[str, Any], board: str | None) -> None:
+    """The ``release`` record of a claim this tool ended itself (``lapsed`` or ``merged``)."""
+    rec: dict[str, Any] = {
+        "event": "release",
+        "actor": SYSTEM_ACTOR,
+        "actor_source": "system",
+        "decision_ids": [],
+        "key": ended["key"],
+        "site": ended["site"],
+        "requested_keys": _requested(tx.conn, ended["site"], ended["key"]),
+        "failed": False,
+        "reason": ended["reason"],
+        "board": board,
+    }
+    if ended.get("holder") is not None:
+        rec["holder"] = ended["holder"]
+    if ended.get("labels"):
+        rec["labels"] = list(ended["labels"])
+    tx.append_log(logs.LogFile.from_config(ctx.cfg), rec)
+
+
+def _requested(conn: sqlite3.Connection, site: str, key: str) -> list[str]:
+    return ticketstore.requested_keys(conn, site, key)
+
+
+def end_lapsed(tx: Tx, ctx: Context, record: ClaimRecord, board: str | None) -> None:
+    """Delete a lapsed claim row and record why (``release``, reason ``lapsed``)."""
+    tx.conn.execute("DELETE FROM claims WHERE site = ? AND key = ?", (record.site, record.key))
+    log_release(
+        tx,
+        ctx,
+        {
+            "site": record.site,
+            "key": record.key,
+            "holder": record.holder,
+            "labels": list(record.labels),
+            "reason": "lapsed",
+        },
+        board,
+    )
+
+
+def write(
+    tx: Tx,
+    *,
+    site: str,
+    key: str,
+    holder: str | None,
+    labels: Sequence[str],
+    now: datetime,
+    ttl_s: int,
+    previous: ClaimRecord | None,
+) -> ClaimRecord:
+    """Insert a new claim, or renew ``previous`` (a live claim of the same holder).
+
+    A renewal keeps ``claimed_at``; both set ``renewed_at`` and ``expires_at = now + ttl_s`` and
+    the claim's ``claimed_key`` to the key this transaction resolved.
+    """
+    stamp = format_ts(now)
+    expires = format_ts(now + timedelta(seconds=ttl_s))
+    claimed_at = previous.claimed_at if previous is not None else stamp
+    tx.conn.execute(
+        "INSERT INTO claims(site, key, claimed_key, holder, labels_json, claimed_at, renewed_at, "
+        "expires_at, ttl_s) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(site, key) DO UPDATE SET "
+        "claimed_key = excluded.claimed_key, holder = excluded.holder, "
+        "labels_json = excluded.labels_json, claimed_at = excluded.claimed_at, "
+        "renewed_at = excluded.renewed_at, expires_at = excluded.expires_at, "
+        "ttl_s = excluded.ttl_s",
+        (site, key, key, holder, json.dumps(list(labels)), claimed_at, stamp, expires, ttl_s),
+    )
+    row = get(tx.conn, site, key)
+    assert row is not None
+    return row
