@@ -25,6 +25,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from . import departures as departures_mod
 from . import leases, logs, ticketstore
 from .fetch import FetchResult, parse_ts
 from .hiddenrules import HiddenRules
@@ -32,9 +33,8 @@ from .leases import Lease
 from .logs import LogFile
 from .store import Store, Tx, format_ts
 
-# TODO(#19): departure re-reads (step 3) and the failure table (FetchFailure -> board status);
-#   step 3's results are applied in ``_commit`` between the upserts and the removal, and add
-#   ``departures_checked`` / ``departures_unchecked`` to ``CommitCounts`` and the log counts.
+# Departure re-reads (step 3): the fetch phase's ``DepartureResult`` is applied in ``_commit``
+# between the upserts and the removal; the failure table is ``failures.py``.
 # TODO(#21): the refresh command, --dry-run output and the boards output.
 # TODO(#30): write a ``post-release`` outbox event for every ``ended_claims`` record below.
 # todo(#32): delete board_members/boards rows of removed, renamed or disabled boards (prune, or
@@ -46,17 +46,21 @@ ACTOR_SOURCE = "system"
 
 @dataclass(frozen=True)
 class CommitCounts:
-    """The commit phase's part of ``counts`` (``fetched``, ``upserted``, ``members_removed``)."""
+    """The commit phase's part of ``counts`` (the five counters of ``board_state.counts``)."""
 
     fetched: int = 0
     upserted: int = 0
     members_removed: int = 0
+    departures_checked: int = 0
+    departures_unchecked: int = 0
 
     def to_json(self) -> dict[str, int]:
         return {
             "fetched": self.fetched,
             "upserted": self.upserted,
             "members_removed": self.members_removed,
+            "departures_checked": self.departures_checked,
+            "departures_unchecked": self.departures_unchecked,
         }
 
 
@@ -87,6 +91,8 @@ class CommitResult:
     source_hash: str | None = None
     tombstoned: tuple[tuple[str, str], ...] = ()
     ended_claims: tuple[dict[str, Any], ...] = ()
+    previous_status: str | None = None  # the board's stored status before this commit
+    status_since: str | None = None  # since when the board has had ``status``
 
 
 class _DryRun(Exception):
@@ -182,7 +188,13 @@ def _update_board(tx: Tx, fetched: FetchResult, now: str) -> dict[str, str | Non
             int(status == "truncated"),
         ),
     )
-    return {"watermark": new_mark, "last_full_at": new_full, "source_hash": new_hash}
+    return {
+        "watermark": new_mark,
+        "last_full_at": new_full,
+        "source_hash": new_hash,
+        "previous_status": old_status,
+        "status_since": old_since if old_status == status and old_since else now,
+    }
 
 
 def _release_record(tx: Tx, board: str, ended: dict[str, Any]) -> dict[str, Any]:
@@ -242,6 +254,7 @@ def _commit(
     log_fields: dict[str, Any],
     duration_ms: int,
     dry_run: bool,
+    departures: departures_mod.DepartureResult | None,
 ) -> CommitResult:
     if lease is not None:
         _check_lease(lease, tx.store, fetched.board)
@@ -262,7 +275,11 @@ def _commit(
         upserted += res.applied
         ended.extend(res.ended_claims)
 
-    # TODO(#19): step 3, the departure re-reads (fetched earlier, applied here).
+    # Step 3: the re-reads made in the fetch phase. A failed re-read only counts as unchecked.
+    applied = departures_mod.apply(
+        tx, departures or departures_mod.DepartureResult(), hidden=hidden
+    )
+    ended.extend(applied.ended_claims)
 
     removed = _remove_unseen(tx, fetched.board, seen) if fetched.completes_full_rebuild else 0
     if fetched.source_changed:
@@ -270,7 +287,9 @@ def _commit(
         rerank_deleted += cur.rowcount
     stored = _update_board(tx, fetched, now)
 
-    counts = CommitCounts(len(fetched.tickets), upserted, removed)
+    counts = CommitCounts(
+        len(fetched.tickets), upserted, removed, applied.checked, applied.unchecked
+    )
     status = "ok" if fetched.outcome == "complete" else "truncated"
     result = CommitResult(
         board=fetched.board,
@@ -287,6 +306,8 @@ def _commit(
         last_full_at=stored["last_full_at"],
         watermark=stored["watermark"],
         source_hash=stored["source_hash"],
+        previous_status=stored["previous_status"],
+        status_since=stored["status_since"],
         tombstoned=tuple(tombstoned),
         ended_claims=tuple(ended),
     )
@@ -320,9 +341,12 @@ def commit_board(
     decision_ids: Sequence[str] = (),
     duration_ms: int = 0,
     dry_run: bool = False,
+    departures: departures_mod.DepartureResult | None = None,
 ) -> CommitResult:
     """Commit one board's fetch in one write transaction (see the module docstring).
 
+    ``departures`` is the fetch phase's re-read of step 3 (``departures.reread``); it is applied
+    between the upserts and the removal, and a failed or missing re-read never skips the commit.
     ``hidden`` is the current config's ``hidden.*`` (the same lists the fetch was made with).
     ``lease`` is the board's refresh lease and is required unless ``dry_run`` or the fetch failed.
     A lost lease raises ``TqError("unavailable")`` and writes nothing. A failed fetch returns a
@@ -359,7 +383,7 @@ def commit_board(
         with store.write() as tx:
             return _commit(
                 tx, fetched, hidden=hidden, lease=lease, log=log, log_fields=log_fields,
-                duration_ms=duration_ms, dry_run=dry_run,
+                duration_ms=duration_ms, dry_run=dry_run, departures=departures,
             )  # fmt: skip
     except _DryRun as plan:
         return plan.result
