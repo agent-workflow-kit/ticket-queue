@@ -6,6 +6,7 @@
   "type": "object",
   "properties": {
     "schema_version": {
+      "description": "The integer 1. JSON Schema treats 1.0 and 1e0 as equal to 1; ticket-queue is stricter and rejects any number written with a fraction or exponent (a known, deliberate divergence).",
       "const": 1
     },
     "run_id": {
