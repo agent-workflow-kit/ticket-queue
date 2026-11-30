@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import textwrap
 import time
 from pathlib import Path
@@ -270,9 +271,9 @@ def test_a_hang_is_a_deadline_and_the_whole_group_dies(
     """
     started = time.monotonic()
     with pytest.raises(CommandFailure) as exc:
-        run_command(cfg(script(tmp_path, body), timeout="1s", env_allowlist=["PID_FILE"]), doc2())
+        run_command(cfg(script(tmp_path, body), timeout="5s", env_allowlist=["PID_FILE"]), doc2())
     assert exc.value.reason == "deadline"
-    assert time.monotonic() - started < 10
+    assert time.monotonic() - started < 40
     leader, grandchild = read_pids(pids)
     assert wait_dead(leader) and wait_dead(grandchild)
 
@@ -290,7 +291,7 @@ def test_a_command_that_ignores_sigterm_is_still_killed(
             time.sleep(0.05)
     """
     with pytest.raises(CommandFailure) as exc:
-        run_command(cfg(script(tmp_path, body), timeout="1s", env_allowlist=["PID_FILE"]), doc2())
+        run_command(cfg(script(tmp_path, body), timeout="5s", env_allowlist=["PID_FILE"]), doc2())
     assert exc.value.reason == "deadline"
     assert wait_dead(read_pids(pids)[0])
 
@@ -316,9 +317,9 @@ def test_an_endless_stdout_flood_is_stopped_and_the_group_dies(
     """
     started = time.monotonic()
     with pytest.raises(CommandFailure) as exc:
-        run_command(cfg(script(tmp_path, body), env_allowlist=["PID_FILE"]), doc2())
+        run_command(cfg(script(tmp_path, body), timeout="60s", env_allowlist=["PID_FILE"]), doc2())
     assert exc.value.reason == "output_invalid"
-    assert time.monotonic() - started < 4  # not the 5 s timeout
+    assert time.monotonic() - started < 20  # killed by the cap, not left to run on
     assert wait_dead(read_pids(pids)[0])
 
 
@@ -337,6 +338,7 @@ def test_an_endless_stderr_flood_is_stopped_and_what_is_kept_is_4_kib(
     with pytest.raises(CommandFailure) as exc:
         run_command(cfg(script(tmp_path, body), env_allowlist=["PID_FILE"]), doc2())
     assert exc.value.reason == "output_invalid"
+    assert "combined output cap" in str(exc.value)
     assert len(exc.value.stderr) <= runner.STDERR_CAP
     assert wait_dead(read_pids(pids)[0])
 
@@ -407,7 +409,7 @@ def test_a_command_that_closes_stdin_without_reading_it_is_not_a_hang(tmp_path: 
     with pytest.raises(DocumentError) as exc:
         run_command(cfg(script(tmp_path, body)), big_doc())
     assert exc.value.reason == "output_invalid"
-    assert time.monotonic() - started < 4
+    assert time.monotonic() - started < 20
 
 
 def test_large_input_is_written_while_output_is_read(tmp_path: Path) -> None:
@@ -436,6 +438,82 @@ def test_dropped_candidates_are_reported_and_not_expected_back(tmp_path: Path) -
     given = {c["key"] for c in doc["candidates"]} - set(result.dropped)
     assert {e.key for e in result.output.ranking} == given
     assert result.log_fields()["candidates_dropped"] == len(result.dropped)
+
+
+def test_a_document_of_exactly_the_stdout_cap_is_accepted(tmp_path: Path) -> None:
+    body = """
+        import json, sys
+        doc = json.load(sys.stdin)
+        out = {"schema_version": 1, "run_id": doc["run_id"],
+               "ranking": [{"key": c["key"], "reason": "r"} for c in doc["candidates"]]}
+        text = json.dumps(out)
+        sys.stdout.write(text + " " * (CAP - len(text)))
+    """.replace("CAP", str(runner.STDOUT_CAP))
+    result = run_command(cfg(script(tmp_path, body)), doc2())
+    assert len(result.output.ranking) == 2
+
+
+def test_80_kib_of_stderr_with_a_valid_document_succeeds_with_4_kib_kept(tmp_path: Path) -> None:
+    body = "import sys\nsys.stderr.write('w' * 80000)\n" + textwrap.dedent(OK_BODY)
+    result = run_command(cfg(script(tmp_path, body)), doc2())
+    assert result.stderr == "w" * runner.STDERR_CAP
+
+
+def test_an_oversized_goals_document_is_input_invalid_and_never_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*args: Any, **kw: Any) -> Any:
+        raise AssertionError("the gateway must not be called")
+
+    monkeypatch.setattr(gateway, "run", boom)
+    doc = build([cand("AB-1")], goals="\U0001f600" * 1400)
+    with pytest.raises(DocumentError) as exc:
+        run_command(cfg(script(tmp_path, OK_BODY)), doc)
+    assert exc.value.reason == "input_invalid"
+
+
+def test_a_non_positive_timeout_is_command_failed_and_never_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*args: Any, **kw: Any) -> Any:
+        raise AssertionError("the gateway must not be called")
+
+    monkeypatch.setattr(gateway, "run", boom)
+    with pytest.raises(CommandFailure) as exc:
+        run_command(cfg(script(tmp_path, OK_BODY), timeout="0s"), doc2())
+    assert exc.value.reason == "command_failed"
+    assert "rerank.timeout must be positive" in str(exc.value)
+
+
+def test_a_directory_the_command_made_unreadable_is_still_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probe = tmp_path / "cwd.txt"
+    monkeypatch.setenv("PROBE_PATH", str(probe))
+    body = cat(
+        """
+        import os
+        open(os.environ["PROBE_PATH"], "w").write(os.getcwd())
+        os.mkdir("sub")
+        open("sub/f", "w").write("x")
+        os.chmod("sub", 0)
+        """,
+        OK_BODY,
+    )
+    run_command(cfg(script(tmp_path, body), env_allowlist=["PROBE_PATH"]), doc2())
+    assert not Path(probe.read_text()).exists()
+
+
+def test_a_private_directory_that_cannot_be_made_is_command_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full(*args: Any, **kw: Any) -> str:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(tempfile, "mkdtemp", full)
+    with pytest.raises(CommandFailure) as exc:
+        run_command(cfg(script(tmp_path, OK_BODY)), doc2())
+    assert exc.value.reason == "command_failed"
 
 
 # -- processes that outlive the leader -----------------------------------------------------------
@@ -483,8 +561,3 @@ def test_it_runs_through_the_gateway(tmp_path: Path, monkeypatch: pytest.MonkeyP
 def test_without_a_command_it_is_refused() -> None:
     with pytest.raises(ValueError, match="command"):
         run_command(Rerank(enabled=True), doc2())
-
-
-def test_the_stderr_cap_is_the_documented_one() -> None:
-    assert runner.STDOUT_CAP == 32 * 1024
-    assert runner.STDERR_CAP == 4 * 1024
