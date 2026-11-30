@@ -20,7 +20,7 @@ from ticket_queue import leases, refresh, ticketstore
 from ticket_queue.exitcodes import TqError
 from ticket_queue.fetch import FetchedTicket, FetchResult
 from ticket_queue.hiddenrules import HiddenRules
-from ticket_queue.logs import LogFile
+from ticket_queue.logs import InvalidRecord, LogFile
 from ticket_queue.store import META_HIDDEN_HASH, Store, format_ts
 
 from .fakes import ticket
@@ -569,6 +569,31 @@ def test_a_failure_building_the_refresh_record_appends_no_release_line(
     monkeypatch.setattr(refresh, "_refresh_record", broken)
     before = dump(st)
     with pytest.raises(RuntimeError):
+        commit(st, fr(tickets("APP-1")))
+    assert log_records(st) == []
+    assert dump(st) == before
+
+
+def test_a_record_that_fails_the_log_check_appends_no_release_line(
+    st: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = ticketstore.write_ticket
+    real_refresh_record = refresh._refresh_record
+
+    def merging(tx: Any, raw: Any, **k: Any) -> Any:
+        res = real(tx, raw, **k)
+        res.ended_claims.append(
+            {"site": "main", "key": "OLD-1", "holder": "a", "labels": [], "reason": "merged"}
+        )
+        return res
+
+    def json_valid_but_unlogable(*a: Any, **k: Any) -> Any:
+        return {**real_refresh_record(*a, **k), "bogus_field": 1}
+
+    monkeypatch.setattr(ticketstore, "write_ticket", merging)
+    monkeypatch.setattr(refresh, "_refresh_record", json_valid_but_unlogable)
+    before = dump(st)
+    with pytest.raises(InvalidRecord):
         commit(st, fr(tickets("APP-1")))
     assert log_records(st) == []
     assert dump(st) == before

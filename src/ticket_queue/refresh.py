@@ -25,7 +25,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from . import leases, ticketstore
+from . import leases, logs, ticketstore
 from .fetch import FetchResult, parse_ts
 from .hiddenrules import HiddenRules
 from .leases import Lease
@@ -300,6 +300,8 @@ def _commit(
     ]
     records.append({**log_fields, **_refresh_record(fetched, status, counts, duration_ms)})
     for rec in records:
+        # The same check ``append`` runs, with placeholder seq (the real one is assigned at append).
+        logs.check_record({"v": logs.SCHEMA_VERSION, "seq": 1, "ts": now, **rec})
         json.dumps(rec, allow_nan=False)
     for rec in records:
         tx.append_log(log, rec)
@@ -329,7 +331,9 @@ def commit_board(
 
     ``store`` must be opened AFTER the fetch finished: ``store.now`` is the commit time (the board's
     ``last_refresh_at`` and the read clamp of the writer), so a ``store.now`` earlier than
-    ``fetched.started_at`` is a caller bug (``ValueError``), as is a ``last_full_at`` or watermark
+    ``fetched.started_at`` is a caller bug (``ValueError``; the refresh command opens a fresh
+    ``Store.open(now=...)`` for each board commit, after that board's fetch, as the exception to
+    the one-``now``-per-command rule), as is a ``last_full_at`` or watermark
     that would be later than ``store.now``. ``lease`` must be this board's refresh lease in this
     store (``ValueError`` otherwise). ``CommitResult.tombstoned`` and ``rerank_deleted`` cover the
     housekeeping sweep and the board's own source change only: tickets a fetch tombstones through
