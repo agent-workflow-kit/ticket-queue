@@ -11,8 +11,10 @@ board has the short shape and no warning, because nothing was ever stored to war
 Only text this tool wrote reaches the output: the stored ``error_json`` is the
 fixed-message body of ``failures.Failure.error_body``.
 
-TODO(#23): ``eligible``, ``claimed``, ``pinned``, ``pinned_blocked`` and ``skipped`` need the
-candidate evaluation of the read commands; they are left out rather than reported as zeros.
+``eligible``, ``claimed``, ``pinned``, ``pinned_blocked`` and ``skipped`` are the counts of the
+read commands' evaluation (``readview.View.counts``), passed in by the caller so that ``boards``,
+``refresh`` and ``list`` agree; with no store, or for an excluded board, they are left out rather
+than reported as zeros.
 """
 
 from __future__ import annotations
@@ -29,6 +31,13 @@ from .fetch import parse_ts
 from .refresh import stored_state
 
 ESTIMATE_KEY = "fields.estimate"
+ZERO: dict[str, int] = {
+    "eligible": 0,
+    "claimed": 0,
+    "pinned": 0,
+    "pinned_blocked": 0,
+    "skipped": 0,
+}
 
 
 def _warning(code: str, board: str, message: str | None = None) -> dict[str, Any]:
@@ -76,9 +85,17 @@ def _error(row: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def board_state(
-    conn: sqlite3.Connection | None, cfg: Config, name: str, now: datetime
+    conn: sqlite3.Connection | None,
+    cfg: Config,
+    name: str,
+    now: datetime,
+    *,
+    counts: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    """The shared members of one configured board's entry (see the module docstring)."""
+    """The shared members of one configured board's entry (see the module docstring).
+
+    ``counts`` (``ZERO``'s keys) is added for an enabled board when given.
+    """
     board = cfg.boards[name]
     enabled = board.enabled
     row = stored_state(conn, name) if conn is not None else None
@@ -105,6 +122,8 @@ def board_state(
             lower = (error.get("details") or {}).get("lower_error")
             if isinstance(lower, dict):
                 state["lower_error"] = lower
+    if enabled and conn is not None and counts is not None:
+        state.update(counts)
     state["source"] = board.source.model_dump(exclude_none=True)
     state["rerank"] = "off" if not cfg.rerank_enabled(name) else "none"
     if enabled and conn is not None:

@@ -43,6 +43,12 @@
       "maxItems": 20,
       "description": "The ticket's aliases, sorted (the newest 20): keys it was requested or made under before it moved. Carried and required by every object that identifies a ticket with key and site, except browse-result and error envelopes; board hooks carry []."
     },
+    "ref": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}:[A-Z][A-Z0-9_]*-[0-9]+$",
+      "maxLength": 193,
+      "description": "The ticket's stable id in the form site:KEY (the form ticket-work and ticketctl use for work ids): one string per row for callers whose path language cannot join site and key. Always equals site + ':' + key."
+    },
     "cron_interval": {
       "enum": [
         "1m",
@@ -579,6 +585,9 @@
         "requested_keys": {
           "$ref": "#/$defs/requested_keys"
         },
+        "ref": {
+          "$ref": "#/$defs/ref"
+        },
         "board": {
           "oneOf": [
             {
@@ -632,6 +641,7 @@
         "key",
         "site",
         "requested_keys",
+        "ref",
         "board",
         "holder",
         "labels",
@@ -1226,6 +1236,9 @@
         "requested_keys": {
           "$ref": "#/$defs/requested_keys"
         },
+        "ref": {
+          "$ref": "#/$defs/ref"
+        },
         "url": {
           "type": "string",
           "format": "uri",
@@ -1488,6 +1501,7 @@
         "key",
         "site",
         "requested_keys",
+        "ref",
         "url",
         "title",
         "type",
@@ -1548,6 +1562,9 @@
         },
         "requested_keys": {
           "$ref": "#/$defs/requested_keys"
+        },
+        "ref": {
+          "$ref": "#/$defs/ref"
         },
         "url": {
           "type": "string",
@@ -1836,6 +1853,7 @@
         "key",
         "site",
         "requested_keys",
+        "ref",
         "url",
         "title",
         "type",

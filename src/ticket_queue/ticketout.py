@@ -1,0 +1,227 @@
+"""The ticket, claim, pin and skip objects of ``list`` and ``show`` (``ticket`` in defs.json).
+
+Every string that comes from a ticket, a claim or a skip passes through ``render`` (JSON and text
+alike): the stored fields through ``model.sanitize_value``, the description through
+``render.sanitize_text``. Machine strings (rule names, reasons, states) are this tool's own.
+
+Pin and skip objects are built by ``manual._pin_object`` and ``manual._skip_object``, so the state,
+position and dormant reporting of every command stay identical (issue #28 note).
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Any
+
+from . import fetch, manual, model, render, ticketstore
+from .cli import Context
+from .ordering import Ranked
+from .readview import ClaimRow, Joined, View
+from .rules import RULES
+from .scoring import FieldsView
+
+
+def ref(site: str, key: str) -> str:
+    """The stable id ``site:KEY`` (the form ticket-work and ticketctl use for work ids)."""
+    return f"{site}:{key}"
+
+
+def claim_state(
+    conn: sqlite3.Connection, t: model.StoredTicket, claim: ClaimRow, account_id: str | None
+) -> str:
+    """The first that holds of ``gone``, ``done``, ``reassigned``, ``moved``, else ``ok``."""
+    f = FieldsView(t)
+    status = f.get("status")
+    if t.gone_at is not None:
+        return "gone"
+    if isinstance(status, dict) and status.get("category") == "done":
+        return "done"
+    who = f.get("assignee")
+    if account_id and f.known("assignee") and isinstance(who, dict):
+        if who.get("account_id") != account_id:
+            return "reassigned"
+    if (
+        claim.claimed_key not in (None, t.key)
+        and conn.execute(
+            "SELECT 1 FROM aliases WHERE site = ? AND alias_key = ? AND key = ?",
+            (t.site, claim.claimed_key, t.key),
+        ).fetchone()
+    ):
+        return "moved"
+    return "ok"
+
+
+def claim_object(
+    conn: sqlite3.Connection, view: View, r: Ranked, j: Joined
+) -> dict[str, Any] | None:
+    claim = j.claim
+    if claim is None:
+        return None
+    t = r.candidate.ticket
+    end = fetch.parse_ts(claim.expires_at)
+    left = 0 if end is None else max(0, int((end - view.now).total_seconds()))
+    return {
+        "key": t.key,
+        "site": t.site,
+        "requested_keys": ticketstore.requested_keys(conn, t.site, t.key),
+        "ref": ref(t.site, t.key),
+        "board": r.candidate.board,
+        "holder": None if claim.holder is None else render.sanitize_line(claim.holder),
+        "labels": [render.sanitize_line(x) for x in claim.labels],
+        "claimed_at": claim.claimed_at,
+        "renewed_at": claim.renewed_at,
+        "expires_at": claim.expires_at,
+        "ttl_s": claim.ttl_s,
+        "consecutive_failures": j.failures,
+        "ticket_state": claim_state(conn, t, claim, j.account_id),
+        "expires_in_s": left,
+    }
+
+
+def _warnings(r: Ranked, pin: dict[str, Any] | None) -> list[dict[str, Any]]:
+    t = r.candidate.ticket
+    out = manual._warnings(pin)
+    out += [
+        {
+            "code": "soft_rule_overridden",
+            "rule": rule,
+            "key": t.key,
+            "message": f"the {rule} rule does not pass; the pin overrides it",
+        }
+        for rule in r.candidate.eligibility.overridden
+    ]
+    return out
+
+
+def ticket_object(
+    conn: sqlite3.Connection,
+    ctx: Context,
+    view: View,
+    r: Ranked,
+    *,
+    full: bool = False,
+    reasons: bool = False,
+) -> dict[str, Any]:
+    """One ticket as ``list`` (``full`` false) or ``show`` (``full`` true) prints it."""
+    c = r.candidate
+    t = c.ticket
+    j = view.of(r)
+    out: dict[str, Any] = model.sanitize_value(t.fields)
+    out["key"] = t.key
+    out["site"] = t.site
+    out["requested_keys"] = ticketstore.requested_keys(conn, t.site, t.key)
+    out["ref"] = ref(t.site, t.key)
+    out["board"] = c.board
+    out["score"] = None if c.board is None else float(c.effective)
+    out["position"] = r.position
+    out["rerank"] = None  # TODO(#34): a stored re-rank result's reference
+    out["eligible"] = c.eligibility.eligible
+    out["verdicts"] = c.eligibility.to_json()
+    out["claim"] = claim_object(conn, view, r, j)
+    pin = (
+        None
+        if j.pin is None
+        else manual._pin_object(conn, ctx, view.now, t.site, t.key, j.pin.position)
+    )
+    out["pinned"] = pin
+    out["skipped"] = (
+        None
+        if j.skip is None
+        else manual._skip_object(
+            conn, t.site, t.key, (j.skip.source, j.skip.reason, j.skip.until, j.skip.created_at)
+        )
+    )
+    out["warnings"] = _warnings(r, pin)
+    if reasons:
+        v = c.eligibility.verdicts
+        out["reasons"] = [
+            str(v[rule].reason) for rule in RULES if v[rule].result != "pass" and not _over(c, rule)
+        ]
+    if full:
+        out["description"] = None if t.description is None else render.sanitize_text(t.description)
+        out["description_read_at"] = t.description_read_at
+        if t.degraded:
+            out["degraded"] = True
+    return out
+
+
+def _over(c: Any, rule: str) -> bool:
+    return rule in c.eligibility.overridden
+
+
+# --- text ----------------------------------------------------------------------------------------
+
+
+def _name(value: Any, field: str) -> str:
+    return str(value.get(field)) if isinstance(value, dict) and value.get(field) else "-"
+
+
+def list_line(o: dict[str, Any]) -> str:
+    """One line per ticket: position, ref, board, score, markers, title."""
+    cells = [
+        "-" if o["position"] is None else str(o["position"]),
+        o["ref"],
+        o["board"] or "-",
+        "-" if o["score"] is None else f"{o['score']:.2f}",
+    ]
+    marks = []
+    if o["pinned"] is not None:
+        marks.append("dormant" if o["pinned"]["dormant"] else "pinned")
+    if o["claim"] is not None:
+        marks.append("claimed")
+    if o["skipped"] is not None:
+        marks.append("skipped")
+    if not o["eligible"] and "reasons" in o and o["reasons"]:
+        marks.append(f"excluded: {o['reasons'][0]}")
+    cells.extend(f"[{m}]" for m in marks)
+    cells.append(str(o.get("title", "")))
+    return render.sanitize_line(" ".join(cells))
+
+
+def show_text(o: dict[str, Any], refreshed: dict[str, str | None]) -> str:
+    """The block ``show`` prints; the description follows a blank line."""
+    line = render.sanitize_line
+    verdicts = o["verdicts"]
+    bad = [f"{r}={v['result']}" for r, v in verdicts.items() if v["result"] != "pass"]
+    lines = [
+        line(f"{o['ref']} {o.get('title', '')}"),
+        line(
+            f"board: {o['board'] or '-'}  position: {o['position'] or '-'}  "
+            f"score: {'-' if o['score'] is None else format(o['score'], '.2f')}  "
+            f"eligible: {'yes' if o['eligible'] else 'no'}"
+        ),
+        line(
+            f"status: {_name(o.get('status'), 'name')} ({_name(o.get('status'), 'category')})  "
+            f"type: {_name(o.get('type'), 'name')}  "
+            f"priority: {_name(o.get('priority'), 'name')}"
+        ),
+        line(
+            f"assignee: {_name(o.get('assignee'), 'display_name')}  "
+            f"estimate: {o.get('estimate', '-')}  due: {o.get('due_date') or '-'}"
+        ),
+        line("labels: " + (", ".join(str(x) for x in o.get("labels", [])) or "-")),
+        line("rules: " + (", ".join(bad) or "all pass")),
+    ]
+    if o["pinned"] is not None:
+        p = o["pinned"]
+        lines.append(
+            line(
+                f"pinned: position {p['pin_position']}"
+                + (" (dormant: in no pool)" if p["dormant"] else "")
+                + (f" (blocked: {p['blocked_reason']})" if p["blocked"] else "")
+            )
+        )
+    if o["claim"] is not None:
+        c = o["claim"]
+        lines.append(
+            line(f"claimed: {c['holder'] or '-'} until {c['expires_at']} ({c['ticket_state']})")
+        )
+    if o["skipped"] is not None:
+        s = o["skipped"]
+        lines.append(line(f"skipped: {s['source']} until {s['until'] or 'unskip'}"))
+    fresh = ", ".join(f"{b} {at or 'never'}" for b, at in refreshed.items())
+    lines.append(line(f"refreshed: {fresh or '-'}"))
+    text = "\n".join(lines) + "\n"
+    if o.get("description"):
+        text += "\n" + render.sanitize_text(o["description"]).rstrip("\n") + "\n"
+    return text

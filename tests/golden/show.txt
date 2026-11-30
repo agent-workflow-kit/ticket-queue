@@ -1,0 +1,11 @@
+main:AB-1 Fix the login
+board: zeta  position: 1  score: 50.00  eligible: yes
+status: To Do (new)  type: Task  priority: Medium
+assignee: -  estimate: 3  due: -
+labels: backend
+rules: all pass
+refreshed: zeta never
+
+Steps:
+1. open
+2. fail

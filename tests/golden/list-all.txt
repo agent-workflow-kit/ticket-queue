@@ -1,0 +1,4 @@
+1 main:AB-2 zeta 40.00 [pinned] Write docs
+2 main:AB-1 zeta 70.00 Fix the login
+- main:AB-3 zeta 50.00 [skipped] [excluded: done] Done already
+- main:ZZ-1 mid 25.00 [excluded: sprint] Other board

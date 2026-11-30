@@ -1,0 +1,96 @@
+"""The query of ``list`` (and later ``next``): its text, the default query and the evaluation.
+
+``compile_query`` reads ``--query`` / ``--query-file``, parses it, and joins ``browse.query`` when
+``--default-query`` is given (an invalid default query is a warning and is not applied). The
+evaluation runs over ``readview`` rows through the accessor of ``ticketfields``; a row that
+exhausts the query budget aborts the command with the ticket's key added to the message (never
+silently dropped or kept).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import Any
+
+from . import inputfile, render
+from .cli import Context
+from .exitcodes import TqError
+from .ordering import Ranked, sort_ranked
+from .query import Query, matches, parse
+from .query import join as join_queries
+from .readview import View
+from .ticketfields import ClaimFacts, StoredTicketFields, fields_for
+
+
+@dataclass(frozen=True)
+class Compiled:
+    query: Query
+    text: str | None  # the text the user gave, else the default query that applied
+    warnings: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _user_text(ctx: Context) -> str | None:
+    args = ctx.args
+    if args.query_file is not None:
+        return inputfile.read_text_file(
+            args.query_file, cap=inputfile.QUERY_CAP, what="--query-file"
+        )
+    return args.query  # type: ignore[no-any-return]
+
+
+def compile_query(ctx: Context) -> Compiled:
+    user_text = _user_text(ctx)
+    user = None if user_text is None else parse(user_text)
+    default_text = ctx.cfg.browse.query
+    warnings: list[dict[str, Any]] = []
+    default = None
+    if ctx.args.default_query and default_text is not None:
+        try:
+            default = parse(default_text)
+        except TqError as exc:
+            warnings.append(
+                {
+                    "code": "browse_query_invalid",
+                    "message": render.sanitize_line(
+                        f"browse.query was not applied: {exc.message}", max_chars=1000
+                    ),
+                }
+            )
+    if default is not None and user is not None:
+        query = join_queries(default, user)
+    else:
+        query = default or user or Query(None)
+    text = user_text if user_text is not None else (default_text if default is not None else None)
+    return Compiled(query, text, warnings)
+
+
+def accessor(view: View, r: Ranked) -> StoredTicketFields:
+    j = view.of(r)
+    claim = None if j.claim is None else ClaimFacts(j.claim.holder, j.claim.labels)
+    return fields_for(
+        r,
+        now=view.now,
+        account_id=j.account_id,
+        claim=claim,
+        skipped=j.skip is not None,
+        failures=j.failures,
+    )
+
+
+def apply(view: View, items: Iterable[Ranked], compiled: Compiled) -> list[Ranked]:
+    """The items the query keeps, in the order it asks for."""
+    kept: list[Ranked] = []
+    for r in items:
+        try:
+            keep = matches(compiled.query, accessor(view, r))
+        except TqError as exc:
+            if exc.reason != "too_expensive":
+                raise
+            key = r.candidate.ticket.key
+            raise TqError(
+                exc.code, f"{exc.message} (ticket {key})", reason=exc.reason, details=exc.details
+            ) from None
+        if keep:
+            kept.append(r)
+    return sort_ranked(kept, compiled.query, fields=lambda r: accessor(view, r))
