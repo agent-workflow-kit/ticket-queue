@@ -257,8 +257,33 @@ def test_a_hidden_ticket_on_another_site_does_not_make_the_key_ambiguous(
 ) -> None:
     seed_ok("SECRET-1")
     seed_ok("SECRET-1", site="other", board=None)
+    sql(
+        "UPDATE tickets SET hidden_at = '2026-01-01T00:00:00Z', ticket_json = "
+        '\'{"site":"main","key":"SECRET-1"}\' WHERE site = \'main\''
+    )
+    body = why(capsys, config_file(tmp_path), "SECRET-1")
+    assert body["ticket"]["site"] == "other"
+
+
+def test_the_same_key_visible_on_two_sites_is_ambiguous(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_ok("SECRET-1")
+    seed_ok("SECRET-1", site="other", board=None)
+    fails(capsys, config_file(tmp_path), "why", "SECRET-1", code=21, error="ambiguous_key")
+
+
+def test_a_hidden_refusal_echoes_only_the_key_typed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_ok("SECRET-1")
+    sql("INSERT INTO aliases(site, alias_key, key) VALUES ('main', 'OLD-5', 'SECRET-1')")
     cfg = config_file(tmp_path, CONFIG + "hidden:\n  projects: [SECRET]\n")
-    fails(capsys, cfg, "why", "SECRET-1", code=20, error="refused", reason="hidden")
+    code, out, err = run(capsys, cfg, "why", "OLD-5", "--json")
+    assert code == 20
+    body = json.loads(out)
+    assert body["error"]["details"]["key"] == "OLD-5"
+    assert "SECRET-1" not in out + err
 
 
 def test_why_never_calls_ticketctl_and_writes_nothing(

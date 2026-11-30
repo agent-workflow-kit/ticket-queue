@@ -265,11 +265,66 @@ def test_an_order_by_in_the_default_query_is_dropped_with_a_warning(
 def test_a_default_query_that_is_only_an_order_by_leaves_no_filter(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    seed_ok("AB-1", **prio("Highest", 1))
-    seed_ok("AB-2")
+    seed_ok("AB-1", title="keep", **prio("Highest", 1))
+    seed_ok("AB-2", title="keep")
     cfg = config_file(tmp_path, with_browse("ORDER BY key DESC"))
-    body = nxt(capsys, cfg, "--default-query", "--query", "title != 'zzz'")
+    none = empty(capsys, cfg, "--default-query", "--query", "title = 'nosuch'")
+    assert none["ticket"] is None  # the user's filter applies: nothing matches
+    body = nxt(capsys, cfg, "--default-query", "--query", "title = 'keep'")
+    assert body["ticket"]["key"] == "AB-1"  # the ranking, not key DESC
+    assert [w["code"] for w in body["warnings"]] == ["browse_query_invalid"]
+    plain = nxt(capsys, cfg, "--default-query")
+    assert plain["ticket"]["key"] == "AB-1"
+    assert [w["code"] for w in plain["warnings"]] == ["browse_query_invalid"]
+
+
+@pytest.mark.parametrize(
+    "query, reason",
+    [
+        ("ORDER BY bogus", "order_by_not_allowed"),
+        ("ORDER BY labels", "order_by_not_allowed"),
+        ("ORDER BY key", "order_by_not_allowed"),
+        ("title = ORDER BY key", "order_by_not_allowed"),
+    ],
+)
+def test_order_by_is_refused_before_the_rest_is_parsed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], query: str, reason: str
+) -> None:
+    seed_ok("AB-1")
+    fails(
+        capsys,
+        config_file(tmp_path),
+        "next",
+        "--query",
+        query,
+        code=2,
+        error="invalid_argument",
+        reason=reason,
+    )
+
+
+def test_order_by_inside_a_string_literal_is_allowed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_ok("AB-1", title="sort ORDER BY key")
+    body = nxt(capsys, config_file(tmp_path), "--query", "title = 'sort ORDER BY key'")
     assert body["ticket"]["key"] == "AB-1"
+
+
+def test_other_syntax_errors_keep_their_reason(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_ok("AB-1")
+    fails(
+        capsys,
+        config_file(tmp_path),
+        "next",
+        "--query",
+        "nosuch = 1",
+        code=2,
+        error="invalid_argument",
+        reason="bad_query",
+    )
 
 
 def test_an_invalid_default_query_warns_and_is_not_applied(
@@ -399,11 +454,24 @@ def test_refresh_refreshes_only_the_stale_boards(
     assert body["ticket"]["key"] in ("APP-1", "APP-2")
     assert [b["board"] for b in body["refresh"]] == ["main"]
     assert body["refresh"][0]["status"] == "ok" and body["refresh"][0]["mode"] == "full"
-    assert all(a for a in fakebin.argvs("ticketctl"))
-    searched = [a for a in fakebin.argvs("ticketctl") if "search" in a]
-    assert len(searched) == 1
+    tickets = fakebin.argvs("ticketctl")
+    searched = [a for a in tickets if "search" in a]
+    assert len(searched) == 1 and "--project=APP" in searched[0]
+    verbs = [next(a for a in argv if a in ("whoami", "search", "get")) for argv in tickets]
+    assert verbs == ["whoami", "search", "get"]  # one board refreshed, no more
     assert body["refreshed_at"]["main"] is not None and body["stale"] is False
     assert body["warnings"] == [] and body["complete"] is True
+
+
+def test_refresh_with_ticketctl_missing_is_a_tool_missing_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    cfg = refresh_config(tmp_path)
+    monkeypatch.setenv("PATH", str(empty_dir))
+    code, out, _ = run(capsys, cfg, "next", "--refresh", "--json")
+    assert code == 12 and json.loads(out)["error"]["code"] == "tool_missing"
 
 
 def test_refresh_with_nothing_stale_calls_nothing(

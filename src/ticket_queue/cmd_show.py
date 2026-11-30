@@ -51,8 +51,8 @@ def locate(
     visible = [f for f in found if f not in view.hidden]  # a hidden candidate is never named
     if not visible:
         raise TqError(
-            "refused", f"{found[0][1]} is hidden", reason="hidden", details={"key": found[0][1]}
-        )
+            "refused", f"{key} is hidden", reason="hidden", details={"key": key}
+        )  # only the key as typed: a canonical key behind an alias is never named
     chosen = manual._one(key, visible)
     assert chosen is not None
     ranked = view.find(*chosen)
