@@ -15,7 +15,8 @@ inside the limits, but ``goals`` (trusted config text, up to 2000 characters) ca
 
 ``canonical_json`` is the one serialization (sorted keys, compact, ASCII-only); ``input_hash``
 is the freshness hash of the interface (key set, goals, epics, skill, model, ``top_n``,
-``description_chars`` and the plugin directory hash or the command argv).
+``description_chars``, the plugin directory hash or the command argv, and, for the bundled slot,
+the effective marker).
 """
 
 from __future__ import annotations
@@ -65,6 +66,7 @@ _TAG = re.compile(r"<(\s*/?\s*)untrusted", re.IGNORECASE)
 _MARKER = re.compile(r"<U\+[0-9A-F]{4,6}>")  # render's marker form
 _PARTIAL_MARKER = re.compile(r"<(?:U(?:\+[0-9A-F]{0,5})?)?$")
 _PLACEHOLDER_FENCE = "0" * 16
+_MARKER_GRAMMAR = re.compile(r"[A-Za-z0-9._-]{1,128}")
 
 
 def _invalid(message: str) -> DocumentError:
@@ -304,12 +306,16 @@ def input_hash(
     goals: str,
     prioritized_epics: Sequence[str],
     plugin_hash: str | None,
+    marker: str | None,
 ) -> str:
     """The input hash: sha256 of the canonical JSON of the interface's list of inputs.
 
     ``keys`` is the candidate set before any drop. A bundled run passes ``plugin_hash`` (from
     ``plugin_check.plugin_dir_hash``); a run with ``rerank.command`` passes None and its argv is
-    hashed instead. Ticket text and scores are excluded on purpose (cost).
+    hashed instead. ``marker`` is the marker the run is validated against (None: no check, which a
+    custom command always has, so a command run passes None whatever the bundled marker is): for
+    the bundled slot a marker change makes stored results miss once. Ticket text and scores are
+    excluded on purpose (cost).
     """
     ordered = sorted(keys)
     if len(set(ordered)) != len(ordered) or not all(is_key(k) for k in ordered):
@@ -318,6 +324,8 @@ def input_hash(
         raise ValueError("exactly one of rerank.command and plugin_hash is hashed")
     if plugin_hash is not None and not _SHA256.fullmatch(plugin_hash):
         raise ValueError("plugin_hash is not a sha256 hex digest")
+    if marker is not None and not _MARKER_GRAMMAR.fullmatch(marker):
+        raise ValueError("marker does not match the marker grammar")
     obj = {
         "v": 1,
         "keys": ordered,
@@ -329,5 +337,6 @@ def input_hash(
         "description_chars": rerank.description_chars,
         "plugin": plugin_hash,
         "command": None if rerank.command is None else list(rerank.command),
+        "marker": marker,
     }
     return hashlib.sha256(canonical_json(obj)).hexdigest()

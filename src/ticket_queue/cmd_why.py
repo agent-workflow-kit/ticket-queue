@@ -11,8 +11,8 @@ Signals come from ``Score.terms``: the raw text (already sanitized and cut to 20
 weight. A ticket in no pool is explained with the built-in default rules and weights but has no
 board, score or position (``deterministic_score`` and ``effective_score`` are null).
 
-TODO(#34): ``rerank`` is null and ``rerank_summary`` the inactive summary until a re-rank result
-can be stored.
+``rerank`` is the stored result's say about the ticket (position, reason, age, whether it applied),
+null when no result names it; ``rerank_summary`` is the board's (``ticketout.rerank_summary``).
 """
 
 from __future__ import annotations
@@ -99,8 +99,8 @@ def why(ctx: Context) -> Outcome:
         "claim": claim,
         "claim_state": None if claim is None else claim["ticket_state"],
         "failures": {"consecutive_failures": joined.failures, "last_failure_at": last_failure},
-        "rerank": None,  # TODO(#34): a stored re-rank result's reference
-        "rerank_summary": None if c.board is None else ticketout.rerank_summary(ctx, c.board),
+        "rerank": o["rerank"],
+        "rerank_summary": None if c.board is None else ticketout.rerank_summary(view, ctx, c.board),
         "warnings": o["warnings"] + _claim_warnings(o),
         **ticketout.freshness(states),
     }
@@ -109,6 +109,14 @@ def why(ctx: Context) -> Outcome:
 
 def _num(value: float | None) -> str:
     return "-" if value is None else f"{value:.2f}"
+
+
+def _rerank_line(ref: dict[str, Any] | None) -> str:
+    if ref is None:
+        return "rerank: none"
+    state = "applied" if ref["applied"] else "not applied"
+    where = "excluded" if ref["excluded"] else f"position {ref['position']}"
+    return f"rerank: {state}, {where}, {ref['age_s']}s old: {ref['reason']}"
 
 
 def _text(d: dict[str, Any]) -> str:
@@ -164,7 +172,7 @@ def _text(d: dict[str, Any]) -> str:
     lines.append(
         line(f"failures: {f['consecutive_failures']} (last: {f['last_failure_at'] or 'never'})")
     )
-    lines.append("rerank: none")
+    lines.append(line(_rerank_line(d["rerank"])))
     for w in d["warnings"]:
         lines.append(line(f"warning: {w['code']}: {w.get('message', '')}"))
     fresh = ", ".join(f"{b} {at or 'never'}" for b, at in d["refreshed_at"].items())

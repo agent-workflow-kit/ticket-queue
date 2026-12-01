@@ -95,6 +95,7 @@ IMPLEMENTED = {
     "skip",
     "unskip",
     "prune",
+    "rerank",
 }
 
 
@@ -114,7 +115,7 @@ def test_unimplemented_command_exits_12_not_implemented(
 def test_not_implemented_without_json_prints_only_stderr(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    code, out, err = run_main(["rerank"], capsys)
+    code, out, err = run_main(["browse"], capsys)
     assert (code, out) == (12, "")
     assert "not implemented" in err
 
@@ -541,7 +542,7 @@ def test_outcome_rejects_other_exit_codes() -> None:
 def test_error_with_quiet_still_prints(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    code, out, err = run_main(["rerank", "--quiet", "--json"], capsys)
+    code, out, err = run_main(["browse", "--quiet", "--json"], capsys)
     assert code == 12
     assert json.loads(out)["error"]["code"] == "not_implemented"
     assert err != ""
@@ -616,7 +617,7 @@ def test_real_process_exit_2(tmp_path: Path) -> None:
 
 
 def test_real_process_exit_12(tmp_path: Path) -> None:
-    proc = run_cli(["rerank", "--json"], tmp_path)
+    proc = run_cli(["browse", "--json"], tmp_path)
     assert proc.returncode == 12
     assert json.loads(proc.stdout)["error"]["code"] == "not_implemented"
 
@@ -816,7 +817,7 @@ def test_closed_stdout_pipe_keeps_the_exit_code(tmp_path: Path) -> None:
     read_fd, write_fd = os.pipe()
     os.close(read_fd)
     try:
-        proc = run_code(tmp_path, "", "['rerank', '--json']", stdout=write_fd)
+        proc = run_code(tmp_path, "", "['browse', '--json']", stdout=write_fd)
     finally:
         os.close(write_fd)
     assert proc.returncode == 12
@@ -825,7 +826,7 @@ def test_closed_stdout_pipe_keeps_the_exit_code(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("closed", ["1", "2"])
 def test_closed_standard_stream_keeps_the_exit_code(tmp_path: Path, closed: str) -> None:
-    proc = run_code(tmp_path, "", "['rerank', '--json']", shell_suffix=f"{closed}>&-")
+    proc = run_code(tmp_path, "", "['browse', '--json']", shell_suffix=f"{closed}>&-")
     assert proc.returncode == 12
     assert "Traceback" not in proc.stderr
 

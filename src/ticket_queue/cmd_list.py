@@ -10,7 +10,8 @@ deterministic score) unless the query has an ``ORDER BY``.
 ``list`` always exits 0 (``empty`` is true when nothing matched). ``position`` is relative to the
 selected boards' set before the query; ``total`` counts after the query and before ``--limit``.
 
-TODO(#34): ``rerank`` per board is the inactive summary until a re-rank result can be stored.
+``rerank`` per board is the board's ``rerank_summary`` (``ticketout``): the stored result's age and
+whether it applies.
 """
 
 from __future__ import annotations
@@ -63,7 +64,7 @@ def list_(ctx: Context) -> Outcome:
         "query": None
         if compiled.text is None
         else render.sanitize_line(compiled.text, max_chars=1000),
-        "rerank": {n: ticketout.rerank_summary(ctx, n) for n in names},
+        "rerank": {n: ticketout.rerank_summary(view, ctx, n) for n in names},
         "warnings": compiled.warnings,
         "refreshed_at": {s["board"]: s["refreshed_at"] for s in states},
         "stale": any(s["stale"] for s in states),

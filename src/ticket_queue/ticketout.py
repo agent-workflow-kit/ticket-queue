@@ -19,6 +19,7 @@ from .ordering import Ranked
 from .readview import ClaimRow, Joined, View
 from .rules import RULES
 from .scoring import FieldsView
+from .store import format_ts
 
 
 def ref(site: str, key: str) -> str:
@@ -124,7 +125,7 @@ def ticket_object(
     out["board"] = c.board
     out["score"] = None if c.board is None else float(c.effective)
     out["position"] = r.position
-    out["rerank"] = None  # TODO(#34): a stored re-rank result's reference
+    out["rerank"] = rerank_object(view, r)
     out["eligible"] = c.eligibility.eligible
     out["verdicts"] = c.eligibility.to_json()
     out["claim"] = claim_object(conn, view, r, j)
@@ -157,17 +158,47 @@ def _over(c: Any, rule: str) -> bool:
     return rule in c.eligibility.overridden
 
 
-def rerank_summary(ctx: Context, board: str) -> dict[str, Any]:
-    """The ``rerank_summary`` of a board.
-
-    TODO(#34): the inactive summary until a re-rank result can be stored.
-    """
+def rerank_object(view: View, r: Ranked) -> dict[str, Any] | None:
+    """The ticket's ``rerank`` (``rerank_ref``): null until a stored result names the ticket."""
+    found = view.rerank_ref(r)
+    if found is None:
+        return None
+    ref, stored = found
     return {
-        "enabled": ctx.cfg.rerank_enabled(board),
-        "applied": False,
-        "expired": False,
-        "made_at": None,
-        "age_s": None,
+        "applied": ref.applied,
+        "position": ref.position,
+        "excluded": ref.excluded,
+        "reason": render.sanitize_line(ref.reason, max_chars=200),
+        "age_s": stored.age_s(view.now),
+    }
+
+
+def rerank_summary(view: View, ctx: Context, board: str) -> dict[str, Any]:
+    """The ``rerank_summary`` of a board: whether its stored result applied, its age and expiry.
+
+    A board with the re-rank off, or with no stored result, has the inactive shape (no ``run_id``
+    or ``covered``). ``applied`` means the result is unexpired and covers at least one ticket.
+    """
+    enabled = ctx.cfg.rerank_enabled(board)
+    info = view.rerank.get(board)
+    if not enabled or info is None:
+        return {
+            "enabled": enabled,
+            "applied": False,
+            "expired": False,
+            "made_at": None,
+            "age_s": None,
+        }
+    stored = info.stored
+    expired = stored.expired(view.now)
+    return {
+        "enabled": True,
+        "applied": not expired and info.covered > 0,
+        "expired": expired,
+        "made_at": format_ts(stored.validated_at),
+        "age_s": stored.age_s(view.now),
+        "run_id": stored.run_id,
+        "covered": info.covered,
     }
 
 

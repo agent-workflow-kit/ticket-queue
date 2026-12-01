@@ -15,7 +15,10 @@ A pin is "pinned" (``StoreFacts.pinned``, the pin tier, the query field) only wh
 an enabled board owns the ticket; a live pin of a ticket in no pool is dormant, reported by the
 pin object (``manual._pin_object``) and nothing else (coordinator decision of the #22 review).
 
-TODO(#34): a stored re-rank result sets ``Candidate.effective_score`` and ``rerank_index`` here.
+A board's stored, unexpired re-rank result (``rerank.apply``; only when the re-rank is enabled for
+the board) sets ``Candidate.effective_score`` and ``rerank_index`` of the tickets it covers before
+the order is computed, so ``list``, ``show``, ``why``, ``next`` and ``claim`` all see one order.
+``load(..., rerank=False)`` is the deterministic view a re-rank run selects its candidates from.
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -32,7 +35,9 @@ from .cli import Context
 from .exitcodes import TqError
 from .hiddenrows import hidden_among
 from .hiddenrules import HiddenRules
-from .ordering import Ranked, make_candidate, rank
+from .ordering import Candidate, Ranked, make_candidate, rank
+from .rerank import apply as rerank_apply
+from .rerank import results as rerank_results
 from .rules import RuleInputs, StoreFacts, is_live
 from .scoring import ScoreSettings
 
@@ -76,12 +81,32 @@ class Joined:
     account_id: str | None
 
 
+@dataclass(frozen=True)
+class BoardRerank:
+    """A board's stored result as this view applied it (only for a board the re-rank is on for)."""
+
+    stored: rerank_results.Stored
+    refs: dict[Ident, rerank_apply.Ref]
+    covered: int  # tickets of the loaded set the result applied to
+
+
 @dataclass
 class View:
     now: datetime
     ranked: list[Ranked]  # the full order of the loaded set, the ineligible tail included
     joined: dict[Ident, Joined]
     hidden: set[Ident]  # requested extra keys that the hidden rule dropped
+    rerank: dict[str, BoardRerank] = field(default_factory=dict)  # by owner board
+
+    def rerank_ref(self, r: Ranked) -> tuple[rerank_apply.Ref, rerank_results.Stored] | None:
+        """The result's say about this ticket (and the result), when it names it."""
+        board = r.candidate.board
+        info = None if board is None else self.rerank.get(board)
+        if info is None:
+            return None
+        t = r.candidate.ticket
+        ref = info.refs.get((t.site, t.key))
+        return None if ref is None else (ref, info.stored)
 
     def of(self, r: Ranked) -> Joined:
         t = r.candidate.ticket
@@ -205,8 +230,14 @@ def load(
     now: datetime,
     scope: Iterable[str],
     extra: Iterable[Ident] = (),
+    *,
+    rerank: bool = True,
 ) -> View:
-    """The evaluated and ranked tickets owned by the boards of ``scope`` and the ``extra`` keys."""
+    """The evaluated and ranked tickets owned by the boards of ``scope`` and the ``extra`` keys.
+
+    With ``rerank`` (the default) each board of ``scope`` that has the re-rank on and a stored
+    result gets that result applied; ``rerank=False`` is the deterministic order.
+    """
     cfg = ctx.cfg
     order = [n for n, b in cfg.boards.items() if b.enabled]
     owners = _owners(conn, order)
@@ -258,4 +289,34 @@ def load(
         joined[ident] = Joined(
             claims.get(ident), pin, skips.get(ident), failures.get(ident, 0), account_id
         )
-    return View(now, rank(candidates), joined, dropped & extra_keys)
+    applied: dict[str, BoardRerank] = {}
+    if rerank:
+        candidates, applied = _apply_results(conn, ctx, now, chosen, candidates)
+    return View(now, rank(candidates), joined, dropped & extra_keys, applied)
+
+
+def _apply_results(
+    conn: sqlite3.Connection,
+    ctx: Context,
+    now: datetime,
+    scope: set[str],
+    candidates: list[Candidate],
+) -> tuple[list[Candidate], dict[str, BoardRerank]]:
+    """Apply each scoped board's stored result to its candidates (hidden ones are already gone)."""
+    out = list(candidates)
+    info: dict[str, BoardRerank] = {}
+    for board in [n for n in ctx.cfg.boards if n in scope]:
+        if not ctx.cfg.rerank_enabled(board):
+            continue
+        stored = rerank_results.latest(conn, board)
+        if stored is None:
+            continue
+        positions = [i for i, c in enumerate(out) if c.board == board]
+        owned = [out[i] for i in positions]
+        applied = rerank_apply.apply_result(stored, owned, now)
+        for i in positions:
+            out[i] = rerank_apply.with_result(out[i], applied)
+        info[board] = BoardRerank(
+            stored, rerank_apply.references(stored, owned, now), len(applied.effective)
+        )
+    return out, info

@@ -531,12 +531,16 @@ def test_the_refresh_record_carries_decision_ids_and_the_system_actor(
     assert isinstance(rec["duration_ms"], int)
 
 
-def test_rerank_flag_is_accepted_with_a_note(
+def test_rerank_flag_with_the_re_rank_off_reports_the_step_skipped(
     tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
 ) -> None:
     seed_pool(fakebin)
     code, body, stderr = refresh(capsys, config(tmp_path), "--rerank")
-    assert code == 0 and "rerank" not in body and "#34" in stderr
+    assert code == 0 and stderr == ""
+    assert {(r["board"], r["outcome"], r["reason"]) for r in body["rerank"]} == {
+        ("main", "skipped", "rerank_disabled"),
+        ("second", "skipped", "rerank_disabled"),
+    }
 
 
 # --- estimate and departures warnings ----------------------------------------------------------

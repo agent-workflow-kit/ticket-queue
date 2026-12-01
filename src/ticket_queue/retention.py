@@ -25,6 +25,7 @@ from datetime import datetime
 from . import claims, grammars, manual, model, outbox, sweep, ticketstore
 from .cli import Context
 from .hiddenrules import HiddenRules
+from .rerank.results import STATE_PREFIX
 from .store import Tx, format_ts
 
 BATCH = 500
@@ -190,6 +191,10 @@ def boards(tx: Tx, st: State, now: datetime, limit: int) -> bool:
         st.counts.rerank_results += conn.execute(
             "DELETE FROM rerank_results WHERE board = ? AND input_hash = ?", (board, input_hash)
         ).rowcount
+    conn.execute(  # the run state of a removed or excluded board (``rerank.results.State``)
+        "DELETE FROM meta WHERE key GLOB ? AND substr(key, ?) NOT IN (" + marks + ")",  # noqa: S608
+        [f"{STATE_PREFIX}*", len(STATE_PREFIX) + 1, *sorted(enabled)],
+    )
     return len(foreign) == limit or len(doomed) == limit
 
 
