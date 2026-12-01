@@ -185,6 +185,23 @@ def test_a_lapsed_claim_is_ended_as_a_lapse_and_counts_nothing(
     assert skip_rows() == []
 
 
+def test_a_lapsed_claim_on_a_hidden_ticket_is_ended_but_leaks_nothing(
+    capsys: pytest.CaptureFixture[str], cfg: Path
+) -> None:
+    seed("AB-9")
+    sql("INSERT INTO aliases(site, alias_key, key) VALUES ('main', 'OLD-9', 'AB-9')")
+    set_failures(2, key="AB-9")
+    hold("AB-9", "h", lapsed=True)
+    sql("UPDATE tickets SET hidden_at = '2026-01-01T00:00:00Z' WHERE key = 'AB-9'")
+    body = release(capsys, cfg, "main:OLD-9", "--holder", "other")
+    assert (body["key"], body["site"]) == ("OLD-9", "main")
+    assert body["requested_keys"] == [] and body["consecutive_failures"] == 0
+    assert body["unchanged"] is True and body["released"] is False
+    assert claim_keys() == []
+    (rec,) = events("release")
+    assert rec["reason"] == "lapsed"
+
+
 def test_a_second_release_is_unchanged(capsys: pytest.CaptureFixture[str], cfg: Path) -> None:
     seed("AB-1")
     hold("AB-1")

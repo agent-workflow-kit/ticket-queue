@@ -104,6 +104,8 @@ def _transaction(tx: Tx, ctx: Context) -> dict[str, Any]:
     if not record.live(now):  # already over: the sweep's lapse, no holder to check, nothing counts
         if not ctx.dry_run:
             claims.end_lapsed(tx, ctx, record, board)
+        if claims.is_hidden(conn, ctx, t_site, t_key):  # echoed as typed, like unclaimed
+            return _unchanged(conn, ctx, site, key, named=False)
         return _unchanged(conn, ctx, t_site, t_key, count=_failures(conn, t_site, t_key))
     mismatch = record.holder != args.holder  # a holderless claim never matches a given holder
     if mismatch and not args.force:
