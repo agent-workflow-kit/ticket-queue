@@ -7,11 +7,9 @@ would do and nothing is written. The ``pins`` and ``skips`` tables are owned her
 aliases and membership tables are only read (``ticketstore`` is their one writer; ``skip`` of a key
 the store does not hold stores the live read through it).
 
-Before its own change every command runs the pin and skip part of the housekeeping sweep: expired
-pins are dropped (``pin_dropped``, reason ``expired``) and expired skips are deleted (no record).
-
-TODO(#32): the full housekeeping sweep (lapsed claims, done and gone pins, the hidden digest)
-replaces ``_sweep``; ``prune`` owns the ``retention`` drop of a dormant pin.
+Before its own change every command runs the housekeeping sweep (``sweep.run``): the hidden digest,
+lapsed claims, expired, done and gone pins and past skips. ``prune`` owns the ``retention`` drop of
+a dormant pin.
 A pin has no hook in 0.x (the hook table in docs/interface.md has no post-pin event).
 """
 
@@ -249,7 +247,7 @@ def _renumber(conn: sqlite3.Connection, order: list[tuple[str, str]]) -> None:
         )
 
 
-def _sweep_first(ctx: Context, store: Store, now: datetime) -> None:
+def _sweep_first(ctx: Context, store: Store, now: datetime, *, spare: str | None = None) -> None:
     """Run the sweep in its own committed transaction, before the command's.
 
     A command that then fails leaves the drops (and their ``pin_dropped`` records) committed
@@ -258,37 +256,14 @@ def _sweep_first(ctx: Context, store: Store, now: datetime) -> None:
     """
     if not ctx.dry_run:
         with store.write() as tx:
-            _sweep(tx, ctx, now)
+            _sweep(tx, ctx, now, spare=spare)
 
 
-def _sweep(tx: Tx, ctx: Context, now: datetime) -> None:
-    conn = tx.conn
-    dropped = [p for p in _pins(conn) if not is_live(p[3], now)]
-    hidden = hidden_among(conn, _hidden(ctx), [(p[0], p[1]) for p in dropped])
-    for site, key, _, _ in dropped:
-        conn.execute("DELETE FROM pins WHERE site = ? AND key = ?", (site, key))
-    if dropped:
-        _renumber(conn, [(s, k) for s, k, _, _ in _pins(conn)])
-    if not ctx.dry_run:
-        for site, key, _, _ in dropped:
-            if (site, key) in hidden:  # the log never names a hidden ticket (#95)
-                continue
-            tx.append_log(
-                logs.LogFile.from_config(ctx.cfg),
-                {
-                    "event": "pin_dropped",
-                    "actor": SYSTEM_ACTOR,
-                    "actor_source": "system",
-                    "decision_ids": [],
-                    "key": key,
-                    "site": site,
-                    "requested_keys": ticketstore.requested_keys(conn, site, key),
-                    "reason": "expired",
-                },
-            )
-    for site, key, until in conn.execute('SELECT site, key, "until" FROM skips').fetchall():
-        if not is_live(until, now):
-            conn.execute("DELETE FROM skips WHERE site = ? AND key = ?", (site, key))
+def _sweep(tx: Tx, ctx: Context, now: datetime, *, spare: str | None = None) -> None:
+    """The housekeeping sweep (``sweep.run``; imported here because it imports this module)."""
+    from . import sweep
+
+    sweep.run(tx, ctx, now, spare=spare)
 
 
 # --- pin objects and output ----------------------------------------------------------------------

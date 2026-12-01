@@ -205,7 +205,8 @@ def test_renew_needs_a_live_claim_of_this_holder(
         error="refused",
         reason="claimed",
     )
-    assert [r["holder"] for r in claim_rows()] == ["other", "h"]
+    # the sweep that every writing command runs first ended the lapsed claim of AB-2
+    assert [r["holder"] for r in claim_rows()] == ["other"]
 
 
 def test_a_different_holder_is_refused_and_nothing_changes(

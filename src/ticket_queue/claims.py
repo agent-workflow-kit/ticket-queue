@@ -7,8 +7,8 @@ transaction. ``claim KEY`` (``cmd_claim``) and ``next --claim`` (``nextclaim``) 
 
 ``release`` and the failure counter (``ticket_state``) are in ``cmd_release``; it ends a live claim
 and logs it through ``log_release`` too.
-TODO(#32): the housekeeping sweep ends every lapsed claim; here only the row of the ticket being
-claimed is ended (``end_lapsed``), which is the one the transaction needs.
+The housekeeping sweep (``sweep.run``) ends every lapsed claim through ``end_lapsed``; a command
+also ends the lapsed row of the ticket it works on, in case the sweep's batch did not reach it.
 """
 
 from __future__ import annotations

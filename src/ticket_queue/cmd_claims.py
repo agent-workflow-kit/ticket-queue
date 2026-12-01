@@ -13,7 +13,7 @@ and ``--site`` filters (claim data, not ticket data) but is left out by ``--boar
 otherwise name its pool. A claim whose ticket row is not stored is ``gone``, with a null title,
 status and url (unless its project is hidden: then it is printed as a hidden claim).
 
-TODO(#32): the full lapsed sweep and ``prune`` end claims; here lapsed rows are only not shown.
+The housekeeping sweep and ``prune`` end lapsed claims; a read never does, it only hides them.
 """
 
 from __future__ import annotations

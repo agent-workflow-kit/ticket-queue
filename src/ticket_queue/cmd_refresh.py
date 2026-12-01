@@ -16,7 +16,8 @@ change, the ``hooks.refresh_repeat`` reminder, a claimed ticket's state change) 
 event in one transaction. Under ``--quiet`` a board failure is printed to stderr
 (``Outcome.alerts``) only when it fires that hook; the exit-12 object still prints.
 TODO(#34): ``--rerank`` and the automatic re-rank step (the ``rerank`` member of the output).
-TODO(#32): board rows and member rows of removed, renamed or excluded boards are pruned there.
+Board rows and member rows of removed, renamed or excluded boards are not deleted here; ``prune``
+does it. The housekeeping sweep runs first in its own transaction (never with ``--dry-run``).
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from . import (
     failures,
     leases,
     logs,
+    manual,
     readview,
     refreshnotify,
     render,
@@ -236,6 +238,9 @@ def run_boards(ctx: Context, selected: list[str]) -> Outcome:
         return Store.open(scratch_dir, now=_now())
 
     try:
+        if not ctx.dry_run:
+            with open_store() as store:
+                manual._sweep_first(ctx, store, store.now)
         with open_store() as store, store.read() as conn:
             before = refreshnotify.snapshot(conn, selected)
         ran = [

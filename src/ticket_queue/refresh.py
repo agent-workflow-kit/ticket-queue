@@ -43,8 +43,8 @@ from .store import Store, Tx, format_ts
 # between the upserts and the removal; the failure table is ``failures.py``.
 # The refresh command (cmd_refresh.py) wires these pieces together (issue #21).
 # A ``post-release`` outbox event is written for every ``ended_claims`` record (``_commit``).
-# todo(#32): delete board_members/boards rows of removed, renamed or disabled boards (prune, or
-#   the next refresh); ``commit_board`` only maintains the boards it is given.
+# ``commit_board`` only maintains the boards it is given: ``prune`` (retention.py) deletes the
+# board_members and boards rows of removed, renamed or excluded boards.
 
 ACTOR = "auto:ticket-queue"
 ACTOR_SOURCE = "system"
@@ -121,7 +121,7 @@ def _named_keys(value: Any) -> Iterable[str]:
                 yield entry["key"]
 
 
-def _delete_rerank_naming(tx: Tx, keys: set[str]) -> int:
+def delete_rerank_naming(tx: Tx, keys: set[str]) -> int:
     """Delete the stored re-rank results (any board) that name one of ``keys``."""
     if not keys:
         return 0
@@ -289,7 +289,7 @@ def _commit(
     now = format_ts(tx.store.now)
 
     tombstoned = ticketstore.sweep_hidden(tx, hidden)
-    rerank_deleted = _delete_rerank_naming(tx, {key for _site, key in tombstoned})
+    rerank_deleted = delete_rerank_naming(tx, {key for _site, key in tombstoned})
 
     upserted = 0
     fetched_visible = 0  # a hidden ticket is in no count (#95)

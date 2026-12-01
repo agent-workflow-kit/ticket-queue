@@ -92,7 +92,7 @@ def _transaction(tx: Tx, ctx: Context) -> dict[str, Any]:
     conn = tx.conn
     now = tx.store.now = _now()  # read inside the lock: a lapse is judged at this moment
     if ctx.dry_run:
-        manual._sweep(tx, ctx, now)
+        manual._sweep(tx, ctx, now, spare=manual._split(args.key, ctx)[1])
     site, key = manual._split(args.key, ctx)
     found = _locate(conn, ctx, site, key)
     if found is None:
@@ -235,7 +235,7 @@ def _log(
 
 def release(ctx: Context) -> Outcome:
     with Store.open(now=_now(), busy_timeout_ms=BUSY_TIMEOUT_MS) as store:
-        manual._sweep_first(ctx, store, store.now)
+        manual._sweep_first(ctx, store, store.now, spare=manual._split(ctx.args.key, ctx)[1])
         data = manual._transact(ctx, store, lambda tx: _transaction(tx, ctx))
     key = data["key"]
     if data["unchanged"]:

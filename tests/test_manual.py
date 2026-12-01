@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from ticket_queue import manual, ticketstore
+from ticket_queue.hiddenrules import HiddenRules
 from ticket_queue.store import Store
 
 from .cmdhelpers import run_json
@@ -232,9 +233,10 @@ def test_a_dormant_pin_of_a_done_ticket_still_refuses_a_new_pin(
     pin(capsys, cfg, "AB-1")
     seed("AB-1", status={"name": "Done", "category": "done"})
     fails(capsys, cfg, "pin", "AB-1", code=20, error="refused", reason="done")
-    # the pin stays until the sweep, shown blocked, and unpin still works
-    assert pin_keys() == ["AB-1"]
-    ok(capsys, cfg, "unpin", "AB-1", schema="unpin")
+    # the refused command's sweep dropped the pin of the done ticket (reason done)
+    assert pin_keys() == []
+    assert [r["reason"] for r in events("pin_dropped")] == ["done"]
+    assert ok(capsys, cfg, "unpin", "AB-1", schema="unpin")["unchanged"] is True
 
 
 def test_actor_flag_and_unsafe_flags(capsys: pytest.CaptureFixture[str], cfg: Path) -> None:
@@ -548,6 +550,14 @@ def test_skip_of_a_hidden_stored_ticket_is_refused(
     assert sql("SELECT count(*) FROM skips") == [(0,)]
 
 
+def cfg_hidden_projects(text: str) -> list[str]:
+    return ["AB"] if text.startswith("projects") else []
+
+
+def cfg_hidden_labels(text: str) -> list[str]:
+    return ["secret"] if text.startswith("labels") else []
+
+
 @pytest.mark.parametrize(
     ("hidden", "over"),
     [("projects: [AB]", {}), ("labels: [secret]", {"labels": ["secret"]})],
@@ -562,6 +572,9 @@ def test_skip_of_a_stored_ticket_the_config_now_hides_is_refused(
         f"ticketctl: {{default_site: main}}\nhidden: {{{hidden}}}\n"
         "boards:\n  zeta: {source: {query: q}}\n",
     )
+    # as if the digest were already current: the row is hidden by the config but not yet tombstoned
+    rules = HiddenRules(projects=cfg_hidden_projects(hidden), labels=cfg_hidden_labels(hidden))
+    sql("INSERT INTO meta(key, value) VALUES ('hidden.hash', ?)", rules.digest())
     before = dump()
     fails(capsys, cfg, "skip", "AB-1", code=20, error="refused", reason="hidden")
     assert dump() == before

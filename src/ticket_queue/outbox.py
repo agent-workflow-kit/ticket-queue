@@ -381,20 +381,25 @@ def _drop_row(tx: Tx, cfg: Config, row: sqlite3.Row | tuple[Any, ...]) -> None:
     _log_final(tx, cfg, event_id, hook, int(attempts), final=True, exit=None, timed_out=False)
 
 
-def expire(tx: Tx, cfg: Config) -> int:
+def expire(tx: Tx, cfg: Config, *, limit: int | None = None, dry_run: bool = False) -> int:
     """Delete the undelivered events older than ``retention.events``, each with a final record.
 
-    Shared by the delivery phase and ``prune`` (TODO(#32): ``prune`` calls it in its transaction).
+    Shared by the delivery phase and ``prune`` (one deletion path). ``limit`` bounds the rows of
+    one call; ``dry_run`` only counts (no row is deleted and no record is written).
     """
-    limit = grammars.parse_duration(cfg.retention.events)
-    cutoff = format_ts(tx.store.now - limit)
-    rows = tx.conn.execute(
+    cutoff = format_ts(tx.store.now - grammars.parse_duration(cfg.retention.events))
+    sql = (
         "SELECT event_id, entry_cmd_sha256, hook, attempts FROM events "
-        "WHERE delivered_at IS NULL AND created_at <= ? ORDER BY seq",
-        (cutoff,),
-    ).fetchall()
-    for row in rows:
-        _drop_row(tx, cfg, row)
+        "WHERE delivered_at IS NULL AND created_at <= ? ORDER BY seq, event_id, entry_cmd_sha256"
+    )
+    args: list[Any] = [cutoff]
+    if limit is not None:
+        sql += " LIMIT ?"
+        args.append(limit)
+    rows = tx.conn.execute(sql, args).fetchall()
+    if not dry_run:
+        for row in rows:
+            _drop_row(tx, cfg, row)
     return len(rows)
 
 
