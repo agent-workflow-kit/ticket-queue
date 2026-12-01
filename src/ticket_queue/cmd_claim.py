@@ -16,9 +16,9 @@ A refusal after step 4 began still commits the fresh read (a hidden read leaves 
 ``get`` that found nothing sets ``gone_at``), then exits 20; a claim row is written only by a
 success. ``--dry-run`` runs the same code and rolls the transaction back.
 
+``next --claim`` (``nextclaim``) shares ``claims.evaluate_named`` and ``claims.record``.
 TODO(#30): the ``post-claim`` outbox event (a new claim, or a renewal that adds a label) is
-enqueued in this transaction, next to the ``claim`` log record.
-TODO(#27): ``next --claim`` calls the same ``claims`` functions with the full rule set.
+enqueued in ``claims.record``, next to the ``claim`` log record.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from . import claims, liveread, logs, manual, readview, render, ticketout, ticketstore
+from . import claims, liveread, manual, readview, render, ticketout, ticketstore
 from .cli import Context, Outcome
 from .exitcodes import TqError
 from .model import load_ticket
@@ -175,30 +175,10 @@ def _transaction(
             claims.log_release(tx, ctx, ended, board)
     if refusal is not None:
         return {"refusal": refusal}
-    if not renewal and existing is not None and not ctx.dry_run:
-        claims.end_lapsed(tx, ctx, existing, board)  # a lapsed claim ends, then a new one starts
-    row = claims.write(
-        tx, site=t_site, key=t_key, holder=holder, labels=labels, now=now, ttl_s=use_ttl,
-        previous=previous,
+    claims.record(
+        tx, ctx, site=t_site, key=t_key, board=board, holder=holder, labels=labels, now=now,
+        ttl_s=use_ttl, existing=existing, previous=previous,
     )  # fmt: skip
-    if not ctx.dry_run:
-        tx.append_log(
-            logs.LogFile.from_config(ctx.cfg),
-            {
-                "event": "claim",
-                "actor": ctx.actor,
-                "actor_source": ctx.actor_source,
-                "decision_ids": list(ctx.decision_ids),
-                "key": t_key,
-                "site": t_site,
-                "requested_keys": ticketstore.requested_keys(conn, t_site, t_key),
-                "labels": list(row.labels),
-                "board": board,
-                "holder": holder,
-                "renewed": renewal,
-                "expires_at": row.expires_at,
-            },
-        )
     return {"data": _output(conn, ctx, now, t_site, t_key, eligibility, renewal)}
 
 

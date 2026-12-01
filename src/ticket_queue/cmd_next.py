@@ -13,8 +13,10 @@ true.
 ended partial with a candidate is still exit 0 with the warning ``refresh_partial``; the per-board
 results are in ``refresh``. Without ``--refresh`` nothing is written and ticketctl is never called.
 
-TODO(#27): ``next --claim`` (the live re-check, ``passed_over``, the claim write) replaces the
-not-implemented error raised here.
+``--claim`` keeps the same candidate list and hands it to ``nextclaim.scan`` (the live re-check, the
+``passed_over`` list, the scan limit and the claim write); the output is the same object with
+``claim`` set, ``passed_over`` filled and ``dry_run`` echoed. With no claim it is exit 22 and, when
+the scan stopped at ``claim.scan_limit`` with candidates left, the warning ``scan_limit_reached``.
 """
 
 from __future__ import annotations
@@ -24,9 +26,19 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
-from . import cmd_refresh, listquery, readview, ticketout
+from . import (
+    claims,
+    cmd_refresh,
+    listquery,
+    manual,
+    nextclaim,
+    readview,
+    render,
+    ticketout,
+    ticketstore,
+)
 from .cli import Context, Outcome
-from .exitcodes import EXIT_NO_CANDIDATE, EXIT_OK, TqError
+from .exitcodes import EXIT_NO_CANDIDATE, EXIT_OK
 from .store import Store
 
 
@@ -50,12 +62,7 @@ def _refresh(ctx: Context, names: list[str]) -> tuple[list[dict[str, Any]], Outc
 
 def next_(ctx: Context) -> Outcome:
     args = ctx.args
-    if args.claim:
-        raise TqError(
-            "not_implemented",
-            "ticket-queue next --claim is not implemented yet (tracked by issue #27)",
-            details={"command": "next", "issue": 27},
-        )
+    ttl_s = claims.requested_ttl_s(ctx, args.ttl) if args.claim else None  # exit 2 before reads
     names = readview.select_boards(ctx)
     compiled = listquery.compile_query(ctx, filters_only=True)
     refreshed: list[dict[str, Any]] | None = None
@@ -75,6 +82,8 @@ def next_(ctx: Context) -> Outcome:
                         "message": "a board did not refresh completely; the stored rows were used",
                     }
                 )
+    if args.claim:
+        return _claim(ctx, names, compiled, ttl_s, warnings, errors, refreshed, notes)
     now = datetime.now(UTC)
     with Store.open(now=now) as store, store.read() as conn:
         view = readview.load(conn, ctx, now, names)
@@ -99,3 +108,76 @@ def next_(ctx: Context) -> Outcome:
     if obj is None:
         return Outcome(exit_code=EXIT_NO_CANDIDATE, data=data, text="no candidate\n", notes=notes)
     return Outcome(data=data, text=f"{ticketout.list_line(obj)}\n", notes=notes)
+
+
+def _claim(
+    ctx: Context,
+    names: list[str],
+    compiled: Any,
+    ttl_s: int | None,
+    warnings: list[dict[str, Any]],
+    errors: list[dict[str, Any]],
+    refreshed: list[dict[str, Any]] | None,
+    notes: list[str],
+) -> Outcome:
+    with Store.open(now=datetime.now(UTC)) as store:
+        manual._sweep_first(ctx, store, store.now)
+        now = datetime.now(UTC)
+        store.now = now
+        with store.read() as conn:
+            view = readview.load(conn, ctx, now, names)
+            ranked = [r for r in view.ranked if r.position is not None]
+            matched = listquery.apply(view, ranked, compiled)
+            order = [
+                nextclaim.Candidate(
+                    r.candidate.ticket.site,
+                    r.candidate.ticket.key,
+                    tuple(
+                        ticketstore.requested_keys(
+                            conn, r.candidate.ticket.site, r.candidate.ticket.key
+                        )
+                    ),
+                )
+                for r in matched
+            ]
+        result = nextclaim.scan(ctx, store, order, names, ttl_s)
+        if result.claimed is None:
+            now = datetime.now(UTC)
+            with store.read() as conn:
+                view = readview.load(conn, ctx, now, names)
+                states = ticketout.board_states(conn, ctx, view, names)
+            if result.examined >= ctx.cfg.claim.scan_limit and len(order) > result.examined:
+                warnings.append(
+                    {
+                        "code": "scan_limit_reached",
+                        "message": f"{result.examined} candidates were examined (claim.scan_limit)",
+                    }
+                )
+        else:
+            states = result.claimed["states"]
+    fresh = ticketout.freshness(states)
+    fresh["errors"] = errors
+    claimed = result.claimed
+    data: dict[str, Any] = {
+        "empty": claimed is None,
+        "ticket": None if claimed is None else claimed["ticket"],
+        "claim": None if claimed is None else claimed["claim"],
+        "passed_over": result.passed_over,
+        "refresh": refreshed,
+        "warnings": warnings,
+        **fresh,
+        "boards": states,
+        "dry_run": ctx.dry_run,
+    }
+    if claimed is None:
+        return Outcome(exit_code=EXIT_NO_CANDIDATE, data=data, text="no candidate\n", notes=notes)
+    c = claimed["claim"]
+    title = claimed["ticket"].get("title")
+    line = "claimed" if not ctx.dry_run else "would claim"
+    line += f" {c['key']}"
+    if isinstance(title, str) and title:
+        line += f" {render.sanitize_line(title, max_chars=80)}"
+    line += f" until {c['expires_at']}"
+    if ctx.dry_run:
+        line = "dry run: " + line
+    return Outcome(data=data, text=render.sanitize_line(line) + "\n", notes=notes)
