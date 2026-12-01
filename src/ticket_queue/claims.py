@@ -45,6 +45,7 @@ class ClaimRecord:
     renewed_at: str
     expires_at: str
     ttl_s: int
+    labels_readable: bool = True  # False: the stored labels_json is damaged and ``labels`` is empty
 
     def live(self, now: datetime) -> bool:
         return is_live(self.expires_at, now)
@@ -64,14 +65,25 @@ def get(conn: sqlite3.Connection, site: str, key: str) -> ClaimRecord | None:
         decoded = json.loads(row[2])
     except (TypeError, ValueError):
         decoded = None
-    if not isinstance(decoded, list) or not all(isinstance(x, str) for x in decoded):
-        # never rewrite a claim without the pairs it had: refuse until the store is repaired
+    readable = isinstance(decoded, list) and all(isinstance(x, str) for x in decoded)
+    labels: tuple[str, ...] = tuple(decoded) if isinstance(decoded, list) and readable else ()
+    return ClaimRecord(
+        site, key, row[0], row[1], labels, row[3], row[4], row[5], int(row[6]), readable
+    )
+
+
+def require_readable_labels(record: ClaimRecord) -> None:
+    """Refuse (exit 12) a renewal that would rewrite the claim without the pairs it had.
+
+    Only a renewal needs the stored labels; a lapsed row is replaced and another holder's live
+    claim is refused without reading them.
+    """
+    if not record.labels_readable:
         raise TqError(
             "unavailable",
-            f"the labels stored for the claim on {key} cannot be read; the store may be damaged",
+            f"the labels stored for the claim on {record.key} cannot be read; "
+            "the store may be damaged",
         )
-    labels = tuple(decoded)
-    return ClaimRecord(site, key, row[0], row[1], labels, row[3], row[4], row[5], int(row[6]))
 
 
 # --- TTL and labels ------------------------------------------------------------------------------

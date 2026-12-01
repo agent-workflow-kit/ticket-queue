@@ -163,6 +163,7 @@ def _transaction(
     if refusal is None:  # everything that can raise comes before any log line is written
         if renewal:
             assert live_existing is not None
+            claims.require_readable_labels(live_existing)
             labels = claims.merge_labels(live_existing.labels, args.label)
             use_ttl = ttl_s if ttl_s is not None else live_existing.ttl_s
             previous = live_existing
@@ -269,7 +270,7 @@ def _output(
     # the overridden rules are reported once, at the top level (the named claim's own wording)
     inner = [w for w in ticket.get("warnings", []) if w.get("code") != "soft_rule_overridden"]
     if "warnings" in ticket:
-        ticket["warnings"] = inner
+        ticket["warnings"] = inner  # an empty list stays: the schema requires the key
     return {
         "ticket": ticket,
         "claim": claim,

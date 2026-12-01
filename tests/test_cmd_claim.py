@@ -675,6 +675,33 @@ def test_an_interrupt_inside_the_transaction_leaves_no_partial_row(
     assert events("claim") == []
 
 
+def test_a_real_sigterm_after_the_claim_log_line_leaves_no_claim_row(
+    capsys: pytest.CaptureFixture[str],
+    cfg: Path,
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real append_log runs, then a real SIGTERM arrives before COMMIT (a log line may stay)."""
+    import os
+    import signal
+
+    seed_ok("AB-1")
+    live(fakebin, good("AB-1", title="changed"))
+    real = store.Tx.append_log
+
+    def then_sigterm(self: Any, log: Any, fields: dict[str, Any]) -> Any:
+        out = real(self, log, fields)
+        if fields["event"] == "claim":
+            os.kill(os.getpid(), signal.SIGTERM)
+        return out
+
+    monkeypatch.setattr(store.Tx, "append_log", then_sigterm)
+    before = sql("SELECT ticket_json FROM tickets")
+    code, _, _ = run(capsys, cfg, "claim", "AB-1", "--holder", "h")
+    assert code == 143
+    assert claim_rows() == [] and sql("SELECT ticket_json FROM tickets") == before
+
+
 def test_a_claim_waits_for_a_concurrent_writer_instead_of_failing(
     capsys: pytest.CaptureFixture[str], cfg: Path, fakebin: FakeBins
 ) -> None:
@@ -980,6 +1007,30 @@ def test_a_pinned_ticket_reports_each_overridden_rule_once(
     inner = [w for w in body["ticket"].get("warnings", []) if w["code"] == "soft_rule_overridden"]
     assert [w["rule"] for w in top] == ["pointed"]
     assert inner == []
+    assert isinstance(body["ticket"]["warnings"], list)  # the key stays (schema-required)
+
+
+def test_unreadable_labels_on_a_lapsed_claim_do_not_stop_a_new_claim(
+    capsys: pytest.CaptureFixture[str], cfg: Path, fakebin: FakeBins
+) -> None:
+    seed_ok("AB-1")
+    add_claim("AB-1", holder="old", labels=["a=1"], ttl=timedelta(minutes=-1))
+    sql("UPDATE claims SET labels_json = 'not json'")
+    live(fakebin, good("AB-1"))
+    body = claim(capsys, cfg, "AB-1", "--holder", "h")
+    assert body["renewed"] is False
+    assert [r["holder"] for r in claim_rows()] == ["h"]
+
+
+def test_unreadable_labels_on_another_holders_live_claim_still_refuse_claimed(
+    capsys: pytest.CaptureFixture[str], cfg: Path, fakebin: FakeBins
+) -> None:
+    seed_ok("AB-1")
+    add_claim("AB-1", holder="other", labels=["a=1"])
+    sql("UPDATE claims SET labels_json = 'not json'")
+    live(fakebin, good("AB-1"))
+    fails(capsys, cfg, "claim", "AB-1", "--holder", "h", code=20, error="refused", reason="claimed")
+    assert sql("SELECT labels_json FROM claims") == [("not json",)]
 
 
 def test_a_lock_taken_after_the_live_read_does_not_eat_the_ttl(
