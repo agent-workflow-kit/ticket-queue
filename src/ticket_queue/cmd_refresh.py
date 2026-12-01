@@ -11,10 +11,10 @@ when a selected board ended ``refresh_failed``, ``truncated`` or ``disabled`` (`
 excluded board is never selected and so never changes the exit code. ``tool_missing`` propagates
 as the exit 12 error envelope; the lease is released on every way out, a signal included.
 
-TODO(#30): the ``post-refresh`` event (and its outbox row) for a status or error-code change, the
-``hooks.refresh_repeat`` reminder, and the ``--quiet`` exception that prints a board failure to
-stderr only when it fires that hook (until then the failure lines are plain notes, hidden by
-``--quiet`` like every note; the exit-12 object still prints).
+After the boards ran, ``refreshnotify.notify`` decides ``post-refresh`` (a status or error-code
+change, the ``hooks.refresh_repeat`` reminder, a claimed ticket's state change) and enqueues its
+event in one transaction. Under ``--quiet`` a board failure is printed to stderr
+(``Outcome.alerts``) only when it fires that hook; the exit-12 object still prints.
 TODO(#34): ``--rerank`` and the automatic re-rank step (the ``rerank`` member of the output).
 TODO(#32): board rows and member rows of removed, renamed or excluded boards are pruned there.
 """
@@ -28,7 +28,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import accounts, boardrun, boardstate, failures, leases, logs, readview, render
+from . import (
+    accounts,
+    boardrun,
+    boardstate,
+    failures,
+    leases,
+    logs,
+    readview,
+    refreshnotify,
+    render,
+)
 from .cli import Context, Outcome
 from .exitcodes import EXIT_OK, TqError
 from .refresh import CommitCounts
@@ -226,11 +236,18 @@ def run_boards(ctx: Context, selected: list[str]) -> Outcome:
         return Store.open(scratch_dir, now=_now())
 
     try:
+        with open_store() as store, store.read() as conn:
+            before = refreshnotify.snapshot(conn, selected)
         ran = [
             _run_board(ctx, n, firsts[cfg.boards[n].site] == n, log, done, notes, open_store)
             for n in selected
         ]
         now = _now()
+        fired: set[str] = set()
+        if not ctx.dry_run:
+            with open_store() as store:
+                ran_names = [r.board for r in ran if not r.already_running]
+                fired = set(refreshnotify.notify(store, cfg, ran_names, before, now).boards)
         with open_store() as store, store.read() as conn:
             enabled = [n for n, b in cfg.boards.items() if b.enabled]
             counts = readview.load(conn, ctx, now, enabled).counts()
@@ -256,6 +273,7 @@ def run_boards(ctx: Context, selected: list[str]) -> Outcome:
     exit_code = 12 if failures.refresh_exit(statuses) else EXIT_OK
     bad = [e for e in entries if not e["already_running"] and failures.affects_exit(e["status"])]
     errors: list[dict[str, Any]] = []
+    alerts: list[str] = []
     if bad:
         details: dict[str, Any] = {
             "boards": [
@@ -273,11 +291,23 @@ def run_boards(ctx: Context, selected: list[str]) -> Outcome:
                 "details": details,
             }
         )
-        notes.extend(
-            f"board {e['board']}: {e['status']}"
+        if ctx.dry_run:
+            fired = {
+                e["board"]
+                for e in bad
+                if refreshnotify.fires(
+                    before.get(e["board"]), e["status"], (e.get("error") or {}).get("code"),
+                    getattr(before.get(e["board"]), "last_notified_at", None), now,
+                    cfg.hooks.refresh_repeat,
+                )
+            }  # fmt: skip
+        lines = {
+            e["board"]: f"board {e['board']}: {e['status']}"
             + (f": {e['error']['message']}" if "error" in e else "")
             for e in bad
-        )
+        }
+        notes.extend(lines.values())
+        alerts.extend(line for name, line in lines.items() if name in fired)
 
     modes = {e["mode"] for e in entries if "mode" in e}
     mode = None if not modes else (modes.pop() if len(modes) == 1 else "mixed")
@@ -290,4 +320,6 @@ def run_boards(ctx: Context, selected: list[str]) -> Outcome:
         "dry_run": ctx.dry_run,
     }
     text = "".join(f"{render.sanitize_line(_line(e, ctx.dry_run))}\n" for e in entries)
-    return Outcome(exit_code=exit_code, data=data, text=text, notes=notes)
+    return Outcome(
+        exit_code=exit_code, data=data, text=text, notes=notes, alerts=alerts if ctx.quiet else []
+    )

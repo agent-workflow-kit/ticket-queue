@@ -27,7 +27,7 @@
     },
     "object_id": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+      "pattern": "^[A-Za-z0-9._:-]{1,193}$",
       "description": "<site>:<KEY> for a ticket, the board name for a board."
     },
     "board": {

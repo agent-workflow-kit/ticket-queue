@@ -16,12 +16,13 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from . import accounts, grammars, logs, manual, ticketstore
+from . import accounts, grammars, logs, manual, outbox, ticketstore
 from .cli import Context
 from .exitcodes import TqError
 from .hiddenrules import HiddenRules
@@ -212,21 +213,29 @@ def first_hard_failure(eligibility: Eligibility, rules: Sequence[str] = tuple(HA
 # --- writing -------------------------------------------------------------------------------------
 
 
-def log_release(tx: Tx, ctx: Context, ended: dict[str, Any], board: str | None) -> None:
-    """The ``release`` record of a claim that ended.
+def log_release(tx: Tx, ctx: Context, ended: dict[str, Any], board: str | None) -> str:
+    """The ``release`` record of a claim that ended, and its ``post-release`` event.
 
     By default the tool ended it itself (``lapsed`` or ``merged``: system actor). ``release`` passes
     the caller's own ``actor``, ``actor_source``, ``decision_ids``, ``failed``, ``forced``,
-    ``consecutive_failures`` and ``tty`` in ``ended``.
+    ``consecutive_failures`` and ``tty`` in ``ended``. The event is enqueued after the record, in
+    the same transaction, unless the post-release hook has no entry or the ticket is hidden (a
+    hidden ticket generates no event). Returns the event id (also when no row was written, so a
+    ``caused_by`` always names one).
     """
+    event_id = outbox.new_event_id()
+    site, key = ended["site"], ended["key"]
+    fire = outbox.wanted(ctx.cfg.hooks, "post-release") and not ended_is_hidden(
+        tx.conn, ctx, site, key
+    )
     rec: dict[str, Any] = {
         "event": "release",
         "actor": ended.get("actor", SYSTEM_ACTOR),
         "actor_source": ended.get("actor_source", "system"),
         "decision_ids": ended.get("decision_ids", []),
-        "key": ended["key"],
-        "site": ended["site"],
-        "requested_keys": _requested(tx.conn, ended["site"], ended["key"]),
+        "key": key,
+        "site": site,
+        "requested_keys": _requested(tx.conn, site, key),
         "failed": ended.get("failed", False),
         "reason": ended["reason"],
         "board": board,
@@ -238,7 +247,43 @@ def log_release(tx: Tx, ctx: Context, ended: dict[str, Any], board: str | None) 
         rec["holder"] = ended["holder"]
     if ended.get("labels"):
         rec["labels"] = list(ended["labels"])
+    if fire:
+        rec["event_id"] = event_id
     tx.append_log(logs.LogFile.from_config(ctx.cfg), rec)
+    if fire:
+        count = ended.get("consecutive_failures")
+        if count is None:
+            row = tx.conn.execute(
+                "SELECT consecutive_failures FROM ticket_state WHERE site = ? AND key = ?",
+                (site, key),
+            ).fetchone()
+            count = int(row[0]) if row else 0
+        outbox.enqueue_ticket(
+            tx, ctx.cfg.hooks, "post-release", event_id, site=site, key=key, board=board,
+            holder=ended.get("holder"), labels=list(ended.get("labels") or ()),
+            requested_keys=rec["requested_keys"],
+            extra={
+                "failed": bool(ended.get("failed", False)),
+                "reason": ended["reason"],
+                "forced": bool(ended.get("forced", False)),
+                "actor": ended.get("actor", SYSTEM_ACTOR),
+                "claimed_at": ended.get("claimed_at") or format_ts(tx.store.now),
+                "consecutive_failures": int(count),
+            },
+        )  # fmt: skip
+    return event_id
+
+
+def ended_is_hidden(conn: sqlite3.Connection, ctx: Context, site: str, key: str) -> bool:
+    """Whether an ended claim's ticket (or, after a merge, the ticket it became) is hidden."""
+    if is_hidden(conn, ctx, site, key):
+        return True
+    for (canonical,) in conn.execute(
+        "SELECT key FROM aliases WHERE site = ? AND alias_key = ?", (site, key)
+    ).fetchall():
+        if is_hidden(conn, ctx, site, canonical):
+            return True
+    return False
 
 
 def _requested(conn: sqlite3.Connection, site: str, key: str) -> list[str]:
@@ -256,6 +301,7 @@ def end_lapsed(tx: Tx, ctx: Context, record: ClaimRecord, board: str | None) -> 
             "key": record.key,
             "holder": record.holder,
             "labels": list(record.labels),
+            "claimed_at": record.claimed_at,
             "reason": "lapsed",
         },
         board,
@@ -314,7 +360,7 @@ def record(
     ``existing`` is the row found for the ticket, live or lapsed; a lapsed one that a new claim
     replaces ends first (``release``, reason ``lapsed``). ``previous`` is the live claim of the
     same holder being renewed, else None.
-    TODO(#30): the ``post-claim`` outbox event is enqueued here, next to the ``claim`` record.
+    The ``post-claim`` event is enqueued here after the ``claim`` record (see ``_post_claim``).
     """
     renewal = previous is not None
     if not renewal and existing is not None and not ctx.dry_run:
@@ -324,9 +370,12 @@ def record(
         previous=previous,
     )  # fmt: skip
     if not ctx.dry_run:
+        event_id = outbox.new_event_id()
+        fire = _fires_post_claim(ctx, row, previous)
         tx.append_log(
             logs.LogFile.from_config(ctx.cfg),
             {
+                **({"event_id": event_id} if fire else {}),
                 "event": "claim",
                 "actor": ctx.actor,
                 "actor_source": ctx.actor_source,
@@ -341,4 +390,25 @@ def record(
                 "expires_at": row.expires_at,
             },
         )
+        if fire:
+            outbox.enqueue_ticket(
+                tx, ctx.cfg.hooks, "post-claim", event_id, site=site, key=key, board=board,
+                holder=holder, labels=list(row.labels),
+                requested_keys=ticketstore.requested_keys(tx.conn, site, key),
+                extra={
+                    "renewed": renewal,
+                    "claimed_at": row.claimed_at,
+                    "expires_at": row.expires_at,
+                    "ttl_s": row.ttl_s,
+                },
+            )  # fmt: skip
     return row
+
+
+def _fires_post_claim(ctx: Context, row: ClaimRecord, previous: ClaimRecord | None) -> bool:
+    """A new claim, or a renewal that adds a label; a plain renewal fires nothing."""
+    if not outbox.wanted(ctx.cfg.hooks, "post-claim"):
+        return False
+    if previous is None:
+        return True
+    return bool(Counter(row.labels) - Counter(previous.labels))

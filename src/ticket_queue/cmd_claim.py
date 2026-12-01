@@ -17,8 +17,8 @@ A refusal after step 4 began still commits the fresh read (a hidden read leaves 
 success. ``--dry-run`` runs the same code and rolls the transaction back.
 
 ``next --claim`` (``nextclaim``) shares ``claims.evaluate_named`` and ``claims.record``.
-TODO(#30): the ``post-claim`` outbox event (a new claim, or a renewal that adds a label) is
-enqueued in ``claims.record``, next to the ``claim`` log record.
+The ``post-claim`` outbox event (a new claim, or a renewal that adds a label) is enqueued in
+``claims.record``, next to the ``claim`` log record.
 """
 
 from __future__ import annotations

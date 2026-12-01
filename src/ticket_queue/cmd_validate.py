@@ -12,7 +12,8 @@ Child output is never echoed (it is untrusted); a check says what
 failed and, for a sibling, the exit code.
 
 TODO(#38): ``validate --probe`` (one real re-rank on the sample tickets; the ``probe`` object).
-TODO(#11): ``undelivered_events`` and the ``orphan_events`` warning come from the store.
+``undelivered_events`` and the ``orphan_events`` warning come from the store (read only; a
+missing or unreadable store reports 0).
 The per-site checks follow the ``ticketctl`` check: ``whoami.<site>`` (``ticketctl whoami``, read
 through ``accounts.fetch_whoami``, nothing is stored) and ``fields.<site>`` (``ticketctl fields
 check``: ok when it lists no problem) for each site of an enabled board. They are skipped when the
@@ -29,7 +30,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from . import accounts, cron, gateway, inputfile, render
+from . import accounts, cron, gateway, inputfile, outbox, render, store
 from .cli import Context, Outcome
 from .config import Config
 from .exitcodes import TqError
@@ -303,6 +304,25 @@ def _pass_env_warning(cfg: Config) -> list[dict[str, str]]:
     ]
 
 
+def _outbox(cfg: Config) -> tuple[int, list[dict[str, str]]]:
+    """The undelivered count and the ``orphan_events`` warning (never creates the store)."""
+    if not store.exists():
+        return 0, []
+    try:
+        with store.Store.open() as opened, opened.read() as conn:
+            total = outbox.undelivered_count(conn)
+            orphans = outbox.orphan_count(conn, cfg.hooks)
+    except TqError:
+        return 0, []
+    if not orphans:
+        return total, []
+    message = (
+        f"{orphans} undelivered event row(s) belong to a hook entry whose cmd was edited or "
+        "removed; they end with a final hook_failed record"
+    )
+    return total, [_warning("orphan_events", message)]
+
+
 # --- the command ---------------------------------------------------------------------------
 
 
@@ -345,13 +365,19 @@ def validate(ctx: Context) -> Outcome:
     else:
         checks.append(_check("claude-session", True, "not needed"))
     ok = all(c["ok"] for c in checks)
+    undelivered, outbox_warnings = _outbox(cfg)
     data: dict[str, Any] = {
         "ok": ok,
         "checks": checks,
         "claude_session_version": cs_version,
         "ticketctl_version": tc_version,
         "probe": None,
-        "undelivered_events": 0,  # TODO(#11): the outbox
-        "warnings": [*profile_warnings, *_weights_warning(cfg), *_pass_env_warning(cfg)],
+        "undelivered_events": undelivered,
+        "warnings": [
+            *profile_warnings,
+            *_weights_warning(cfg),
+            *_pass_env_warning(cfg),
+            *outbox_warnings,
+        ],
     }
     return Outcome(exit_code=0 if ok else 12, data=data, text=_text(data))

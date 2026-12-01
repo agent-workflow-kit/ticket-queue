@@ -9,9 +9,9 @@ writes to the ticket system. ``--dry-run`` runs the same code and rolls the tran
 The ``--force`` human-only test runs in ``cli._run`` before this handler; here ``forced`` is true
 only when the override was needed (the claim's holder differs from ``--holder``).
 
-TODO(#30): the ``post-release`` outbox event, then ``post-auto-skip`` (``caused_by`` the first), are
-enqueued in this transaction in ``_log``, right after the ``release`` and ``auto_skip`` log records
-(the last step before the commit, after every database write).
+The ``post-release`` outbox event (in ``claims.log_release``), then ``post-auto-skip`` with
+``caused_by`` the first, are enqueued in this transaction in ``_log``, right after the ``release``
+and ``auto_skip`` log records (the last step before the commit, after every database write).
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from . import claims, identity, logs, manual, render, ticketstore
+from . import claims, identity, logs, manual, outbox, render, ticketstore
 from .cli import Context, Outcome
 from .exitcodes import TqError
 from .store import DEFAULT_BUSY_TIMEOUT_MS, Store, Tx, format_ts
@@ -185,7 +185,7 @@ def _log(
     step: every database write is done, so an interrupt before the commit leaves no record of it).
     """
     site, key = record.site, record.key
-    claims.log_release(
+    released_id = claims.log_release(
         tx,
         ctx,
         {
@@ -193,6 +193,7 @@ def _log(
             "key": key,
             "holder": record.holder,
             "labels": list(record.labels),
+            "claimed_at": record.claimed_at,
             "reason": "forced" if forced else "released",
             "actor": ctx.actor,
             "actor_source": ctx.actor_source,
@@ -205,9 +206,15 @@ def _log(
         board,
     )
     if skipped:
+        fire = outbox.wanted(ctx.cfg.hooks, "post-auto-skip") and not claims.ended_is_hidden(
+            tx.conn, ctx, site, key
+        )
+        skip_id = outbox.new_event_id()
+        requested = ticketstore.requested_keys(tx.conn, site, key)
         tx.append_log(  # the schema's auto_skip record carries no ``tty``
             logs.LogFile.from_config(ctx.cfg),
             {
+                **({"event_id": skip_id} if fire else {}),
                 "event": "auto_skip",
                 "actor": ctx.actor,
                 "actor_source": ctx.actor_source,
@@ -218,6 +225,12 @@ def _log(
                 "failures": count,
             },
         )
+        if fire:
+            outbox.enqueue_ticket(
+                tx, ctx.cfg.hooks, "post-auto-skip", skip_id, site=site, key=key, board=board,
+                holder=record.holder, labels=list(record.labels), requested_keys=requested,
+                extra={"skip_source": "auto", "failures": count, "caused_by": released_id},
+            )  # fmt: skip
 
 
 def release(ctx: Context) -> Outcome:

@@ -865,3 +865,55 @@ def test_a_config_reorder_flips_the_owner_of_a_shared_ticket_with_identical_rows
     assert _owner(st, "APP-1", ["a", "b"]) == "a"
     assert _owner(st, "APP-1", ["b", "a"]) == "b"
     assert dump(st) == before
+
+
+def _merging(monkeypatch: pytest.MonkeyPatch, key: str = "OLD-1") -> None:
+    real = ticketstore.write_ticket
+
+    def merging(tx: Any, raw: Any, **k: Any) -> Any:
+        res = real(tx, raw, **k)
+        res.ended_claims.append(
+            {
+                "site": "main", "key": key, "holder": "agent-1", "labels": ["color=red"],
+                "claimed_at": "2026-11-29T10:00:00Z", "expires_at": "2026-11-29T13:00:00Z",
+                "reason": "merged",
+            }
+        )  # fmt: skip
+        return res
+
+    monkeypatch.setattr(ticketstore, "write_ticket", merging)
+
+
+def test_an_ended_claim_writes_post_release_in_the_commit_transaction(
+    st: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ticket_queue.config_model import Hooks
+
+    hooks = Hooks.model_validate({"post-release": [{"cmd": "true"}]})
+    _merging(monkeypatch)
+    commit(st, fr(tickets("APP-1")), hooks=hooks)
+    with st.read() as conn:
+        (row,) = conn.execute("SELECT hook, payload_json FROM events").fetchall()
+    payload = json.loads(row[1])
+    validate_against("hooks/post-release.json", payload)
+    assert (row[0], payload["reason"], payload["key"], payload["holder"], payload["board"]) == (
+        "post-release", "merged", "OLD-1", "agent-1", "main",
+    )  # fmt: skip
+    recs = log_records(st)
+    assert recs[0]["event_id"] == payload["event_id"] and payload["seq"] > recs[0]["seq"]
+
+
+def test_no_event_without_an_entry_and_none_on_a_dry_run(
+    st: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ticket_queue.config_model import Hooks
+
+    _merging(monkeypatch)
+    commit(st, fr(tickets("APP-1")), hooks=Hooks())
+    commit(
+        st, fr(tickets("APP-2"), board="second"),
+        hooks=Hooks.model_validate({"post-release": [{"cmd": "true"}]}), dry_run=True,
+    )  # fmt: skip
+    with st.read() as conn:
+        assert conn.execute("SELECT count(*) FROM events").fetchone()[0] == 0
+    assert "event_id" not in log_records(st)[0]
