@@ -28,6 +28,7 @@ from .rerankhelpers import (
     Clock,
     config,
     order,
+    plugin_copy,
     script,
     seed_three,
     tickets,
@@ -590,7 +591,10 @@ def test_a_changed_marker_or_command_or_goals_makes_the_result_miss(
     fakebin: FakeBins,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Each documented input of the hash makes an unchanged-looking auto run run again."""
+    """Each documented input of the hash makes an unchanged-looking auto run run again.
+
+    (The marker is not one of them for a custom command: see the hash tests below.)
+    """
     cfg = config(tmp_path, auto=True, min_interval="1m", daily_limit=100)
     _fake_refresh(fakebin)
     clock = Clock(monkeypatch, datetime.now(UTC))
@@ -601,7 +605,6 @@ def test_a_changed_marker_or_command_or_goals_makes_the_result_miss(
         "model": original.replace('"timeout"', '"model": "opus", "timeout"'),
         "skill": original.replace('"timeout"', '"skill": "x:y", "timeout"'),
         "description_chars": original.replace('"timeout"', '"description_chars": 10, "timeout"'),
-        "marker": original.replace('"timeout"', '"marker": "other.marker", "timeout"'),
         "epics": original.replace(
             "goals: ship the thing", "goals: ship the thing\n    prioritized_epics: [EP-1]"
         ),
@@ -609,27 +612,72 @@ def test_a_changed_marker_or_command_or_goals_makes_the_result_miss(
     for name, text in changes.items():
         cfg.write_text(original)
         clock.advance(minutes=5)
-        code, body = _refresh(capsys, cfg, "--board", "zeta")  # settle on the original input
-        assert body["rerank"][0]["reason"] in ("unchanged", None), name
+        _refresh(capsys, cfg, "--board", "zeta")  # back on the original input
+        clock.advance(minutes=5)
+        code, body = _refresh(capsys, cfg, "--board", "zeta")  # now it must settle
+        settle = body["rerank"][0]
+        assert (settle["outcome"], settle["reason"]) == ("skipped", "unchanged"), name
         cfg.write_text(text)
         clock.advance(minutes=5)
         code, body = _refresh(capsys, cfg, "--board", "zeta")
         assert body["rerank"][0]["outcome"] == "ok", name  # the stored result missed
 
 
-def test_a_marker_set_to_null_misses_too(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    fakebin: FakeBins,
-    monkeypatch: pytest.MonkeyPatch,
+# -- the hash: marker and plugin directory ------------------------------------------------------
+
+
+def _hash(capsys: pytest.CaptureFixture[str], cfg: Path) -> str:
+    code, body = rerank_run(capsys, cfg, "--dry-run")
+    assert code == 0, body
+    return str(body["results"][0]["input_hash"])
+
+
+def test_the_hash_of_a_custom_command_ignores_the_bundled_marker(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cfg = config(tmp_path, auto=True, min_interval="1m", marker="m.1")
-    _fake_refresh(fakebin)
-    clock = Clock(monkeypatch, datetime.now(UTC))
-    assert _refresh(capsys, cfg, "--board", "zeta")[1]["rerank"][0]["outcome"] == "ok"
-    cfg.write_text(cfg.read_text().replace('"marker": "m.1"', '"marker": null'))
-    clock.advance(minutes=5)
-    assert _refresh(capsys, cfg, "--board", "zeta")[1]["rerank"][0]["outcome"] == "ok"
+    """A command is validated with no marker, so no marker is part of its hash."""
+    from ticket_queue import plugin_check
+
+    bundled = plugin_copy(tmp_path)
+    monkeypatch.setattr(plugin_check, "bundled_plugin_dir", lambda: bundled)
+    seed_three()
+    cfg = config(tmp_path)
+    before = _hash(capsys, cfg)
+    marker = bundled / "skills" / "rank-tickets" / "references" / "marker.md"
+    marker.write_text("another.marker\n", encoding="utf-8")
+    assert _hash(capsys, cfg) == before
+    cfg = config(tmp_path, marker="explicit.marker")
+    assert _hash(capsys, cfg) == before
+    cfg = config(tmp_path, marker=None)
+    assert _hash(capsys, cfg) == before
+
+
+def test_the_hash_of_the_bundled_slot_follows_the_effective_marker(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_three()
+    plugin = str(plugin_copy(tmp_path))
+    first = _hash(capsys, config(tmp_path, None, plugin_dir=plugin, marker="m.1"))
+    assert _hash(capsys, config(tmp_path, None, plugin_dir=plugin, marker="m.1")) == first
+    second = _hash(capsys, config(tmp_path, None, plugin_dir=plugin, marker="m.2"))
+    none = _hash(capsys, config(tmp_path, None, plugin_dir=plugin, marker=None))
+    assert len({first, second, none}) == 3
+
+
+def test_a_skill_file_edit_in_a_custom_plugin_dir_changes_the_input_hash(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Acceptance criterion 6, end to end: no command, a custom plugin_dir, a SKILL.md edit."""
+    seed_three()
+    plugin = plugin_copy(tmp_path)
+    cfg = config(tmp_path, None, plugin_dir=str(plugin))
+    before = _hash(capsys, cfg)
+    assert _hash(capsys, cfg) == before  # an unchanged directory hashes the same
+    skill = plugin / "skills" / "rank-tickets" / "SKILL.md"
+    skill.write_text(skill.read_text(encoding="utf-8") + "\nOne more rule.\n", encoding="utf-8")
+    after = _hash(capsys, cfg)
+    assert after != before
+    assert _hash(capsys, cfg) == after
 
 
 def test_min_interval_and_daily_limit_block_automatic_runs_at_their_boundaries(
@@ -694,6 +742,124 @@ def test_a_failed_automatic_run_backs_off_and_doubles_then_a_success_resets(
     assert go() == ("ok", None)
     (state,) = rows("SELECT value FROM meta WHERE key = 'rerank_state:zeta'")
     assert json.loads(state[0])["failures"] == 0 and json.loads(state[0])["next_auto_at"] is None
+
+
+def _state(board: str = "zeta") -> dict[str, Any]:
+    (row,) = rows("SELECT value FROM meta WHERE key = ?", f"rerank_state:{board}")
+    return dict(json.loads(row[0]))
+
+
+def test_a_failed_manual_run_sets_no_backoff_but_still_records_the_failure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = config(
+        tmp_path,
+        BAD_OUTPUTS["command_failed"],
+        extra="hooks:\n  post-rerank: [{cmd: 'true'}]\n",
+    )
+    seed_three()
+    assert rerank_run(capsys, cfg)[0] == 12
+    state = _state()
+    assert state["failures"] == 0 and state["next_auto_at"] is None
+    assert state["last_outcome"] == "failed" and state["last_reason"] == "command_failed"
+    assert rows("SELECT count(*) FROM rerank_results") == [(0,)]
+    assert [r["outcome"] for r in log_of("rerank")] == ["failed"]
+    assert [h for (h,) in rows("SELECT hook FROM events")] == ["post-rerank"]
+
+
+def test_a_failed_automatic_run_sets_the_backoff(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = config(tmp_path, BAD_OUTPUTS["command_failed"], auto=True, min_interval="1h")
+    _fake_refresh(fakebin)
+    Clock(monkeypatch, datetime.now(UTC).replace(microsecond=0))
+    assert _refresh(capsys, cfg, "--board", "zeta")[1]["rerank"][0]["outcome"] == "failed"
+    state = _state()
+    assert state["failures"] == 1 and state["next_auto_at"] is not None
+
+
+def test_a_failing_run_with_a_huge_backoff_still_completes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = config(
+        tmp_path, REVERSE, auto=True, min_interval="2d", ttl="1h", daily_limit=100
+    )  # fmt: skip
+    _fake_refresh(fakebin)
+    clock = Clock(monkeypatch, datetime.now(UTC).replace(microsecond=0))
+    assert _refresh(capsys, cfg, "--board", "zeta")[1]["rerank"][0]["outcome"] == "ok"
+    state = _state()
+    state.update(failures=40, next_auto_at=None, last_started_at=None)
+    sql(
+        "UPDATE meta SET value = ? WHERE key = 'rerank_state:zeta'",
+        json.dumps(state),
+    )
+    script(tmp_path, BAD_OUTPUTS["command_failed"], "cmd.py")
+    clock.advance(days=3)
+    cfg.write_text(cfg.read_text().replace("ship the thing", "ship another thing"))
+    code, body = _refresh(capsys, cfg, "--board", "zeta")
+    assert body["rerank"][0]["outcome"] == "failed"
+    assert rows("SELECT count(*) FROM rerank_results") == [(0,)]
+    assert [r["outcome"] for r in log_of("rerank")][-1] == "failed"
+    assert _state()["failures"] == 41
+
+
+def test_a_limit_reached_between_the_check_and_the_start_skips_the_run(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    called = tmp_path / "called"
+    cfg = config(
+        tmp_path, f"open({str(called)!r}, 'w').write('x')", auto=True, daily_limit=1,
+        min_interval="1m",
+    )  # fmt: skip
+    _fake_refresh(fakebin)
+    Clock(monkeypatch, datetime.now(UTC).replace(microsecond=0))
+    # another board's run takes the last slot after this run's check read zero
+    monkeypatch.setattr(results, "started_today", lambda conn, now: 0)
+    day = results.local_day(datetime.now(UTC))
+    with Store.open():  # creates the state database
+        pass
+    sql("INSERT INTO rerank_runs(day, started) VALUES (?, 1)", day)
+    code, body = _refresh(capsys, cfg, "--board", "zeta")
+    assert (body["rerank"][0]["outcome"], body["rerank"][0]["reason"]) == (
+        "skipped",
+        "daily_limit",
+    )
+    assert not called.exists()
+    assert rows("SELECT started FROM rerank_runs") == [(1,)]
+    assert [r["reason"] for r in log_of("rerank_skipped")] == ["daily_limit"]
+    assert log_of("rerank") == []
+
+
+def test_a_manual_run_starts_even_at_the_daily_limit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = config(tmp_path, daily_limit=1)
+    seed_three()
+    sql("INSERT INTO rerank_runs(day, started) VALUES (?, 1)", results.local_day(datetime.now(UTC)))
+    assert rerank_run(capsys, cfg)[0] == 0
+    assert rows("SELECT started FROM rerank_runs") == [(2,)]
+
+
+def test_a_result_covering_no_ticket_is_not_reported_as_applied(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = config(tmp_path)
+    seed_three()
+    assert rerank_run(capsys, cfg)[0] == 0
+    sql("DELETE FROM board_members WHERE board = 'zeta' AND key IN ('AB-1', 'AB-2', 'AB-3')")
+    code, listed = run_json(capsys, cfg, "list")
+    summary = listed["rerank"]["zeta"]
+    assert summary["covered"] == 0 and summary["expired"] is False
+    assert summary["applied"] is False
 
 
 def test_an_expired_result_stops_applying_and_never_blocks_a_run(

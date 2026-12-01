@@ -228,11 +228,19 @@ def set_state(tx: Tx, board: str, state: State) -> None:
 
 
 def backoff(failures: int, min_interval: timedelta) -> timedelta:
-    """The wait after the ``failures``-th failure in a row: ``min_interval`` doubling, 24 h cap."""
+    """The wait after the ``failures``-th failure in a row: ``min_interval`` doubling, 24 h cap.
+
+    The wait is doubled step by step and cut at the cap as soon as it reaches it, so no value
+    beyond the cap (which could overflow ``timedelta``) is ever built.
+    """
     if failures < 1:
         return timedelta(0)
-    wait = min_interval * (2 ** min(failures - 1, 30))
-    return min(wait, BACKOFF_CAP) if min_interval <= BACKOFF_CAP else BACKOFF_CAP
+    wait = min_interval
+    for _ in range(min(failures - 1, 64)):
+        if wait >= BACKOFF_CAP:
+            break
+        wait *= 2
+    return min(wait, BACKOFF_CAP)
 
 
 def local_day(now: datetime) -> str:
@@ -253,3 +261,20 @@ def count_start(tx: Tx, now: datetime) -> None:
         "ON CONFLICT(day) DO UPDATE SET started = started + 1",
         (local_day(now),),
     )
+
+
+def try_start(tx: Tx, now: datetime, limit: int | None) -> bool:
+    """Count a run as started in this write transaction; False (nothing counted) at the limit.
+
+    The read and the increment share one ``BEGIN IMMEDIATE`` transaction, so boards starting at
+    the same time cannot all pass a check made earlier. ``limit`` None (a manual run) never
+    refuses.
+    """
+    if limit is not None:
+        row = tx.conn.execute(
+            "SELECT started FROM rerank_runs WHERE day = ?", (local_day(now),)
+        ).fetchone()
+        if row is not None and int(row[0]) >= limit:
+            return False
+    count_start(tx, now)
+    return True

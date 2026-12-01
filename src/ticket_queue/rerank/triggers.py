@@ -8,7 +8,8 @@ refresh) is skipped, the first matching reason in this order, when:
 ``rerank_disabled`` (the global switch, or the board's own, is off), ``no_candidates``,
 ``unchanged`` (the input hash equals the last valid, unexpired result's), ``backoff`` (a failed
 run's wait has not passed), ``min_interval`` (the last started run is too recent) or
-``daily_limit`` (the runs started today reached the limit).
+``daily_limit`` (the runs started today reached the limit). A stored instant more than
+``max(min_interval, 24 h)`` ahead of now is ignored.
 
 The comparison at each boundary is inclusive for the run: a run exactly ``min_interval`` after the
 last start, or exactly at ``next_auto_at``, is allowed; one more run than ``daily_limit`` is not.
@@ -19,7 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from .results import State
+from .results import BACKOFF_CAP, State
 
 
 @dataclass(frozen=True)
@@ -49,17 +50,37 @@ def skip_reason(plan: Plan) -> str | None:
     if plan.input_hash is not None and plan.last_valid_hash == plan.input_hash:
         return "unchanged"
     state = plan.state
-    if state.next_auto_at is not None and plan.now < state.next_auto_at:
+    # A stored instant further ahead than any wait can be (a clock that jumped and was corrected)
+    # would block automatic runs for good: it is ignored.
+    horizon = plan.now + max(plan.min_interval, BACKOFF_CAP)
+    next_auto = state.next_auto_at
+    if next_auto is not None and next_auto <= horizon and plan.now < next_auto:
         return "backoff"
-    if state.last_started_at is not None and plan.now < state.last_started_at + plan.min_interval:
+    last = state.last_started_at
+    if last is not None and last <= horizon and plan.now < last + plan.min_interval:
         return "min_interval"
     if plan.started_today >= plan.daily_limit:
         return "daily_limit"
     return None
 
 
-def after_failure(state: State, now: datetime, wait: timedelta, reason: str) -> State:
-    """The state after a failed run that started at ``state.last_started_at``."""
+def after_failure(
+    state: State, now: datetime, wait: timedelta, reason: str, *, manual: bool
+) -> State:
+    """The state after a failed run that started at ``state.last_started_at``.
+
+    Only a failed automatic run backs off; a failed manual run records the outcome and leaves the
+    failure count and the next allowed attempt as they were.
+    """
+    if manual:
+        return State(
+            state.last_started_at,
+            state.failures,
+            state.next_auto_at,
+            "failed",
+            reason,
+            state.last_run_id,
+        )
     return State(
         state.last_started_at,
         state.failures + 1,

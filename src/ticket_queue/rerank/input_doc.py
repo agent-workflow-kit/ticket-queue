@@ -15,7 +15,8 @@ inside the limits, but ``goals`` (trusted config text, up to 2000 characters) ca
 
 ``canonical_json`` is the one serialization (sorted keys, compact, ASCII-only); ``input_hash``
 is the freshness hash of the interface (key set, goals, epics, skill, model, ``top_n``,
-``description_chars``, the plugin directory hash or the command argv, and the effective marker).
+``description_chars``, the plugin directory hash or the command argv, and, for the bundled slot,
+the effective marker).
 """
 
 from __future__ import annotations
@@ -311,9 +312,10 @@ def input_hash(
 
     ``keys`` is the candidate set before any drop. A bundled run passes ``plugin_hash`` (from
     ``plugin_check.plugin_dir_hash``); a run with ``rerank.command`` passes None and its argv is
-    hashed instead. ``marker`` is the effective ``rerank.marker`` (None: the check is off, which a
-    custom command always is): a marker change makes stored results miss once. Ticket text and
-    scores are excluded on purpose (cost).
+    hashed instead. ``marker`` is the marker the run is validated against (None: no check, which a
+    custom command always has, so a command run passes None whatever the bundled marker is): for
+    the bundled slot a marker change makes stored results miss once. Ticket text and scores are
+    excluded on purpose (cost).
     """
     ordered = sorted(keys)
     if len(set(ordered)) != len(ordered) or not all(is_key(k) for k in ordered):

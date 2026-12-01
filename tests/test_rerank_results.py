@@ -142,3 +142,17 @@ def test_prune_removes_the_run_state_of_a_board_that_is_gone(
     assert rows("SELECT count(*) FROM meta WHERE key LIKE 'rerank_state:%'") == [(2,)]
     assert run_json(capsys, cfg, "prune")[0] == 0
     assert rows("SELECT key FROM meta WHERE key LIKE 'rerank_state:%'") == [("rerank_state:zeta",)]
+
+
+def test_a_start_under_the_limit_counts_and_one_at_the_limit_is_refused() -> None:
+    with Store.open(now=NOW) as store:
+        with store.write() as tx:
+            assert results.try_start(tx, NOW, 2) is True
+        with store.write() as tx:
+            assert results.try_start(tx, NOW, 2) is True
+        with store.write() as tx:
+            assert results.try_start(tx, NOW, 2) is False  # the second start saw the limit
+        with store.write() as tx:
+            assert results.try_start(tx, NOW, None) is True  # a manual start has no limit
+        with store.read() as conn:
+            assert results.started_today(conn, NOW) == 3

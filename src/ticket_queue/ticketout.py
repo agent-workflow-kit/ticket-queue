@@ -177,7 +177,7 @@ def rerank_summary(view: View, ctx: Context, board: str) -> dict[str, Any]:
     """The ``rerank_summary`` of a board: whether its stored result applied, its age and expiry.
 
     A board with the re-rank off, or with no stored result, has the inactive shape (no ``run_id``
-    or ``covered``).
+    or ``covered``). ``applied`` means the result is unexpired and covers at least one ticket.
     """
     enabled = ctx.cfg.rerank_enabled(board)
     info = view.rerank.get(board)
@@ -193,7 +193,7 @@ def rerank_summary(view: View, ctx: Context, board: str) -> dict[str, Any]:
     expired = stored.expired(view.now)
     return {
         "enabled": True,
-        "applied": not expired,
+        "applied": not expired and info.covered > 0,
         "expired": expired,
         "made_at": format_ts(stored.validated_at),
         "age_s": stored.age_s(view.now),

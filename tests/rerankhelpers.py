@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import textwrap
 from datetime import datetime, timedelta
@@ -14,6 +15,7 @@ import pytest
 from ticket_queue import cmd_refresh, cmd_rerank
 
 from .cmdhelpers import run_json, write_config
+from .helpers import ROOT
 from .readhelpers import OLD, seed_ok
 
 HIGH = {"name": "High", "rank": 2}
@@ -58,6 +60,15 @@ def config(tmp_path: Path, body: str | None = REVERSE, *, extra: str = "", **rer
     return write_config(tmp_path, text)
 
 
+def plugin_copy(tmp_path: Path) -> Path:
+    """A private (owner-only) copy of the bundled plugin directory, usable as ``plugin_dir``."""
+    target = tmp_path / "myplugin"
+    shutil.copytree(ROOT / "plugin", target)
+    for p in [target, *target.rglob("*")]:
+        p.chmod(0o700 if p.is_dir() else 0o600)
+    return target
+
+
 def seed_three() -> None:
     """AB-1 > AB-2 > AB-3 by deterministic score (all in board zeta, all eligible)."""
     seed_ok("AB-1", priority=HIGH)
@@ -90,4 +101,15 @@ class Clock:
         self.at += timedelta(**kw)
 
 
-__all__ = ["OLD", "REVERSE", "SAME", "Clock", "config", "order", "script", "seed_three", "tickets"]
+__all__ = [
+    "OLD",
+    "REVERSE",
+    "SAME",
+    "Clock",
+    "config",
+    "order",
+    "plugin_copy",
+    "script",
+    "seed_three",
+    "tickets",
+]

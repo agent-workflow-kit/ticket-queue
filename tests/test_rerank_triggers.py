@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from ticket_queue.rerank import results
+from ticket_queue.rerank import results, triggers
 from ticket_queue.rerank.results import State
 from ticket_queue.rerank.triggers import Plan, skip_reason
 from ticket_queue.store import Store
@@ -149,3 +149,33 @@ def test_started_runs_count_per_local_day() -> None:
             assert results.started_today(conn, NOW) == 2
             assert results.started_today(conn, later) == 1
             assert results.started_today(conn, NOW + timedelta(days=9)) == 0
+
+
+def test_the_backoff_never_overflows() -> None:
+    assert results.backoff(40, timedelta(days=2)) == timedelta(hours=24)
+    assert results.backoff(10**9, timedelta(hours=1)) == timedelta(hours=24)
+    assert results.backoff(10**9, timedelta(0)) == timedelta(0)
+    assert results.backoff(31, timedelta(hours=23)) == timedelta(hours=24)
+
+
+def test_a_stored_instant_far_in_the_future_is_ignored() -> None:
+    far = NOW + timedelta(days=30)
+    state = State(last_started_at=far, failures=1, next_auto_at=far)
+    assert skip_reason(plan(state=state)) is None
+    near = NOW + timedelta(hours=24)  # a legitimate backoff ceiling still holds
+    assert skip_reason(plan(state=State(failures=1, next_auto_at=near))) == "backoff"
+    assert skip_reason(plan(state=State(last_started_at=NOW))) == "min_interval"
+    long = timedelta(days=3)
+    edge = State(last_started_at=NOW + long)  # exactly max(min_interval, 24h) ahead: kept
+    assert skip_reason(plan(state=edge, min_interval=long)) == "min_interval"
+    past_edge = State(last_started_at=NOW + long + timedelta(seconds=1))
+    assert skip_reason(plan(state=past_edge, min_interval=long)) is None
+
+
+def test_a_failed_manual_run_leaves_the_backoff_alone() -> None:
+    state = State(NOW, 2, NOW + timedelta(hours=1), "failed", "timeout", "r")
+    after = triggers.after_failure(state, NOW, timedelta(hours=4), "command_failed", manual=True)
+    assert (after.failures, after.next_auto_at) == (2, state.next_auto_at)
+    assert (after.last_outcome, after.last_reason) == ("failed", "command_failed")
+    auto = triggers.after_failure(state, NOW, timedelta(hours=4), "command_failed", manual=False)
+    assert (auto.failures, auto.next_auto_at) == (3, NOW + timedelta(hours=4))

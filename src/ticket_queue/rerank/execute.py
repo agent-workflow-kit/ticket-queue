@@ -5,7 +5,8 @@ board's ``rerank`` lease (never with ``--dry-run``, which writes nothing, the le
 
 1. read the deterministic pool (``readview.load(rerank=False)``: hidden tickets are not in it, so
    they are in no input, hash, log or count) and select the candidates (``rerank.apply.select``);
-2. prepare the input hash (goals, epics, plugin directory or argv, the effective marker) and let
+2. prepare the input hash (goals, epics, plugin directory or argv; the effective marker for the
+   bundled slot only, since a command is validated with none) and let
    ``rerank.triggers.skip_reason`` decide; a skipped automatic run is logged ``rerank_skipped``;
 3. build and fit the input document (an ``input_invalid`` ends the run before it starts);
 4. count the run as started (its own committed transaction: a crash still counts), run the slot;
@@ -42,7 +43,7 @@ from .. import (
 )
 from ..cli import Context
 from ..exitcodes import TqError
-from ..store import Store
+from ..store import Store, Tx
 from . import apply as rerank_apply
 from . import results, runner, triggers
 from . import sweep as rerank_sweep
@@ -107,11 +108,8 @@ def _prepare(ctx: Context, name: str, keys: list[str]) -> _Prepared:
             marker = plugin_check.effective_marker(rr)
         except plugin_check.LaunchFailed as err:
             raise _Unprepared("launch_failed", str(err)) from err
-    else:  # a command prints no marker, but a marker change still invalidates stored results
-        try:
-            marker = plugin_check.effective_marker(rr)
-        except plugin_check.LaunchFailed:
-            marker = None  # the bundled marker is unreadable: it does not matter to a command
+    # A command is validated with no marker (``runner``), so none is hashed for it: marker stays
+    # None, whatever the bundled marker file or ``rerank.marker`` say.
     try:
         digest = input_hash(
             rr, keys=keys, goals=goals, prioritized_epics=epics, plugin_hash=plugin_hash,
@@ -131,6 +129,35 @@ def _result(board: str, outcome: str, reason: str | None, **more: Any) -> dict[s
 def skipped(board: str, reason: str) -> dict[str, Any]:
     """The ``rerank_result`` of a board whose run was blocked before anything was read."""
     return _result(board, "skipped", reason)
+
+
+def _skip_result(
+    board: str, reason: str, prepared: _Prepared | None, candidates: int, notes: list[str]
+) -> BoardResult:
+    return BoardResult(
+        _result(
+            board,
+            "skipped",
+            reason,
+            input_hash=None if prepared is None else prepared.input_hash,
+            candidates=candidates,
+        ),
+        notes=notes,
+    )
+
+
+def _log_skip(ctx: Context, tx: Tx, log: logs.LogFile, board: str, reason: str) -> None:
+    tx.append_log(
+        log,
+        {
+            "event": "rerank_skipped",
+            "actor": refresh.ACTOR,
+            "actor_source": refresh.ACTOR_SOURCE,
+            "decision_ids": list(ctx.decision_ids),
+            "board": board,
+            "reason": reason,
+        },
+    )
 
 
 def _ms(since: float) -> int:
@@ -225,27 +252,8 @@ def _run(
             assert lease is not None
             with store.write() as tx:
                 lease.assert_held(tx)
-                tx.append_log(
-                    log,
-                    {
-                        "event": "rerank_skipped",
-                        "actor": refresh.ACTOR,
-                        "actor_source": refresh.ACTOR_SOURCE,
-                        "decision_ids": list(ctx.decision_ids),
-                        "board": board,
-                        "reason": reason,
-                    },
-                )
-        return BoardResult(
-            _result(
-                board,
-                "skipped",
-                reason,
-                input_hash=None if prepared is None else prepared.input_hash,
-                candidates=len(chosen),
-            ),
-            notes=notes,
-        )
+                _log_skip(ctx, tx, log, board, reason)
+        return _skip_result(board, reason, prepared, len(chosen), notes)
 
     run_id = secrets.token_hex(16)
     started = time.monotonic()
@@ -286,8 +294,13 @@ def _run(
         assert doc is not None and prepared is not None
         with store.write() as tx:  # the run counts as started, whatever happens next
             lease.assert_held(tx)
-            results.count_start(tx, clock())
-            state = triggers.started(state, clock(), run_id)
+            at = clock()
+            # the limit is checked again here, in the transaction that counts the start: boards
+            # running at once cannot all pass a check made before. A manual run has no limit.
+            if not results.try_start(tx, at, None if manual else plan.daily_limit):
+                _log_skip(ctx, tx, log, board, "daily_limit")
+                return _skip_result(board, "daily_limit", prepared, len(chosen), notes)
+            state = triggers.started(state, at, run_id)
             results.set_state(tx, board, state)
         try:
             outcome = _run_slot(ctx, doc)
@@ -325,7 +338,8 @@ def _run(
         lease.assert_held(tx)
         results.delete_board(tx, board)
         wait = results.backoff(state.failures + 1, plan.min_interval)
-        results.set_state(tx, board, triggers.after_failure(state, done, wait, reason_text))
+        failed_state = triggers.after_failure(state, done, wait, reason_text, manual=manual)
+        results.set_state(tx, board, failed_state)
         fire = outbox.wanted(cfg.hooks, "post-rerank")
         event_id = outbox.new_event_id() if fire else None
         tx.append_log(log, _log_fields(ctx, board, fields, event_id))
