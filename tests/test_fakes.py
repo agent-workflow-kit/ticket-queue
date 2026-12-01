@@ -4,6 +4,7 @@ programs' grammar, exit codes and output shapes."""
 from __future__ import annotations
 
 import json
+import os
 import signal
 import subprocess
 from pathlib import Path
@@ -1244,3 +1245,50 @@ def test_exec_ends_killed_on_a_signal_like_the_real_supervisor(
     assert (
         json.loads(cs("exec", "--session-id", sid, "--json").stdout)["error"]["reason"] == "expired"
     )
+
+
+def test_the_modelled_agent_writes_and_reports_a_frozen_artifact_the_status_shows(
+    fakebin: FakeBins, tmp_path: Path
+) -> None:
+    candidates = tmp_path / "candidates.md"
+    doc = {"run_id": "ab" * 16, "candidates": [{"key": "AB-1"}, {"key": "AB-2"}]}
+    candidates.write_text(
+        '<untrusted source="ticket-queue-input" id="x">\n'
+        + json.dumps(doc, indent=2)
+        + '\n</untrusted id="x">'
+    )
+    fakebin.scenario("claude-session", agent={"order": "reverse", "marker": "m-1"}, cost_usd=0.5)
+    started = json.loads(cs(*START, "--input-file", str(candidates)).stdout)
+    sid = started["csession_id"]
+    done = json.loads(cs("exec", "--session-id", sid, "--run", "1", "--json").stdout)
+    pinned.validate(done, "claude-session/cli/exec.json")
+    status = json.loads(cs("status", sid, "--json").stdout)
+    pinned.validate(status, "claude-session/cli/status.json")
+    artifact = status["run"]["report"]["artifact"]
+    root = os.path.dirname(os.path.dirname(status["csession_dir"]))
+    assert artifact["path"] == f"{root}/private/{sid}/runs/1/artifact/ranking.json"
+    body = Path(artifact["path"]).read_bytes()
+    assert artifact["size"] == len(body) and json.loads(body)["ranking"][0]["key"] == "AB-2"
+    assert status["run"]["cost_usd"] == 0.5 and (os.stat(artifact["path"]).st_mode & 0o777) == 0o600
+
+
+def test_stop_records_the_end_of_a_run_whose_wrapper_was_killed(fakebin: FakeBins) -> None:
+    started = json.loads(cs(*START).stdout)
+    sid = started["csession_id"]
+    fakebin.scenario("claude-session", exec_hold=60)
+    holder = subprocess.Popen(
+        ["claude-session", "exec", "--session-id", sid, "--run", "1", "--json"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        fakebin.wait_ready("claude-session")
+        holder.kill()
+        holder.wait(timeout=30)
+        stopped = json.loads(cs("stop", sid, "--json").stdout)
+        assert stopped["ended"] is True and stopped["outcome"] == "killed"
+        assert json.loads(cs("forget", sid, "--json").stdout)["forgotten"][0]["csession_id"] == sid
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait(timeout=30)

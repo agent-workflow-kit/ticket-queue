@@ -27,17 +27,32 @@ required`` then fails and ``preferred`` warns), ``exec_hold`` (seconds an adopte
 running, so a test can signal it: SIGTERM, SIGHUP and SIGINT end it ``killed`` with
 ``forwarded_term``, ``forwarded_hup`` and ``forwarded_int``, exit 15, as the real supervisor does)
 and ``responses`` (canned replies ``{"match", "exit", "stdout", "stderr", "sleep", "flood_bytes",
-"ignore_term", "times"}``).
+"ignore_term", "fork_holder", "times"}``; ``fork_holder`` leaves a background child that holds the
+inherited stdout and stderr open after the process exits).
+
+``agent`` models the model run that the real tool supervises (test instrumentation, not a claude-session
+behavior): when an adopted ``exec`` ends ``done`` it writes the artifact the skill would write into
+``<state>/private/<session>/runs/1/artifact/<name>`` (mode 0600; the real tool freezes it there) and
+reports it. Keys: ``order`` (``same`` or ``reverse`` of the candidate keys read from the fenced
+``candidates.md`` given at ``start``; default ``same``), ``marker`` (the ``skill_marker`` to echo),
+``run_id`` / ``keys`` (override the echoed values), ``raw`` (write this text instead of a document),
+``name`` (default ``ranking.json``), ``no_artifact`` (report done with no artifact) and
+``report_artifact`` (fields merged over the reported ``{name, path, sha256, size}``, to model a wrong
+digest or path) and ``implicit`` (the report is an implicit done). ``start`` keeps the text of every input file and of the prompt file in
+``sessions.json`` (``input_text``, ``prompt_text``), so a test can inspect what the run was given
+after the run directory is gone.
 """
 
 import argparse
 import base64
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import re
 import signal
+import subprocess
 import sys
 import time
 
@@ -555,15 +570,15 @@ def session_warnings(sc, s):
 def outcome_doc(sc, s):
     report = None
     if s.get("report_status"):
-        report = {"status": s["report_status"], "implicit": False,
+        report = {"status": s["report_status"], "implicit": bool(sc.get("agent", {}).get("implicit")),
                   "summary": sc.get("summary", "done"), "reason": sc.get("reason"),
-                  "artifact": sc.get("artifact"), "reported_at": s["updated_at"]}
+                  "artifact": s.get("artifact") or sc.get("artifact"), "reported_at": s["updated_at"]}
     return {
         "csession_id": s["csession_id"], "run": 1, "forked_from": None, "claude_session_id": None,
         "phase": s.get("phase", "session"), "outcome": s["outcome"], "end_reason": s["end_reason"],
         "exit_code": s["exit_code"], "state": s["state"], "report": report,
         "session_started_at": None if s.get("phase") == "launch" else s["updated_at"],
-        "cost_usd": 0.0, "num_turns": 1, "message": s.get("message"),
+        "cost_usd": sc.get("cost_usd", 0.0), "num_turns": 1, "message": s.get("message"),
         "warnings": session_warnings(sc, s),
     }
 
@@ -574,6 +589,46 @@ def required_env_names(a):
         if name and name not in names:
             names.append(name)
     return names
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read(1 << 20)
+    except OSError:
+        return None
+
+
+def write_artifact(sc, s):
+    """The artifact the modelled skill writes and reports (see ``agent`` in the docstring)."""
+    agent = sc.get("agent")
+    if agent is None or agent.get("no_artifact"):
+        return None
+    name = agent.get("name", "ranking.json")
+    if "raw" in agent:
+        body = agent["raw"]
+    else:
+        text = s.get("input_text", {}).get("candidates.md") or ""
+        head, _, rest = text.partition("\n")
+        doc = json.loads(rest.rpartition("\n</untrusted")[0])
+        keys = [c["key"] for c in doc["candidates"]]
+        if agent.get("order") == "reverse":
+            keys.reverse()
+        keys = agent.get("keys", keys)
+        out = {"schema_version": 1, "run_id": agent.get("run_id", doc["run_id"]),
+               "ranking": [{"key": k, "reason": "because " + k} for k in keys]}
+        if agent.get("marker") is not None:
+            out["skill_marker"] = agent["marker"]
+        body = json.dumps(out)
+    root = os.path.join(HERE, "state", "private", s["csession_id"], "runs", "1", "artifact")
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    path = os.path.join(root, name)
+    data = body.encode("utf-8")
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as fh:
+        fh.write(data)
+    artifact = {"name": name, "path": path, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+    artifact.update(agent.get("report_artifact", {}))
+    return artifact
 
 
 def cmd_start(a, sc, sessions):
@@ -609,7 +664,8 @@ def cmd_start(a, sc, sessions):
         "csession_id": sid, "kind": kind, "mode": a.mode or "interactive", "created_at": now(),
         "updated_at": now(), "expires_at": now(600), "state": "starting", "labels": labels,
         "input_files": [os.path.basename(p) for p in a.input_file or []], "warnings": warnings,
-        "sandbox": sandbox,
+        "sandbox": sandbox, "input_text": {os.path.basename(p): read_text(p) for p in a.input_file or []},
+        "prompt_text": read_text(a.prompt_file) if a.prompt_file else None,
     }
     sessions.append(sess)
     save(SESSIONS, sessions)
@@ -659,8 +715,9 @@ def cmd_exec(a, sc, sessions):
     else:
         name = sc.get("outcome", "done")
         state, end_reason, code, report = OUTCOMES[name]
+    artifact = write_artifact(sc, s) if name == "done" and not got else None
     s = update_session(sid, state=state, end_reason=end_reason, exit_code=code, report_status=report,
-                       outcome=name, wrapper_pid=None)
+                       outcome=name, wrapper_pid=None, artifact=artifact)
     doc = outcome_doc(sc, s)
     if a.outcome_file:
         with open(a.outcome_file, "x", encoding="utf-8") as fh:
@@ -693,7 +750,7 @@ def cmd_status(a, sc, sessions):
         "child_alive": False, "backstop_used": False,
         "report": None, "outcome": s.get("outcome"), "end_reason": s.get("end_reason"),
         "session_end_reason": None, "exit_code": s.get("exit_code"), "result_path": None,
-        "cost_usd": None, "num_turns": None, "is_error": None,
+        "cost_usd": sc.get("cost_usd", 0.0) if final and s.get("phase") != "launch" else None, "num_turns": None, "is_error": None,
     }
     if final and s.get("outcome"):
         run["report"] = outcome_doc(sc, s)["report"]
@@ -756,6 +813,17 @@ def cmd_stop(a, sc, sessions):
     already = not is_live(s)
     canceled = False
     if state == "working":
+        try:  # a wrapper that is gone (killed): the stop records the end, as the real reconcile does
+            os.kill(s.get("wrapper_pid") or 0, 0)
+        except (ProcessLookupError, OverflowError):
+            s = update_session(s["csession_id"], state="killed", outcome="killed", end_reason="wrapper_lost",
+                               exit_code=15, report_status=None, wrapper_pid=None)
+            return {
+                "csession_id": s["csession_id"], "run": 1, "already_final": False, "canceled": False,
+                "dry_run": bool(a.dry_run), "ended": True, "run_exit_code": 15, "signals": [],
+                "state": "killed", "outcome": "killed", "end_reason": "wrapper_lost",
+                "recorded_by_stop": True,
+            }, 0
         raise internal("the fake claude-session does not implement stop of a running exec; signal the exec")
     if state == "starting" and not a.dry_run:  # a pending run: the cancel ends it not-started
         s = update_session(s["csession_id"], state="not-started", outcome="not-started", phase="launch",
@@ -831,6 +899,8 @@ def canned(argv, sc):
 def play(rule):
     if rule.get("ignore_term"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if rule.get("fork_holder"):  # a descendant that keeps the inherited pipes open
+        subprocess.Popen(["sleep", "30"], stdin=subprocess.DEVNULL)
     if rule.get("sleep"):
         time.sleep(rule["sleep"])
     flood = rule.get("flood_bytes", 0)

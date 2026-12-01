@@ -17,8 +17,9 @@ board's ``rerank`` lease (never with ``--dry-run``, which writes nothing, the le
 
 A failure never fails the command that triggered it: the deterministic order simply stays.
 
-TODO(#36): the bundled implementation (claude-session) is not wired; a run with no
-``rerank.command`` ends ``launch_failed`` here (``_run_slot``).
+The slot is the custom ``rerank.command`` (``runner``) or, with none, the bundled claude-session run
+(``bundled``). Each re-rank sweeps the leftovers of crashed runs first, after taking its lease
+(``rerank.sweep``: run directories whose lock is free, and the expired sessions).
 """
 
 from __future__ import annotations
@@ -45,7 +46,7 @@ from ..cli import Context
 from ..exitcodes import TqError
 from ..store import Store, Tx
 from . import apply as rerank_apply
-from . import results, runner, triggers
+from . import bundled, results, runner, triggers
 from . import sweep as rerank_sweep
 from .errors import DocumentError
 from .input_doc import build_input, fit_input, input_hash
@@ -215,6 +216,9 @@ def _run(
         _, tmp_notes = rerank_sweep.sweep_tmp(store.directory)
         notes.extend(tmp_notes)
     now = clock()
+    if lease is not None:
+        _, session_notes = rerank_sweep.sweep_sessions(cfg, store.directory, now)
+        notes.extend(session_notes)
     with store.read() as conn:
         view = readview.load(conn, ctx, now, [board], rerank=False)
         stored = results.latest(conn, board)
@@ -303,7 +307,7 @@ def _run(
             state = triggers.started(state, at, run_id)
             results.set_state(tx, board, state)
         try:
-            outcome = _run_slot(ctx, doc)
+            outcome = _run_slot(ctx, doc, store.directory, prepared, clock(), len(dropped))
         except CommandFailure as err:
             failure = (err.reason, err.log_fields())
             notes.append(f"re-rank of board {board} failed: {err.reason}")
@@ -312,20 +316,25 @@ def _run(
             notes.append(f"re-rank of board {board} failed: {err.reason}")
         else:
             done = clock()
+            sandbox_active = getattr(outcome, "sandbox_active", None)
+            cost_usd = getattr(outcome, "cost_usd", None)
             with store.write() as tx:
                 lease.assert_held(tx)
                 results.save(
                     tx, board, prepared.input_hash, run_id, outcome.output,
                     now=done, ttl=grammars.parse_duration(rr.ttl, "rerank.ttl"),
-                    sandbox_active=None, duration_ms=outcome.duration_ms, cost_usd=None,
+                    sandbox_active=sandbox_active, duration_ms=outcome.duration_ms,
+                    cost_usd=cost_usd,
                 )  # fmt: skip
                 results.set_state(tx, board, triggers.after_success(state, run_id))
-                tx.append_log(log, _log_fields(ctx, board, {**outcome.log_fields()}, None))
+                # the slot got the fitted document, so only this run knows what was dropped
+                fields = {**outcome.log_fields(), "candidates_dropped": len(dropped)}
+                tx.append_log(log, _log_fields(ctx, board, fields, None))
             return BoardResult(
                 _result(
                     board, "ok", None, run_id=run_id,
-                    candidates_dropped=len(outcome.dropped), duration_ms=outcome.duration_ms,
-                    cost_usd=None, sandbox_active=None, **base,
+                    candidates_dropped=len(dropped), duration_ms=outcome.duration_ms,
+                    cost_usd=cost_usd, sandbox_active=sandbox_active, **base,
                 ),
                 notes=notes,
             )  # fmt: skip
@@ -367,13 +376,23 @@ def _failed_fields(reason: str, run_id: str, started: float, dropped: int) -> di
     }
 
 
-def _run_slot(ctx: Context, doc: dict[str, Any]) -> runner.CommandResult:
-    """Run the slot: the custom command, or (TODO(#36)) the bundled implementation."""
+def _run_slot(
+    ctx: Context,
+    doc: dict[str, Any],
+    state: Path,
+    prepared: _Prepared,
+    now: datetime,
+    dropped: int,
+) -> runner.CommandResult:
+    """Run the slot: the custom command, or the bundled claude-session run."""
     rr = ctx.cfg.rerank
     if rr.command is not None:
         return runner.run_command(rr, doc)
-    raise CommandFailure(
-        "launch_failed",
-        "the bundled re-rank implementation is not available yet (issue #36)",
-        run_id=doc["run_id"],
-    )
+    try:
+        plugin_dir = plugin_check.check_launch_dir(rr)
+    except plugin_check.LaunchFailed as err:
+        raise CommandFailure("launch_failed", str(err), run_id=doc["run_id"]) from err
+    return bundled.run(
+        ctx.cfg, doc, state=state, plugin_dir=plugin_dir, marker=prepared.marker, now=now,
+        dropped=dropped,
+    )  # fmt: skip

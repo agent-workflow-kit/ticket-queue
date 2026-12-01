@@ -545,10 +545,11 @@ def _tool_call(
     stdin: str | None,
     timeout: float | None,
     cwd: str | None,
+    max_output: int | None = None,
 ) -> ToolResult:
     # ``run`` is looked up at call time, so tests can replace ``gateway.run``.
     try:
-        done = run(argv, stdin=stdin, timeout=timeout, env=env, cwd=cwd)
+        done = run(argv, stdin=stdin, timeout=timeout, env=env, cwd=cwd, max_output=max_output)
     except GatewayError as exc:
         raise to_tq_error(exc, tool) from exc
     return ToolResult(
@@ -591,6 +592,7 @@ def claude_session(
     stdin: str | None = None,
     timeout: float | None = None,
     cwd: str | None = None,
+    max_output: int | None = None,
 ) -> ToolResult:
     """Run ``claude-session ARGS...`` with its own environment (callers add ``--json``)."""
     return _tool_call(
@@ -600,6 +602,7 @@ def claude_session(
         stdin=stdin,
         timeout=timeout,
         cwd=cwd,
+        max_output=max_output,
     )
 
 
