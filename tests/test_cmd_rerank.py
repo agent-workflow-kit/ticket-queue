@@ -7,6 +7,8 @@ nothing starts claude-session. The state and config directories are the isolated
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -569,7 +571,7 @@ def test_auto_runs_only_when_the_input_hash_changed_and_logs_the_skips(
 ) -> None:
     cfg = config(tmp_path, auto=True, min_interval="1m")
     _fake_refresh(fakebin)
-    clock = Clock(monkeypatch, datetime.now(UTC))
+    clock = Clock(monkeypatch, _local_instant(6))
     code, first = _refresh(capsys, cfg, "--board", "zeta")
     assert [(r["outcome"], r["reason"]) for r in first["rerank"]] == [("ok", None)]
     clock.advance(minutes=5)
@@ -597,7 +599,7 @@ def test_a_changed_marker_or_command_or_goals_makes_the_result_miss(
     """
     cfg = config(tmp_path, auto=True, min_interval="1m", daily_limit=100)
     _fake_refresh(fakebin)
-    clock = Clock(monkeypatch, datetime.now(UTC))
+    clock = Clock(monkeypatch, _local_instant(6))
     assert _refresh(capsys, cfg, "--board", "zeta")[1]["rerank"][0]["outcome"] == "ok"
     original = cfg.read_text()
     changes = {
@@ -680,30 +682,41 @@ def test_a_skill_file_edit_in_a_custom_plugin_dir_changes_the_input_hash(
     assert _hash(capsys, cfg) == after
 
 
+def _local_instant(hour: int, minute: int = 0, day: int = 15) -> datetime:
+    """A fixed instant at a local wall-clock time (the daily limit counts per local day)."""
+    return datetime(2026, 6, day, hour, minute).astimezone(UTC)
+
+
+def _limit_runner(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
+    start: datetime,
+) -> tuple[Clock, Callable[[], tuple[str, str | None]]]:
+    cfg = config(tmp_path, auto=True, min_interval="1h", daily_limit=2)
+    _fake_refresh(fakebin)
+    clock = Clock(monkeypatch, start)
+    goals = iter(["a", "b", "c", "d", "e", "f"])
+
+    def go() -> tuple[str, str | None]:
+        text = cfg.read_text()
+        cfg.write_text(re.sub(r"goals: .*", f"goals: g{next(goals)}", text))
+        _, body = _refresh(capsys, cfg, "--board", "zeta")
+        r = body["rerank"][0]
+        return r["outcome"], r["reason"]
+
+    return clock, go
+
+
 def test_min_interval_and_daily_limit_block_automatic_runs_at_their_boundaries(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     fakebin: FakeBins,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    cfg = config(tmp_path, auto=True, min_interval="1h", daily_limit=2)
-    _fake_refresh(fakebin)
-    start = datetime.now(UTC).replace(microsecond=0)
-    clock = Clock(monkeypatch, start)
-    goals = iter(["a", "b", "c", "d", "e"])
-
-    def change() -> None:
-        text = cfg.read_text()
-        import re
-
-        cfg.write_text(re.sub(r"goals: .*", f"goals: g{next(goals)}", text))
-
-    def go() -> tuple[str, str | None]:
-        change()
-        _, body = _refresh(capsys, cfg, "--board", "zeta")
-        r = body["rerank"][0]
-        return r["outcome"], r["reason"]
-
+    # a fixed mid-day start, so the three-hour window never crosses a local midnight
+    clock, go = _limit_runner(tmp_path, capsys, fakebin, monkeypatch, _local_instant(6))
     assert go() == ("ok", None)
     clock.advance(minutes=59, seconds=59)
     assert go() == ("skipped", "min_interval")
@@ -712,6 +725,27 @@ def test_min_interval_and_daily_limit_block_automatic_runs_at_their_boundaries(
     clock.advance(hours=2)
     assert go() == ("skipped", "daily_limit")  # two runs already started today
     assert [r["reason"] for r in log_of("rerank_skipped")] == ["min_interval", "daily_limit"]
+
+
+def test_the_daily_limit_resets_at_the_local_midnight(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock, go = _limit_runner(tmp_path, capsys, fakebin, monkeypatch, _local_instant(22, 30))
+    assert go() == ("ok", None)
+    clock.advance(hours=1)  # 23:30, the second run of the day
+    assert go() == ("ok", None)
+    clock.advance(minutes=29)  # 23:59
+    assert go() == ("skipped", "min_interval")
+    clock.advance(hours=1, minutes=31)  # 01:30 the next local day: the count starts again
+    assert go() == ("ok", None)
+    clock.advance(hours=1)  # 02:30: the second run of the new day
+    assert go() == ("ok", None)
+    clock.advance(hours=1)  # 03:30: the new day's limit is reached
+    assert go() == ("skipped", "daily_limit")
+    assert rows("SELECT started FROM rerank_runs ORDER BY day") == [(2,), (2,)]
 
 
 def test_a_failed_automatic_run_backs_off_and_doubles_then_a_success_resets(
@@ -723,7 +757,7 @@ def test_a_failed_automatic_run_backs_off_and_doubles_then_a_success_resets(
     cfg = config(tmp_path, BAD_OUTPUTS["command_failed"], auto=True, min_interval="1h",
                  daily_limit=50)  # fmt: skip
     _fake_refresh(fakebin)
-    clock = Clock(monkeypatch, datetime.now(UTC).replace(microsecond=0))
+    clock = Clock(monkeypatch, _local_instant(6))
 
     def go() -> tuple[str, str | None]:
         _, body = _refresh(capsys, cfg, "--board", "zeta")
@@ -775,7 +809,7 @@ def test_a_failed_automatic_run_sets_the_backoff(
 ) -> None:
     cfg = config(tmp_path, BAD_OUTPUTS["command_failed"], auto=True, min_interval="1h")
     _fake_refresh(fakebin)
-    Clock(monkeypatch, datetime.now(UTC).replace(microsecond=0))
+    Clock(monkeypatch, _local_instant(6))
     assert _refresh(capsys, cfg, "--board", "zeta")[1]["rerank"][0]["outcome"] == "failed"
     state = _state()
     assert state["failures"] == 1 and state["next_auto_at"] is not None
@@ -791,7 +825,7 @@ def test_a_failing_run_with_a_huge_backoff_still_completes(
         tmp_path, REVERSE, auto=True, min_interval="2d", ttl="1h", daily_limit=100
     )  # fmt: skip
     _fake_refresh(fakebin)
-    clock = Clock(monkeypatch, datetime.now(UTC).replace(microsecond=0))
+    clock = Clock(monkeypatch, _local_instant(6))
     assert _refresh(capsys, cfg, "--board", "zeta")[1]["rerank"][0]["outcome"] == "ok"
     state = _state()
     state.update(failures=40, next_auto_at=None, last_started_at=None)
@@ -821,10 +855,10 @@ def test_a_limit_reached_between_the_check_and_the_start_skips_the_run(
         min_interval="1m",
     )  # fmt: skip
     _fake_refresh(fakebin)
-    Clock(monkeypatch, datetime.now(UTC).replace(microsecond=0))
+    Clock(monkeypatch, _local_instant(6))
     # another board's run takes the last slot after this run's check read zero
     monkeypatch.setattr(results, "started_today", lambda conn, now: 0)
-    day = results.local_day(datetime.now(UTC))
+    day = results.local_day(_local_instant(6))
     with Store.open():  # creates the state database
         pass
     sql("INSERT INTO rerank_runs(day, started) VALUES (?, 1)", day)
