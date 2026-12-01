@@ -539,6 +539,29 @@ def hold_signals() -> None:
     _held["on"] = True
 
 
+def release_signals() -> None:
+    """Turn the hold off after a claim transaction failed; a signal held meanwhile is raised now.
+
+    Without this a failed transaction would leave the hold on and a later signal (a contended
+    retry's reads) could not interrupt the command.
+    """
+    _held["on"] = False
+    pending = _held["pending"]
+    if pending is not None:
+        _held["pending"] = None
+        _raise_signalled(pending[0], pending[1])
+
+
+def _raise_signalled(code: int, name: str) -> None:
+    """Ignore both signals from now on (the exit path is not interruptible), then raise."""
+    for other in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(other, signal.SIG_IGN)
+        except ValueError:  # pragma: no cover - handlers only run on the main thread
+            pass
+    raise _Signalled(code, name)
+
+
 def _deferred_exit(code: int) -> int:
     """The exit code of a command whose output is written: a signal held meanwhile wins."""
     pending = _held["pending"]
@@ -562,12 +585,7 @@ def _signal_exits() -> Iterator[None]:
                 if _held["pending"] is None:
                     _held["pending"] = (code, name)
                 return
-            for other in (signal.SIGINT, signal.SIGTERM):
-                try:
-                    signal.signal(other, signal.SIG_IGN)
-                except ValueError:  # pragma: no cover - handlers only run on the main thread
-                    pass
-            raise _Signalled(code, name)
+            _raise_signalled(code, name)
 
         return handle
 

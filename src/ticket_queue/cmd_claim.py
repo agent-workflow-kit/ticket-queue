@@ -27,7 +27,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from . import claims, liveread, manual, readview, render, ticketout, ticketstore
-from .cli import Context, Outcome, hold_signals
+from .cli import Context, Outcome, hold_signals, release_signals
 from .exitcodes import TqError
 from .model import load_ticket
 from .store import DEFAULT_BUSY_TIMEOUT_MS, Store, Tx
@@ -181,7 +181,12 @@ def _transaction(
     )  # fmt: skip
     if not ctx.dry_run:
         hold_signals()  # the claim commits with this transaction: print it before a signal exits
-    return {"data": _output(conn, ctx, now, t_site, t_key, eligibility, renewal)}
+    try:
+        return {"data": _output(conn, ctx, now, t_site, t_key, eligibility, renewal)}
+    except BaseException:
+        if not ctx.dry_run:
+            release_signals()  # the transaction rolls back: a later signal may exit at once
+        raise
 
 
 def _refusal(

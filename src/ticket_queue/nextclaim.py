@@ -29,7 +29,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from . import claims, departures, liveread, manual, readview, ticketout, ticketstore
-from .cli import Context, hold_signals
+from .cli import Context, hold_signals, release_signals
 from .exitcodes import TqError
 from .model import load_ticket
 from .rules import RULES
@@ -142,18 +142,23 @@ def _examine(
     )  # fmt: skip
     if not ctx.dry_run:
         hold_signals()  # the claim commits with this transaction: print it before a signal exits
-    view = readview.load(conn, ctx, now, names, extra=[(site, key)])
-    ranked = view.find(site, key)
-    assert ranked is not None
-    claim = ticketout.claim_object(conn, view, ranked, view.of(ranked))
-    assert claim is not None
-    return {
-        "claimed": {
-            "ticket": ticketout.ticket_object(conn, ctx, view, ranked),
-            "claim": claim,
-            "states": ticketout.board_states(conn, ctx, view, names),
+    try:
+        view = readview.load(conn, ctx, now, names, extra=[(site, key)])
+        ranked = view.find(site, key)
+        assert ranked is not None
+        claim = ticketout.claim_object(conn, view, ranked, view.of(ranked))
+        assert claim is not None
+        return {
+            "claimed": {
+                "ticket": ticketout.ticket_object(conn, ctx, view, ranked),
+                "claim": claim,
+                "states": ticketout.board_states(conn, ctx, view, names),
+            }
         }
-    }
+    except BaseException:
+        if not ctx.dry_run:
+            release_signals()  # the transaction rolls back: a later signal may exit at once
+        raise
 
 
 def _attempt(

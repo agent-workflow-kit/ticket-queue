@@ -659,3 +659,112 @@ def test_a_duplicate_of_a_moved_ticket_charges_no_scan_limit_slot(
     body = go(capsys, cfg, "--holder", "h")
     assert body["passed_over"] == [MOVED]
     assert body["ticket"]["key"] == "AB-3"  # AB-1 and AB-2 were one ticket: two slots were enough
+
+
+# --- the signal hold at the real call sites -------------------------------------------------------
+
+_CLAIM_COMMANDS = {
+    "next --claim": ("next", "--claim"),
+    "claim KEY": ("claim", "AB-1"),
+}
+
+
+def signal_in_the_commit_window(monkeypatch: pytest.MonkeyPatch, seen: list[bool]) -> None:
+    """Deliver SIGTERM to this very process at the first read of the claimed ticket's view."""
+    import os
+    import signal
+
+    from ticket_queue import cli, readview
+
+    real = readview.load
+
+    def hooked(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("extra") and not seen:  # the read right after the claim was recorded
+            seen.append(cli._held["on"])
+            os.kill(os.getpid(), signal.SIGTERM)  # our own pid only
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(readview, "load", hooked)
+
+
+@pytest.mark.parametrize("command", sorted(_CLAIM_COMMANDS))
+def test_a_signal_in_the_claim_transaction_prints_then_exits_143(
+    command: str,
+    tmp_path: Path,
+    fakebin: FakeBins,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_ok("AB-1")
+    live(fakebin, good("AB-1"))
+    seen: list[bool] = []
+    signal_in_the_commit_window(monkeypatch, seen)
+    code, out, err_ = run(
+        capsys, config_file(tmp_path), *_CLAIM_COMMANDS[command], "--holder", "h", "--json"
+    )
+    assert seen == [True]  # the hold was on when the signal came
+    assert code == 143 and json.loads(out)["claim"]["key"] == "AB-1"
+    assert err_.endswith("ticket-queue: terminated by SIGTERM\n")
+    assert [r["key"] for r in claim_rows()] == ["AB-1"]  # the claim committed
+
+
+@pytest.mark.parametrize("command", sorted(_CLAIM_COMMANDS))
+def test_a_signal_in_a_dry_run_exits_at_once_without_a_hold(
+    command: str,
+    tmp_path: Path,
+    fakebin: FakeBins,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed_ok("AB-1")
+    live(fakebin, good("AB-1"))
+    seen: list[bool] = []
+    signal_in_the_commit_window(monkeypatch, seen)
+    code, out, _ = run(
+        capsys, config_file(tmp_path), *_CLAIM_COMMANDS[command], "--dry-run", "--holder", "h"
+    )
+    assert seen == [False]  # no hold in a dry run
+    assert code == 143 and out == ""
+
+
+def test_release_signals_after_a_failure_lets_a_later_signal_exit_at_once(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import signal
+
+    from ticket_queue import cli
+
+    def handler(ctx: cli.Context) -> cli.Outcome:
+        cli.hold_signals()
+        cli.release_signals()  # nothing pending: the hold is simply off
+        assert cli._held["on"] is False
+        os.kill(os.getpid(), signal.SIGINT)
+        raise AssertionError("the signal handler did not raise")
+
+    monkeypatch.setitem(cli.HANDLERS, "boards", handler)
+    code = main(["boards"])
+    out, err_ = capsys.readouterr()
+    assert code == 130 and out == ""
+    assert err_ == "ticket-queue: terminated by SIGINT\n"
+
+
+def test_release_signals_does_not_lose_a_signal_held_meanwhile(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import signal
+
+    from ticket_queue import cli
+
+    def handler(ctx: cli.Context) -> cli.Outcome:
+        cli.hold_signals()
+        os.kill(os.getpid(), signal.SIGTERM)  # remembered, not raised
+        cli.release_signals()  # the held signal is raised now
+        raise AssertionError("the held signal was lost")
+
+    monkeypatch.setitem(cli.HANDLERS, "boards", handler)
+    code = main(["boards"])
+    out, err_ = capsys.readouterr()
+    assert code == 143 and out == ""
+    assert err_ == "ticket-queue: terminated by SIGTERM\n"
