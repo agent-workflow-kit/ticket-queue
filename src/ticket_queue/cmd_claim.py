@@ -48,6 +48,11 @@ def _hidden(key: str) -> TqError:
     return _refused("hidden", f"{key} is hidden", key)
 
 
+def _is_stub(fetched: dict[str, Any]) -> bool:
+    incomplete = fetched.get("incomplete")
+    return fetched.get("stub") is True or (isinstance(incomplete, list) and "ticket" in incomplete)
+
+
 def _locate(conn: Any, ctx: Context, site: str | None, key: str) -> tuple[str, str] | None:
     """The one stored ticket the argument names, or None when the store holds none.
 
@@ -93,11 +98,19 @@ def _attempt(ctx: Context, ttl_s: int | None) -> _Taken:
             fetched = None  # a stored ticket the ticket system no longer has: gone
         else:
             manual._check_fetched(fetched, live_site, live_key)
-        now = store.now = _now()  # the read can take minutes: every time below counts from here
+            if found is None and _is_stub(fetched):
+                # a stub verified nothing: no claim on a ticket whose state was never read
+                raise TqError(
+                    "lower_failed",
+                    f"ticketctl could not read {live_key}: nothing is stored for it, so it "
+                    "cannot be claimed",
+                    details={"key": live_key},
+                )
+        store.now = _now()  # the read can take minutes; the transaction takes its own reading
 
         def work(tx: Tx) -> dict[str, Any]:
             return _transaction(
-                tx, ctx, now=now, issued=issued, fetched=fetched, site=live_site, key=live_key,
+                tx, ctx, issued=issued, fetched=fetched, site=live_site, key=live_key,
                 holder=holder, ttl_s=ttl_s,
             )  # fmt: skip
 
@@ -109,7 +122,6 @@ def _transaction(
     tx: Tx,
     ctx: Context,
     *,
-    now: datetime,
     issued: datetime,
     fetched: dict[str, Any] | None,
     site: str,
@@ -119,6 +131,9 @@ def _transaction(
 ) -> dict[str, Any]:
     args = ctx.args
     conn = tx.conn
+    # The write lock can be waited for: every time below counts from the lock being held (the
+    # TTL is never shortened by the wait). ``issued`` stays the time the read was issued.
+    now = tx.store.now = _now()
     if ctx.dry_run:
         manual._sweep(tx, ctx, now)
     if fetched is None:
@@ -133,9 +148,6 @@ def _transaction(
     )
     t_site, t_key = written.site, written.key
     board = claims.owner_board(conn, ctx, t_site, t_key)
-    if not ctx.dry_run:
-        for ended in written.ended_claims:
-            claims.log_release(tx, ctx, ended, board)
     ticket = load_ticket(conn, t_site, t_key)
     assert ticket is not None
     existing = claims.get(conn, t_site, t_key)
@@ -143,34 +155,27 @@ def _transaction(
     eligibility = claims.evaluate_named(
         conn, ctx, ticket, now, claimed=live_existing is not None, board=board
     )
-    if claims.first_hard_failure(eligibility, ("hidden",)) is not None:
-        return {"refusal": _hidden(key)}  # before anything else is decided or described
     renewal = live_existing is not None and live_existing.held_by(holder)
-    if args.renew and not renewal:
-        reason = "claimed" if live_existing is not None else "not_held"
-        message = (
-            f"{t_key} is claimed by another holder"
-            if reason == "claimed"
-            else f"{t_key} is not held by this holder"
-        )
-        return {"refusal": _refused(reason, message, t_key)}
-    failing = claims.first_hard_failure(
-        eligibility, ("gone", "hidden") if renewal else tuple(claims.HARD)
-    )
-    if failing is not None:
-        return {"refusal": _refused(failing, f"{t_key} cannot be claimed: it is {failing}", t_key)}
-
-    if renewal:
-        assert live_existing is not None
-        labels = claims.merge_labels(live_existing.labels, args.label)
-        use_ttl = ttl_s if ttl_s is not None else live_existing.ttl_s
-        previous = live_existing
-    else:
-        labels = claims.merge_labels([], args.label)
-        use_ttl = ttl_s if ttl_s is not None else claims.default_ttl_s(ctx)
-        previous = None
-        if existing is not None and not ctx.dry_run:  # a lapsed claim ends, then a new one starts
-            claims.end_lapsed(tx, ctx, existing, board)
+    refusal = _refusal(eligibility, live_existing, renewal, key, t_key, bool(args.renew))
+    labels: list[str] = []
+    use_ttl = 0
+    previous: claims.ClaimRecord | None = None
+    if refusal is None:  # everything that can raise comes before any log line is written
+        if renewal:
+            assert live_existing is not None
+            labels = claims.merge_labels(live_existing.labels, args.label)
+            use_ttl = ttl_s if ttl_s is not None else live_existing.ttl_s
+            previous = live_existing
+        else:
+            labels = claims.merge_labels([], args.label)
+            use_ttl = ttl_s if ttl_s is not None else claims.default_ttl_s(ctx)
+    if not ctx.dry_run:
+        for ended in written.ended_claims:
+            claims.log_release(tx, ctx, ended, board)
+    if refusal is not None:
+        return {"refusal": refusal}
+    if not renewal and existing is not None and not ctx.dry_run:
+        claims.end_lapsed(tx, ctx, existing, board)  # a lapsed claim ends, then a new one starts
     row = claims.write(
         tx, site=t_site, key=t_key, holder=holder, labels=labels, now=now, ttl_s=use_ttl,
         previous=previous,
@@ -194,6 +199,33 @@ def _transaction(
             },
         )
     return {"data": _output(conn, ctx, now, t_site, t_key, eligibility, renewal)}
+
+
+def _refusal(
+    eligibility: Any,
+    live_existing: claims.ClaimRecord | None,
+    renewal: bool,
+    key: str,
+    t_key: str,
+    renew_only: bool,
+) -> TqError | None:
+    """The refusal of a claim on the fresh ticket, or None (a hidden ticket first of all)."""
+    if claims.first_hard_failure(eligibility, ("hidden",)) is not None:
+        return _hidden(key)  # before anything else is decided or described
+    if renew_only and not renewal:
+        reason = "claimed" if live_existing is not None else "not_held"
+        message = (
+            f"{t_key} is claimed by another holder"
+            if reason == "claimed"
+            else f"{t_key} is not held by this holder"
+        )
+        return _refused(reason, message, t_key)
+    failing = claims.first_hard_failure(
+        eligibility, ("gone", "hidden") if renewal else tuple(claims.HARD)
+    )
+    if failing is not None:
+        return _refused(failing, f"{t_key} cannot be claimed: it is {failing}", t_key)
+    return None
 
 
 def _warnings(ctx: Context, eligibility: Any, key: str, renewal: bool) -> list[dict[str, Any]]:
@@ -233,8 +265,13 @@ def _output(
         warnings.append(
             {"code": "reassigned", "key": key, "message": "the ticket is assigned to someone else"}
         )
+    ticket = ticketout.ticket_object(conn, ctx, view, ranked)
+    # the overridden rules are reported once, at the top level (the named claim's own wording)
+    inner = [w for w in ticket.get("warnings", []) if w.get("code") != "soft_rule_overridden"]
+    if "warnings" in ticket:
+        ticket["warnings"] = inner
     return {
-        "ticket": ticketout.ticket_object(conn, ctx, view, ranked),
+        "ticket": ticket,
         "claim": claim,
         "renewed": renewal,
         "warnings": warnings,

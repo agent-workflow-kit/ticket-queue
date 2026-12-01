@@ -497,7 +497,8 @@ def _check_flags(key: str, flags: dict[str, Any], args: argparse.Namespace) -> N
             if given:
                 raise _usage(f"{opt} needs --claim", "claim_required")
     if key == "claim" or (key == "next" and args.claim):
-        grammars.check_labels(args.label)
+        # an identical pair is a no-op, so the count limit applies to the distinct pairs
+        grammars.check_labels(list(dict.fromkeys(args.label)))
 
 
 def _context(argv: Sequence[str]) -> Context:

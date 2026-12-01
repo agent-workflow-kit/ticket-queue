@@ -752,3 +752,273 @@ def test_goldens(
     code, out, _ = run(capsys, cfg, "claim", "AB-1", "--holder", "other", "--json")
     assert code == 20
     assert_golden("claim-refused.json", out)
+
+
+# --- review round 1 ------------------------------------------------------------------------------
+
+
+def test_expires_at_rounds_a_fractional_now_up(
+    capsys: pytest.CaptureFixture[str],
+    cfg: Path,
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    at = NOW.replace(microsecond=500_000)
+    monkeypatch.setattr(cmd_claim, "_now", lambda: at)
+    seed_ok("AB-1")
+    live(fakebin, good("AB-1"))
+    body = claim(capsys, cfg, "AB-1", "--holder", "h", "--ttl", "1s")
+    assert when(body["claim"]["expires_at"]) >= at + timedelta(seconds=1)
+
+
+def test_a_stub_live_read_of_an_unstored_key_creates_nothing(
+    capsys: pytest.CaptureFixture[str], cfg: Path, fakebin: FakeBins
+) -> None:
+    live(fakebin, good("NEW-1", incomplete=["ticket"], title="STUBTEXT"))
+    code, out, err = run(capsys, cfg, "claim", "NEW-1", "--holder", "h", "--json")
+    body = json.loads(out)
+    assert code == 12 and body["error"]["code"] == "lower_failed"
+    assert "STUBTEXT" not in out + err
+    assert claim_rows() == [] and sql("SELECT count(*) FROM tickets") == [(0,)]
+
+
+def test_a_stub_live_read_of_a_stored_key_claims_on_the_stored_state(
+    capsys: pytest.CaptureFixture[str], cfg: Path, fakebin: FakeBins
+) -> None:
+    seed_ok("AB-1", title="stored title")
+    live(fakebin, good("AB-1", incomplete=["ticket"], title="STUBTEXT"))
+    body = claim(capsys, cfg, "AB-1", "--holder", "h")
+    assert body["ticket"]["title"] == "stored title"
+
+
+def test_identical_label_flags_are_one_pair_and_distinct_ones_still_count(
+    capsys: pytest.CaptureFixture[str], cfg: Path, fakebin: FakeBins
+) -> None:
+    live(fakebin, good("AB-1"), good("AB-2"))
+    body = claim(capsys, cfg, "AB-1", "--holder", "h", *["--label", "a=1"] * 17)
+    assert body["claim"]["labels"] == ["a=1"]
+    distinct = [x for i in range(17) for x in ("--label", f"k{i}=v")]
+    fails(
+        capsys, cfg, "claim", "AB-2", *distinct,
+        code=2, error="invalid_argument", reason="too_many_labels",
+    )  # fmt: skip
+    assert [r["key"] for r in claim_rows()] == ["AB-1"]
+
+
+def test_renew_precedence_live_read_then_holder_then_the_ticket_rules(
+    capsys: pytest.CaptureFixture[str], cfg: Path, fakebin: FakeBins
+) -> None:
+    live(fakebin)
+    fails(capsys, cfg, "claim", "NO-1", "--holder", "h", "--renew", code=10, error="not_found")
+    seed_ok("AB-1")
+    add_claim("AB-1", holder="other")
+    fails(  # a ticket the live read reports gone: gone, whoever holds the claim
+        capsys, cfg, "claim", "AB-1", "--holder", "h", "--renew",
+        code=20, error="refused", reason="gone",
+    )  # fmt: skip
+    live(fakebin, good("AB-1", status={"name": "Done", "category": "done"}))
+    add_skip("AB-1")
+    fails(  # a non-holder renewal on a live claim: claimed, before done or skipped
+        capsys, cfg, "claim", "AB-1", "--holder", "h", "--renew",
+        code=20, error="refused", reason="claimed",
+    )  # fmt: skip
+
+
+def _labelled_cfg(tmp_path: Path) -> Path:
+    return config_file(
+        tmp_path,
+        "ticketctl: {default_site: main}\nhidden: {labels: [secret]}\n"
+        "boards:\n  zeta: {source: {query: q}}\n",
+    )
+
+
+def _three_sites(fakebin: FakeBins) -> None:
+    fakebin.scenario(
+        "ticketctl", sites=["main", "other", "third"], default_site="main",
+        tickets=[good("AB-1"), good("AB-1", site="other"), good("AB-1", site="third")],
+    )  # fmt: skip
+
+
+def test_an_ambiguous_key_with_one_visible_and_one_hidden_candidate_proceeds(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, fakebin: FakeBins
+) -> None:
+    cfg = _labelled_cfg(tmp_path)
+    seed_ok("AB-1")
+    seed("AB-1", board=None, site="other", labels=["secret"])
+    _three_sites(fakebin)
+    body = claim(capsys, cfg, "AB-1", "--holder", "h")
+    assert body["claim"]["ref"] == "main:AB-1"
+    assert [r["site"] for r in claim_rows()] == ["main"]
+
+
+def test_two_visible_and_one_hidden_candidate_list_only_the_visible_two(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, fakebin: FakeBins
+) -> None:
+    cfg = _labelled_cfg(tmp_path)
+    seed_ok("AB-1")
+    seed_ok("AB-1", site="other")
+    seed("AB-1", board=None, site="third", labels=["secret"])
+    _three_sites(fakebin)
+    body = fails(capsys, cfg, "claim", "AB-1", code=21, error="ambiguous_key")
+    assert body["error"]["details"]["candidates"] == [
+        {"site": "main", "key": "AB-1"},
+        {"site": "other", "key": "AB-1"},
+    ]
+    assert fakebin.argvs("ticketctl") == []
+
+
+def test_a_stored_hidden_ticket_is_refused_without_any_ticketctl_call(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, fakebin: FakeBins
+) -> None:
+    cfg = hidden_cfg(tmp_path)
+    seed("SEC-1", board=None, title="TOPSECRET-TITLE")
+    live(fakebin, good("SEC-1"))
+    code, out, err = run(capsys, cfg, "claim", "SEC-1", "--holder", "h", "--json")
+    assert code == 20 and json.loads(out)["error"]["reason"] == "hidden"
+    assert "TOPSECRET" not in out + err
+    assert fakebin.argvs("ticketctl") == [] and claim_rows() == []
+
+
+def test_a_live_read_that_newly_hides_a_stored_ticket_leaves_a_tombstone(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, fakebin: FakeBins
+) -> None:
+    cfg = _labelled_cfg(tmp_path)
+    seed_ok("AB-1")
+    live(fakebin, good("AB-1", labels=["secret"], title="TOPSECRET-TITLE"))
+    code, out, err = run(capsys, cfg, "claim", "AB-1", "--holder", "h", "--json")
+    assert code == 20 and json.loads(out)["error"]["reason"] == "hidden"
+    assert "TOPSECRET" not in out + err
+    assert claim_rows() == []
+    stored = sql("SELECT ticket_json FROM tickets WHERE key = 'AB-1'")[0][0]
+    assert "TOPSECRET" not in stored and "title" not in json.loads(stored)
+
+
+@pytest.mark.parametrize("why", ["done", "claimed"])
+def test_a_refusal_commits_the_fresh_read_and_a_dry_run_rolls_it_back(
+    capsys: pytest.CaptureFixture[str], cfg: Path, fakebin: FakeBins, why: str
+) -> None:
+    seed_ok("AB-1", title="stored title")
+    extra: dict[str, Any] = (
+        {"status": {"name": "Done", "category": "done"}} if why == "done" else {}
+    )
+    if why == "claimed":
+        add_claim("AB-1", holder="other")
+    live(fakebin, good("AB-1", title="dry title", **extra))
+    fails(
+        capsys, cfg, "claim", "AB-1", "--holder", "h", "--dry-run",
+        code=20, error="refused", reason=why,
+    )  # fmt: skip
+    assert "stored title" in sql("SELECT ticket_json FROM tickets")[0][0]
+    live(fakebin, good("AB-1", title="fresh title", **extra))
+    fails(capsys, cfg, "claim", "AB-1", "--holder", "h", code=20, error="refused", reason=why)
+    assert "fresh title" in sql("SELECT ticket_json FROM tickets")[0][0]
+    assert [r["holder"] for r in claim_rows()] == (["other"] if why == "claimed" else [])
+
+
+def test_a_key_merge_claim_logs_a_merged_release_naming_the_merged_away_key(
+    capsys: pytest.CaptureFixture[str], cfg: Path, fakebin: FakeBins
+) -> None:
+    seed_ok("OLD-1")
+    seed_ok("NEW-1")
+    add_claim("OLD-1", holder="old")
+    add_claim("NEW-1", holder="h")
+    live(fakebin, good("NEW-1"), aliases={"OLD-1": "NEW-1"})
+    body = claim(capsys, cfg, "OLD-1", "--holder", "h")
+    assert body["claim"]["key"] == "NEW-1" and body["renewed"] is True
+    merged = [r for r in events("release") if r["reason"] == "merged"]
+    assert [r["key"] for r in merged] == ["OLD-1"]
+    assert merged[0]["actor"] == "auto:ticket-queue" and merged[0]["holder"] == "old"
+
+
+def test_too_many_labels_on_a_key_merge_renewal_logs_no_release(
+    capsys: pytest.CaptureFixture[str], cfg: Path, fakebin: FakeBins
+) -> None:
+    seed_ok("OLD-1")
+    seed_ok("NEW-1")
+    add_claim("OLD-1", holder="h")
+    add_claim("NEW-1", holder="h", labels=[f"k{i}=v" for i in range(10)])
+    live(fakebin, good("NEW-1"), aliases={"OLD-1": "NEW-1"})
+    more = [x for i in range(10, 17) for x in ("--label", f"k{i}=v")]
+    fails(
+        capsys, cfg, "claim", "OLD-1", "--holder", "h", *more,
+        code=2, error="invalid_argument", reason="too_many_labels",
+    )  # fmt: skip
+    assert events("release") == []
+    assert sorted(r["key"] for r in claim_rows()) == ["NEW-1", "OLD-1"]
+
+
+def test_an_unreadable_stored_label_list_refuses_a_renewal(
+    capsys: pytest.CaptureFixture[str], cfg: Path, fakebin: FakeBins
+) -> None:
+    seed_ok("AB-1")
+    add_claim("AB-1", holder="h", labels=["a=1"])
+    sql("UPDATE claims SET labels_json = 'not json'")
+    live(fakebin, good("AB-1"))
+    fails(
+        capsys,
+        cfg,
+        "claim",
+        "AB-1",
+        "--holder",
+        "h",
+        "--label",
+        "b=2",
+        code=12,
+        error="unavailable",
+    )
+    assert sql("SELECT labels_json FROM claims") == [("not json",)]
+
+
+def test_a_pinned_ticket_reports_each_overridden_rule_once(
+    capsys: pytest.CaptureFixture[str], cfg: Path, fakebin: FakeBins
+) -> None:
+    seed_ok("AB-1")
+    add_pin("AB-1", 1)
+    live(fakebin, good("AB-1", estimate=None))
+    body = claim(capsys, cfg, "AB-1", "--holder", "h")
+    top = [w for w in body["warnings"] if w["code"] == "soft_rule_overridden"]
+    inner = [w for w in body["ticket"].get("warnings", []) if w["code"] == "soft_rule_overridden"]
+    assert [w["rule"] for w in top] == ["pointed"]
+    assert inner == []
+
+
+def test_a_lock_taken_after_the_live_read_does_not_eat_the_ttl(
+    capsys: pytest.CaptureFixture[str],
+    cfg: Path,
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The write lock is taken after the read; the claim's clock starts inside the transaction."""
+    import threading
+    import time
+
+    seed_ok("AB-1")
+    live(fakebin, good("AB-1"))
+    real = liveread.get_ticket
+    released: list[datetime] = []
+    threads: list[threading.Thread] = []
+
+    def writer(held: threading.Event) -> None:
+        with store.Store.open() as s, s.write():
+            held.set()
+            time.sleep(1.5)
+            released.append(datetime.now(UTC))
+
+    def lock_after_read(cfg_: Any, site: str, key: str) -> dict[str, Any]:
+        got = real(cfg_, site, key)
+        held = threading.Event()
+        t = threading.Thread(target=writer, args=(held,))
+        t.start()
+        threads.append(t)
+        assert held.wait(10)
+        return got
+
+    monkeypatch.setattr(liveread, "get_ticket", lock_after_read)
+    try:
+        body = claim(capsys, cfg, "AB-1", "--holder", "h", "--ttl", "1h")
+    finally:
+        for t in threads:
+            t.join()
+    floor = released[0].replace(microsecond=0)
+    assert when(body["claim"]["expires_at"]) >= floor + timedelta(hours=1)
+    assert when(claim_rows()[0]["renewed_at"]) >= floor

@@ -116,8 +116,10 @@ def test_too_many_labels(
     capsys.readouterr()
     body = _error([*argv, *ok, "--label", "k16=v"], capsys)
     assert body["reason"] == "too_many_labels"
-    big = [x for _ in range(9) for x in ("--label", "k=" + "v" * 254)]
+    big = [x for i in range(9) for x in ("--label", f"k{i}=" + "v" * 253)]
     assert _error([*argv, *big], capsys)["reason"] == "too_many_labels"
+    same = ["--label", "k=v"] * 17  # an identical pair is a no-op: the limits count distinct pairs
+    assert main([*argv, *same]) == 0
 
 
 def test_claims_filter_labels_are_only_grammar_checked(monkeypatch: pytest.MonkeyPatch) -> None:

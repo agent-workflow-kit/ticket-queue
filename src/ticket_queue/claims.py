@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from . import accounts, grammars, logs, ticketstore
+from . import accounts, grammars, logs, manual, ticketstore
 from .cli import Context
 from .exitcodes import TqError
 from .hiddenrules import HiddenRules
@@ -61,9 +61,16 @@ def get(conn: sqlite3.Connection, site: str, key: str) -> ClaimRecord | None:
     if row is None:
         return None
     try:
-        labels = tuple(x for x in json.loads(row[2]) if isinstance(x, str))
+        decoded = json.loads(row[2])
     except (TypeError, ValueError):
-        labels = ()
+        decoded = None
+    if not isinstance(decoded, list) or not all(isinstance(x, str) for x in decoded):
+        # never rewrite a claim without the pairs it had: refuse until the store is repaired
+        raise TqError(
+            "unavailable",
+            f"the labels stored for the claim on {key} cannot be read; the store may be damaged",
+        )
+    labels = tuple(decoded)
     return ClaimRecord(site, key, row[0], row[1], labels, row[3], row[4], row[5], int(row[6]))
 
 
@@ -239,7 +246,7 @@ def write(
     the claim's ``claimed_key`` to the key this transaction resolved.
     """
     stamp = format_ts(now)
-    expires = format_ts(now + timedelta(seconds=ttl_s))
+    expires = format_ts(manual._ceil(now + timedelta(seconds=ttl_s)))  # whole seconds, rounded up
     claimed_at = previous.claimed_at if previous is not None else stamp
     tx.conn.execute(
         "INSERT INTO claims(site, key, claimed_key, holder, labels_json, claimed_at, renewed_at, "
