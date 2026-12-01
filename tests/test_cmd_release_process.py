@@ -1,0 +1,173 @@
+"""Real processes releasing (issue #26): races, exactly-once counting, a SIGINT."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from ticket_queue import statedir
+from ticket_queue.exitcodes import TqError
+from ticket_queue.store import Store
+
+from .claimhelpers import FakeBins, good, live
+from .readhelpers import seed_ok
+from .releasehelpers import (
+    claim_keys,
+    config_file,
+    dump,
+    events,
+    failures,
+    hold,
+    seed,
+    set_failures,
+    skip_rows,
+)
+from .test_cmd_claim_process import finish, start
+
+
+def release_args(cfg: Path, *extra: str) -> list[str]:
+    return ["--config", str(cfg), "release", "AB-1", "--holder", "h", "--json", *extra]
+
+
+def test_concurrent_failed_releases_count_exactly_once(tmp_path: Path) -> None:
+    cfg = config_file(tmp_path)
+    seed("AB-1")
+    hold("AB-1")
+    results = finish([start(release_args(cfg, "--failed")) for _ in range(4)])
+    assert [c for c, _, _ in results] == [0, 0, 0, 0], results
+    bodies = [json.loads(o) for _, o, _ in results]
+    assert sorted(b["unchanged"] for b in bodies) == [False, True, True, True]
+    assert failures() == 1 and claim_keys() == []
+    assert len(events("release")) == 1
+
+
+def test_concurrent_failed_releases_at_the_threshold_make_one_auto_skip(tmp_path: Path) -> None:
+    cfg = config_file(tmp_path)
+    seed("AB-1")
+    hold("AB-1")
+    set_failures(2)
+    results = finish([start(release_args(cfg, "--failed")) for _ in range(4)])
+    assert [c for c, _, _ in results] == [0, 0, 0, 0], results
+    assert failures() == 3
+    assert [r[2] for r in skip_rows()] == ["auto"]
+    assert len(events("auto_skip")) == 1 and len(events("release")) == 1
+
+
+def test_a_holder_and_a_non_holder_racing_end_with_the_claim_released(tmp_path: Path) -> None:
+    cfg = config_file(tmp_path)
+    seed("AB-1")
+    hold("AB-1")
+    mine = start(release_args(cfg))
+    other = start(["--config", str(cfg), "release", "AB-1", "--holder", "x", "--json", "--failed"])
+    (mine_r, other_r) = finish([mine, other])
+    assert mine_r[0] == 0 and json.loads(mine_r[1])["released"] is True
+    assert other_r[0] in (0, 20)  # unchanged if it ran after the release, refused if before
+    if other_r[0] == 0:
+        assert json.loads(other_r[1])["unchanged"] is True
+    assert claim_keys() == [] and failures() == 0 and skip_rows() == []
+
+
+def test_a_release_racing_a_slow_renewal_leaves_one_consistent_state(
+    tmp_path: Path, fakebin: FakeBins
+) -> None:
+    # The renewal reads live for a second and the release does not, so the release commits first
+    # in practice (the renewed-first branch below is kept as a guard; forcing it would need a
+    # production hook, which is deliberately absent).
+    cfg = config_file(tmp_path)
+    seed_ok("AB-1")
+    hold("AB-1")
+    slow = {
+        "match": ["get"],
+        "sleep": 1,
+        "stdout": {"tickets": [good("AB-1")], "errors": []},
+        "unchecked": True,
+    }
+    live(fakebin, good("AB-1"), responses=[{**slow, "times": 2}])
+    renew = start(["--config", str(cfg), "claim", "AB-1", "--holder", "h", "--json"])
+    time.sleep(0.2)
+    rel = start(release_args(cfg))
+    ((rc, ro, _), (lc, lo, _)) = finish([renew, rel])
+    assert (rc, lc) == (0, 0)
+    renewed = json.loads(ro)["renewed"]
+    released = json.loads(lo)
+    if renewed:  # the renewal committed first: the release then ended it
+        assert released["released"] is True and claim_keys() == []
+    else:  # the release came first: the claim is a new one
+        assert released["released"] is True and claim_keys() == [("main", "AB-1")]
+        assert len(events("release")) == 1
+    assert failures() == 0
+
+
+def log_lock_held() -> int:
+    """An exclusive flock on ``log.lock`` held by the test (close the returned fd to release it)."""
+    fd = os.open(statedir.state_directory() / "log.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def wait_in_transaction(proc: subprocess.Popen[str]) -> None:
+    """Poll until ``proc`` holds the store's write lock (it is then past its reads)."""
+    probe = Store.open(busy_timeout_ms=50)
+    try:
+        for _ in range(160):  # at most about 8 seconds, inside the log lock's 10 second wait
+            assert proc.poll() is None, "the release ended before it reached the log append"
+            try:
+                with probe.write():
+                    pass
+            except TqError:
+                time.sleep(0.5)  # in the transaction; let it reach the blocked log append
+                return
+            time.sleep(0.05)
+    finally:
+        probe.close()
+    raise AssertionError("the release never took the write lock")
+
+
+@pytest.mark.parametrize(
+    ("sig", "code"), [(signal.SIGINT, 130), (signal.SIGTERM, 143)], ids=["sigint", "sigterm"]
+)
+@pytest.mark.parametrize("phase", ["store-lock", "log-lock"])
+def test_a_signal_before_the_commit_leaves_no_partial_change_and_no_orphan_record(
+    tmp_path: Path, phase: str, sig: signal.Signals, code: int
+) -> None:
+    cfg = config_file(tmp_path)
+    seed("AB-1")
+    hold("AB-1")
+    set_failures(2)  # the third failure: a claim delete, a counter, a skip and two records
+    before = dump()
+    holder = Store.open()
+    log_fd = None
+    proc = None
+    try:
+        if phase == "store-lock":
+            with holder.write():
+                proc = start(release_args(cfg, "--failed"))
+                time.sleep(2.0)
+                assert proc.poll() is None  # waiting for the write lock
+                proc.send_signal(sig)
+                got = proc.wait(timeout=60)
+        else:
+            log_fd = log_lock_held()
+            proc = start(release_args(cfg, "--failed"))
+            wait_in_transaction(proc)  # every write is done; the log append is blocked
+            proc.send_signal(sig)
+            got = proc.wait(timeout=60)
+    finally:
+        holder.close()
+        if log_fd is not None:
+            os.close(log_fd)
+        if proc is not None:
+            finish([proc])
+    assert got == code
+    assert dump() == before  # the claim, counter and skip are as they were
+    # The log appends are the last step before the commit, so no record exists for the change. (An
+    # interrupt between the two appends could leave a release record without its auto_skip; the
+    # blocked append here is the first.)
+    assert events("release", "auto_skip") == []

@@ -34,6 +34,7 @@
       "type": "boolean"
     },
     "consecutive_failures": {
+      "description": "The ticket's stored failure count after the release; when unchanged, the stored count, untouched (0 for a hidden, unknown or ambiguous ticket).",
       "type": "integer",
       "minimum": 0
     },
