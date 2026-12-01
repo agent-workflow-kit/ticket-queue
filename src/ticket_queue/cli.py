@@ -803,6 +803,7 @@ def _deliver_after_output(close_output: bool) -> None:
     ctx, _delivery["ctx"] = _delivery["ctx"], None
     if ctx is None or not _wants_delivery(ctx) or _held["pending"] is not None:
         return
+    _held["on"] = False  # the result is printed: a signal now stops the hook and frees its lease
     from . import outbox  # not needed by a read command
 
     try:

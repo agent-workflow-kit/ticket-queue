@@ -103,7 +103,7 @@ def test_payload_values_that_break_their_pattern_are_dropped() -> None:
     assert payload["requested_keys"] == ["AB-1", "CD-2"]
 
 
-@pytest.mark.parametrize("bad", ["", "a b", "x" * 129, "line\nbreak"])
+@pytest.mark.parametrize("bad", ["", "a b", "x" * 194, "line\nbreak"])
 def test_a_bad_object_id_refuses_the_event(bad: str) -> None:
     with pytest.raises(ValueError):
         outbox.build_payload(
@@ -370,3 +370,117 @@ def test_a_busy_store_is_a_failed_attempt_never_an_error(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(Store, "open", busy)
     assert outbox.deliver(cfg).stopped == "store"
+
+
+# --- round 1 review fixes ------------------------------------------------------------------------
+
+
+def enqueue_release(cfg: object, key: str = "AB-2") -> str:
+    event_id = outbox.new_event_id()
+    with Store.open() as store, store.write() as tx:
+        outbox.enqueue_ticket(
+            tx, cfg.hooks, "post-release", event_id, site="main", key=key, board="zeta",  # type: ignore[attr-defined]
+            holder="h", labels=[], requested_keys=[],
+            extra={"failed": False, "reason": "released", "forced": False, "actor": "human:me",
+                   "claimed_at": "2026-12-01T09:00:00Z", "consecutive_failures": 0},
+        )  # fmt: skip
+    return event_id
+
+
+def test_a_failing_entry_with_many_due_rows_does_not_starve_another_entry(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    cfg = hooks_cfg(post_claim=[{"cmd": "exit 1"}], post_release=[{"cmd": save_cmd(out)}])
+    enqueue_claim(cfg, n=105)
+    healthy = enqueue_release(cfg)
+    report = outbox.deliver(cfg)
+    assert report.delivered == 1
+    assert [p["event_id"] for p in payloads(out)] == [healthy]
+
+
+def test_the_busy_timeout_of_each_transaction_is_bounded_by_the_budget(tmp_path: Path) -> None:
+    import sqlite3
+    import threading
+
+    from ticket_queue import statedir
+
+    started = tmp_path / "started"
+    cfg = hooks_cfg(post_claim=[{"cmd": f"echo x > {started}; sleep 1.5"}])
+    enqueue_claim(cfg)
+    release = threading.Event()
+    holding = threading.Event()
+
+    def hold_the_lock() -> None:
+        end = time.monotonic() + 60
+        while not (started.exists() and started.stat().st_size) and time.monotonic() < end:
+            time.sleep(0.01)
+        db = sqlite3.connect(statedir.state_directory() / "state.db", isolation_level=None)
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            holding.set()
+            release.wait(60)
+            db.execute("ROLLBACK")
+        finally:
+            db.close()
+
+    thread = threading.Thread(target=hold_the_lock)
+    thread.start()
+    begin = time.monotonic()
+    try:
+        report = outbox.deliver(cfg, budget_s=3.0)
+        elapsed = time.monotonic() - begin
+    finally:
+        release.set()
+        thread.join(timeout=60)
+    assert holding.is_set() and report.attempted == 1
+    assert elapsed < 3.0 + 0.7  # the second transaction waited at most what was left
+
+
+def test_an_interrupt_while_recording_releases_the_lease(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = hooks_cfg(post_claim=[{"cmd": "true"}])
+    enqueue_claim(cfg)
+
+    def interrupted(*a: object, **k: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(outbox, "_record", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        outbox.deliver(cfg)
+    (row,) = rows()
+    assert row["delivered_at"] is None and row["lease_until"] is None and row["attempts"] == 1
+
+
+def test_a_corrupt_payload_is_a_failed_attempt_with_a_backoff_and_a_record() -> None:
+    cfg = hooks_cfg(post_claim=[{"cmd": "true"}])
+    enqueue_claim(cfg)
+    update("UPDATE events SET payload_json = 'not json'")
+    report = outbox.deliver(cfg)
+    assert (report.attempted, report.failed) == (1, 1)
+    (row,) = rows()
+    assert (
+        row["attempts"] == 1 and row["next_attempt_at"] is not None and row["lease_until"] is None
+    )
+    (rec,) = records()
+    assert rec["final"] is False and rec["attempts"] == 1
+    assert (
+        outbox.deliver(cfg).attempted == 0
+    )  # backed off, not retried at the front of every command
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_a_stale_deliverers_record_changes_nothing(ok: bool) -> None:
+    from datetime import UTC, datetime
+
+    cfg = hooks_cfg(post_claim=[{"cmd": "true"}])
+    enqueue_claim(cfg)
+    with Store.open(now=datetime.now(UTC)) as store:
+        pending: list[outbox._Claimed] = []
+        claim = outbox._claim_next(store, cfg, set(), lambda: 5.0, outbox.Report(), pending)
+        assert claim is not None and claim.attempts == 1
+        # the lease expired and another process took the row: attempts 2, a live lease
+        update("UPDATE events SET attempts = 2, lease_until = '2999-01-01T00:00:00Z'")
+        outbox._record(store, cfg, claim, ok, {"exit": 1, "timed_out": False})
+        outbox._release_lease(store, claim)
+    (row,) = rows()
+    assert row["delivered_at"] is None and row["next_attempt_at"] is None
+    assert row["lease_until"] == "2999-01-01T00:00:00Z" and records() == []

@@ -12,9 +12,11 @@ from pathlib import Path
 
 from ticket_queue import config as config_module
 
+from .claimhelpers import FakeBins, good, live
 from .cmdhelpers import write_config
 from .helpers import clean_env
 from .outboxhelpers import alive, enqueue_claim, kill_recorded, rows
+from .readhelpers import seed_ok
 
 DEADLINE_S = 60
 
@@ -164,3 +166,40 @@ def test_the_output_is_closed_before_the_hooks_run(tmp_path: Path) -> None:
     assert still_running and "AB-1" in out and err == ""
     assert proc.returncode == 0
     assert [r["delivered_at"] is not None for r in rows()] == [True]
+
+
+def test_a_sigint_during_a_claims_delivery_kills_the_hook_and_frees_the_lease(
+    tmp_path: Path, fakebin: FakeBins
+) -> None:
+    pidfile = tmp_path / "hookpid"
+    cmd = f"sleep 60 & echo $! > {pidfile}; echo up >> {tmp_path}/up; wait"
+    cfg_path = write_config(
+        tmp_path,
+        "ticketctl: {default_site: main}\nboards:\n  zeta: {source: {query: q}}\n"
+        + "hooks: "
+        + json.dumps({"post-claim": [{"cmd": cmd}]})
+        + "\n",
+    )
+    seed_ok("AB-1")
+    live(fakebin, good("AB-1"))
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "ticket_queue", "--config", str(cfg_path), "claim", "AB-1",
+         "--holder", "h"],
+        env=home_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    try:
+        wait_for(tmp_path / "up")
+        os.kill(proc.pid, signal.SIGINT)  # exactly the process this test started
+        proc.communicate(timeout=DEADLINE_S)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+        kill_recorded(pidfile)
+    assert proc.returncode == 130
+    assert not alive(int(pidfile.read_text()))
+    (row,) = rows()
+    # released at once, not recorded as a failed attempt after the budget ran out
+    assert row["delivered_at"] is None and row["lease_until"] is None
+    assert row["attempts"] == 1 and row["next_attempt_at"] is None

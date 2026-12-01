@@ -525,6 +525,12 @@ class Store:
         finally:
             self._active = False
 
+    def set_busy_timeout(self, ms: int) -> None:
+        """How long the next transactions wait for a lock another connection holds."""
+        if self._conn is None:
+            raise RuntimeError("the store is closed")
+        self._conn.execute(f"PRAGMA busy_timeout = {int(ms)}")
+
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:
         """One read transaction: every query inside sees one snapshot."""

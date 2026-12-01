@@ -113,9 +113,16 @@ def _account(conn: sqlite3.Connection, site: str) -> str | None:
 
 def _changed_claims(
     store_conn: sqlite3.Connection, cfg: Config, now: datetime
-) -> list[dict[str, Any]]:
+) -> tuple[list[tuple[str, str, str]], list[tuple[tuple[str, str, str], dict[str, Any]]]]:
+    """The claims whose state moved: ``(silent, reportable)``.
+
+    Both lists carry ``(site, key, new state)``; ``reportable`` also carries the payload entry.
+    Nothing is written here: the caller advances ``last_state`` for the claims it reports (and
+    for the silent ones, a first observation or an entry no payload can carry).
+    """
     hidden = _hidden_rules(cfg)
-    changed: list[dict[str, Any]] = []
+    silent: list[tuple[str, str, str]] = []
+    reportable: list[tuple[tuple[str, str, str], dict[str, Any]]] = []
     rows = store_conn.execute(
         "SELECT site, key, claimed_key, holder, labels_json, claimed_at, renewed_at, expires_at, "
         "ttl_s, last_state FROM claims ORDER BY site, key"
@@ -135,29 +142,50 @@ def _changed_claims(
         state = ticketout.claim_state(store_conn, ticket, claim, _account(store_conn, site))
         if state == last:
             continue
-        store_conn.execute(
-            "UPDATE claims SET last_state = ? WHERE site = ? AND key = ?", (state, site, key)
-        )
-        if last in _STATES:
-            changed.append(
+        ident = (site, key, state)
+        safe_key = outbox._text(key, outbox._KEY)
+        safe_site = outbox._text(site, outbox._SITE)
+        if last not in _STATES or safe_key is None or safe_site is None:
+            silent.append(ident)
+            continue
+        requested = [
+            r[0]
+            for r in store_conn.execute(
+                "SELECT alias_key FROM aliases WHERE site = ? AND key = ?", (site, key)
+            )
+        ]
+        reportable.append(
+            (
+                ident,
                 {
-                    "key": outbox._text(key, outbox._KEY),
-                    "site": outbox._text(site, outbox._SITE),
+                    "key": safe_key,
+                    "site": safe_site,
                     "holder": outbox._text(holder, outbox._HOLDER),
                     "labels": outbox._safe_labels(labels),
-                    "requested_keys": outbox._safe_keys(
-                        [r[0] for r in store_conn.execute(
-                            "SELECT alias_key FROM aliases WHERE site = ? AND key = ?",
-                            (site, key),
-                        )]
-                    ),
+                    "requested_keys": outbox._safe_keys(requested),
                     "ticket_state": state,
                     "previous_state": last,
-                }
-            )  # fmt: skip
-    return [c for c in changed if c["key"] is not None and c["site"] is not None][
-        :MAX_CHANGED_CLAIMS
-    ]
+                },
+            )
+        )
+    return silent, reportable[:MAX_CHANGED_CLAIMS]
+
+
+def _fit(board: str, entries: list[dict[str, Any]], claims: list[dict[str, Any]]) -> int:
+    """How many of ``claims`` (a prefix) fit the payload cap together with ``entries``."""
+
+    def fits(n: int) -> bool:
+        extra = {"boards": entries, "changed_claims": claims[:n]}
+        return outbox.board_payload_len("post-refresh", board, extra) <= outbox.MAX_PAYLOAD_BYTES
+
+    low, high = 0, len(claims)
+    while low < high:  # the size grows with n: the largest n that fits
+        mid = (low + high + 1) // 2
+        if fits(mid):
+            low = mid
+        else:
+            high = mid - 1
+    return low
 
 
 def _hidden_rules(cfg: Config) -> Any:
@@ -203,16 +231,31 @@ def notify(
                     "retry_after": hold,
                 }
             )  # fmt: skip
-        claims_changed = _changed_claims(tx.conn, cfg, now)
-        notice.changed_claims = len(claims_changed)
-        if (entries or claims_changed) and outbox.wanted(cfg.hooks, "post-refresh"):
-            first = entries[0]["board"] if entries else _first_board(ran, cfg)
-            if first is not None:
+        silent, reportable = _changed_claims(tx.conn, cfg, now)
+        advance = list(silent)
+        wanted = outbox.wanted(cfg.hooks, "post-refresh")
+        first = entries[0]["board"] if entries else _first_board(ran, cfg)
+        if not wanted or first is None:  # nobody can receive a report: every change is seen
+            advance += [ident for ident, _ in reportable]
+        else:
+            claims = [entry for _, entry in reportable]
+            fitting = _fit(first, entries, claims)
+            advance += [ident for ident, _ in reportable[:fitting]]
+            notice.changed_claims = fitting
+            if entries or fitting:
                 notice.event_id = outbox.new_event_id()
-                outbox.enqueue_board(
-                    tx, cfg.hooks, "post-refresh", notice.event_id, board=first,
-                    extra={"boards": entries, "changed_claims": claims_changed},
-                )  # fmt: skip
+                try:
+                    if not outbox.enqueue_board(
+                        tx, cfg.hooks, "post-refresh", notice.event_id, board=first,
+                        extra={"boards": entries, "changed_claims": claims[:fitting]},
+                    ):  # fmt: skip
+                        notice.event_id = None
+                except ValueError:  # the boards committed: a notice that cannot be built is lost
+                    notice.event_id = None
+        for site, key, state in advance:
+            tx.conn.execute(
+                "UPDATE claims SET last_state = ? WHERE site = ? AND key = ?", (state, site, key)
+            )
     return notice
 
 

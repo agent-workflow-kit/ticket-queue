@@ -344,3 +344,93 @@ def test_a_claimed_tickets_state_change_fires_in_either_direction(
     seed_pool(fakebin)
     refresh(capsys, cfg, "--full")
     assert [c["ticket_state"] for c in payloads(out)[-1]["changed_claims"]] == ["ok"]
+
+
+def test_a_flood_of_max_size_claim_changes_fits_the_cap_and_is_reported_in_pages(
+    tmp_path: Path, out: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ticket_queue import outbox
+
+    from .fakes import ticket as fake_ticket
+
+    cfg = refresh_cfg(tmp_path, out)
+    keys = [f"APP-{n}" for n in range(1, 121)]
+    account = {"account_id": "acct-me", "display_name": "Me"}
+    fakebin.scenario("ticketctl", tickets=[fake_ticket(k) for k in keys], account=account)
+    refresh(capsys, cfg)
+    labels = [f"k{i}={'v' * 250}" for i in range(6)]
+    for n, key in enumerate(keys):
+        add_claim(key, holder=f"{n:03d}" + "h" * 253, labels=labels)
+    assert refresh(capsys, cfg)[0] == 0  # first look records every state
+    assert rows() == []
+    done = {"name": "Done", "category": "done"}
+    fakebin.scenario(
+        "ticketctl", tickets=[fake_ticket(k, status=done) for k in keys], account=account
+    )
+    assert refresh(capsys, cfg, "--full")[0] == 0  # must not fail on the payload size
+    (first,) = rows()
+    assert len(first["payload_json"]) <= outbox.MAX_PAYLOAD_BYTES
+    reported = len(json.loads(first["payload_json"])["changed_claims"])
+    assert 0 < reported < 100
+    # the claims past the cut keep their old state, so the next refresh reports them
+    assert len(sql("SELECT key FROM claims WHERE last_state = 'ok'")) == 120 - reported
+    assert refresh(capsys, cfg, "--full")[0] == 0
+    assert len(rows()) == 2
+    seen = [c["key"] for r in rows() for c in json.loads(r["payload_json"])["changed_claims"]]
+    assert len(seen) == len(set(seen)) and len(seen) > reported
+
+
+def test_max_size_ticket_payloads_fit_the_cap() -> None:
+    from ticket_queue import outbox
+    from ticket_queue.store import Store
+
+    from .outboxhelpers import hooks_cfg
+
+    names = ("post_claim", "post_release", "post_auto_skip")
+    cfg = hooks_cfg(**{h: [{"cmd": "true"}] for h in names})
+    site, key = "S" * 64, "K" * 126 + "-1"
+    assert len(key) == 128
+    labels = [f"{'l' * 63}={'v' * 256}" for _ in range(16)]
+    other = [f"{'A' * 125}-{n}" for n in range(20)]
+    extra = {
+        "post-claim": {"renewed": True, "claimed_at": "2026-12-01T09:00:00Z",
+                       "expires_at": "2026-12-04T09:00:00Z", "ttl_s": 259200},
+        "post-release": {"failed": True, "reason": "released", "forced": True,
+                         "actor": "human:" + "a" * 64, "claimed_at": "2026-12-01T09:00:00Z",
+                         "consecutive_failures": 999999},
+        "post-auto-skip": {"skip_source": "auto", "failures": 999999, "caused_by": "c" * 32},
+    }  # fmt: skip
+    for hook, expected in extra.items():
+        with Store.open() as store, store.write() as tx:
+            wrote = outbox.enqueue_ticket(
+                tx, cfg.hooks, hook, outbox.new_event_id(), site=site, key=key, board="b" * 64,
+                holder="h" * 256, labels=labels, requested_keys=other, extra=expected,
+            )  # fmt: skip
+            assert wrote
+    found = rows()
+    assert len(found) == 3
+    assert all(len(r["payload_json"]) <= outbox.MAX_PAYLOAD_BYTES for r in found)
+    assert all(json.loads(r["payload_json"])["object_id"] == f"{site}:{key}" for r in found)
+    assert all(json.loads(r["payload_json"])["key"] == key for r in found)
+    for r in found:
+        validate_against(f"hooks/{r['hook']}.json", json.loads(r["payload_json"]))
+
+
+def test_a_hook_event_that_cannot_be_written_never_fails_the_refresh(
+    tmp_path: Path,
+    out: Path,
+    fakebin: FakeBins,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ticket_queue import outbox
+
+    cfg = refresh_cfg(tmp_path, out)
+
+    def too_large(*a: object, **k: object) -> bool:
+        raise ValueError("a hook payload is too large")
+
+    monkeypatch.setattr(outbox, "enqueue_board", too_large)
+    fail_main(fakebin)
+    assert refresh(capsys, cfg)[0] == 12  # the board failure is the result, not an internal error
+    assert rows() == []

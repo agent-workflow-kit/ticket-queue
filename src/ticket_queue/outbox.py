@@ -62,7 +62,8 @@ _BOARD = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _HOLDER = re.compile(r"^[A-Za-z0-9._:/#@+=,-]{1,256}$")
 _LABEL = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}=[A-Za-z0-9._:/#@+=,-]{0,256}$")
 _ACTOR = re.compile(r"^(?:human|auto):[A-Za-z0-9._@-]{1,64}$")
-_OBJECT_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+# ``<site>:<key>``: a site is at most 64 characters, a key at most 128 (grammars.SITE_MAX, KEY_MAX)
+_OBJECT_ID = re.compile(r"^[A-Za-z0-9._:-]{1,193}$")
 _EVENT_ID = re.compile(r"^[A-Za-z0-9._:-]{8,64}$")
 _CODE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _TS = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
@@ -157,6 +158,19 @@ def build_payload(
     return payload
 
 
+def _dump(payload: Mapping[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=True, allow_nan=False, sort_keys=True)
+
+
+def board_payload_len(hook: str, board: str, extra: Mapping[str, Any]) -> int:
+    """The serialized size an event of ``hook`` for ``board`` with ``extra`` will have."""
+    payload = build_payload(
+        hook, "0" * 32, "2000-01-01T00:00:00Z", 10**15, object_type="board", object_id=board,
+        board=board, key=None, site=None, holder=None, labels=(), requested_keys=(), extra=extra,
+    )  # fmt: skip
+    return len(_dump(payload))
+
+
 def ticket_object_id(site: str, key: str) -> str:
     return f"{site}:{key}"
 
@@ -192,9 +206,17 @@ def enqueue(
         key=key, site=site, holder=holder, labels=labels, requested_keys=requested_keys,
         extra=extra or {},
     )  # fmt: skip
-    text = json.dumps(payload, ensure_ascii=True, allow_nan=False, sort_keys=True)
+    text = _dump(payload)
     if len(text) > MAX_PAYLOAD_BYTES:
-        raise ValueError("a hook payload is too large")
+        # never fail the state change for the delivery limit: bound the lossy lists, as the
+        # sanitizing above does (labels first, then the requested keys)
+        for field_name in ("labels", "requested_keys"):
+            payload[field_name] = []
+            text = _dump(payload)
+            if len(text) <= MAX_PAYLOAD_BYTES:
+                break
+        else:
+            return False
     for sha in dict.fromkeys(entry_hash(e.cmd) for e in found):
         tx.conn.execute(
             "INSERT OR IGNORE INTO events(event_id, seq, hook, entry_cmd_sha256, payload_json, "
@@ -378,7 +400,7 @@ def expire(tx: Tx, cfg: Config) -> int:
 _SELECT_DUE = (
     "SELECT event_id, entry_cmd_sha256, hook, attempts, payload_json FROM events "
     "WHERE delivered_at IS NULL AND (next_attempt_at IS NULL OR next_attempt_at <= ?) "
-    "AND (lease_until IS NULL OR lease_until <= ?) ORDER BY seq, rowid LIMIT 100"
+    "AND (lease_until IS NULL OR lease_until <= ?){skip} ORDER BY seq, rowid LIMIT 100"
 )
 
 
@@ -388,42 +410,59 @@ def _claim_next(
     failed: set[tuple[str, str]],
     remaining: Callable[[], float],
     report: Report,
+    taken: list[_Claimed] | None = None,
 ) -> _Claimed | None:
-    """Take the lease of the next due row (None: nothing to do, or the budget is spent)."""
+    """Take the lease of the next due row (None: nothing to do, or the budget is spent).
+
+    The failed ``(hook, entry)`` pairs are excluded in SQL, so rows of a failing entry never crowd
+    the page. ``taken`` receives the claim before the commit: an interrupt that lands anywhere
+    after the lease is written can still release it.
+    """
+    store.set_busy_timeout(_busy_ms(remaining()))
     store.now = datetime.now(UTC)
     now_text = format_ts(store.now)
+    skip = "".join(" AND NOT (hook = ? AND entry_cmd_sha256 = ?)" for _ in failed)
+    skip_args = [part for pair in sorted(failed) for part in pair]
     with store.write() as tx:
-        for event_id, sha, hook, attempts, payload_json in tx.conn.execute(
-            _SELECT_DUE, (now_text, now_text)
-        ).fetchall():
-            if (hook, sha) in failed:
-                continue
-            entry = _find_entry(cfg.hooks, hook, sha)
-            if entry is None:  # the entry was edited or removed: the row ends here
-                _drop_row(tx, cfg, (event_id, sha, hook, attempts))
-                report.dead += 1
-                continue
-            left = remaining()
-            if not entry.async_ and left < MIN_START_S:
-                report.stopped = "budget"
+        while True:
+            page = tx.conn.execute(
+                _SELECT_DUE.format(skip=skip), (now_text, now_text, *skip_args)
+            ).fetchall()
+            dropped = 0
+            for event_id, sha, hook, attempts, payload_json in page:
+                entry = _find_entry(cfg.hooks, hook, sha)
+                if entry is None:  # the entry was edited or removed: the row ends here
+                    _drop_row(tx, cfg, (event_id, sha, hook, attempts))
+                    report.dead += 1
+                    dropped += 1
+                    continue
+                left = remaining()
+                if not entry.async_ and left < MIN_START_S:
+                    report.stopped = "budget"
+                    return None
+                timeout = min(entry_timeout_s(entry), max(left, 0.001))
+                lease = store.now + timedelta(seconds=int(timeout) + 1 + LEASE_SLACK_S)
+                tx.conn.execute(
+                    "UPDATE events SET attempts = attempts + 1, lease_until = ? "
+                    "WHERE event_id = ? AND entry_cmd_sha256 = ?",
+                    (format_ts(lease), event_id, sha),
+                )
+                claim = _Claimed(
+                    event_id, sha, hook, payload_json, int(attempts) + 1, entry, timeout
+                )
+                if taken is not None:
+                    taken.append(claim)
+                return claim
+            if dropped == 0 or len(page) < 100:  # nothing left, or the dropped rows made room
                 return None
-            timeout = min(entry_timeout_s(entry), max(left, 0.001))
-            lease = store.now + timedelta(seconds=int(timeout) + 1 + LEASE_SLACK_S)
-            tx.conn.execute(
-                "UPDATE events SET attempts = attempts + 1, lease_until = ? "
-                "WHERE event_id = ? AND entry_cmd_sha256 = ?",
-                (format_ts(lease), event_id, sha),
-            )
-            return _Claimed(event_id, sha, hook, payload_json, int(attempts) + 1, entry, timeout)
-    return None
 
 
 def _run_hook(cfg: Config, claim: _Claimed) -> tuple[bool, dict[str, Any]]:
     """Run (or, for an ``async`` entry, start) the hook: ``(ok, extra hook_failed fields)``."""
-    payload = json.loads(claim.payload_json)
-    env = hook_env(cfg, claim.hook, payload["object_type"], payload["object_id"], os.environ)
     argv = ["sh", "-c", claim.entry.cmd]
     try:
+        payload = json.loads(claim.payload_json)  # a corrupt row is a failed attempt like any other
+        env = hook_env(cfg, claim.hook, payload["object_type"], payload["object_id"], os.environ)
         if claim.entry.async_:
             gateway.spawn_detached(argv, stdin=claim.payload_json, env=env)
             return True, {}
@@ -433,29 +472,43 @@ def _run_hook(cfg: Config, claim: _Claimed) -> tuple[bool, dict[str, Any]]:
         )  # fmt: skip
     except gateway.DeadlineExceeded:
         return False, {"exit": None, "timed_out": True}
-    except (gateway.GatewayError, ValueError, OSError):
+    except (gateway.GatewayError, ValueError, OSError, KeyError, TypeError):
         return False, {"exit": None, "timed_out": False}
     if done.returncode == 0:
         return True, {}
     return False, {"exit": int(done.returncode), "timed_out": False}
 
 
-def _record(store: Store, cfg: Config, claim: _Claimed, ok: bool, extra: Mapping[str, Any]) -> None:
+def _record(
+    store: Store,
+    cfg: Config,
+    claim: _Claimed,
+    ok: bool,
+    extra: Mapping[str, Any],
+    remaining: Callable[[], float] | None = None,
+) -> None:
+    """Record the outcome, only while the row is still this attempt (``attempts`` unchanged).
+
+    A deliverer that stalled past its lease finds another's attempt count and changes nothing.
+    """
+    store.set_busy_timeout(_busy_ms(remaining() if remaining else BUDGET_S))
     store.now = datetime.now(UTC)
     stamp = format_ts(store.now)
     with store.write() as tx:
         if ok:
             tx.conn.execute(
                 "UPDATE events SET delivered_at = ?, lease_until = NULL, next_attempt_at = NULL "
-                "WHERE event_id = ? AND entry_cmd_sha256 = ? AND delivered_at IS NULL",
-                (stamp, claim.event_id, claim.sha),
+                "WHERE event_id = ? AND entry_cmd_sha256 = ? AND delivered_at IS NULL "
+                "AND attempts = ?",
+                (stamp, claim.event_id, claim.sha, claim.attempts),
             )
             return
         retry = format_ts(store.now + timedelta(seconds=backoff_s(claim.attempts)))
         changed = tx.conn.execute(
             "UPDATE events SET next_attempt_at = ?, lease_until = NULL "
-            "WHERE event_id = ? AND entry_cmd_sha256 = ? AND delivered_at IS NULL",
-            (retry, claim.event_id, claim.sha),
+            "WHERE event_id = ? AND entry_cmd_sha256 = ? AND delivered_at IS NULL "
+            "AND attempts = ?",
+            (retry, claim.event_id, claim.sha, claim.attempts),
         ).rowcount
         if changed:  # the row may have been dropped meanwhile (retention): nothing to record
             _log_final(tx, cfg, claim.event_id, claim.hook, claim.attempts, final=False, **extra)
@@ -464,11 +517,13 @@ def _record(store: Store, cfg: Config, claim: _Claimed, ok: bool, extra: Mapping
 def _release_lease(store: Store, claim: _Claimed) -> None:
     """After an interrupt: the attempt did not finish, so the row is due again at once."""
     try:
+        store.set_busy_timeout(_busy_ms(0.0))
         with store.write() as tx:
             tx.conn.execute(
                 "UPDATE events SET lease_until = NULL "
-                "WHERE event_id = ? AND entry_cmd_sha256 = ? AND delivered_at IS NULL",
-                (claim.event_id, claim.sha),
+                "WHERE event_id = ? AND entry_cmd_sha256 = ? AND delivered_at IS NULL "
+                "AND attempts = ?",
+                (claim.event_id, claim.sha, claim.attempts),
             )
     except Exception:  # noqa: BLE001 - the lease expires by itself
         pass
@@ -491,6 +546,7 @@ def deliver(
         return report
     with store:
         try:
+            store.set_busy_timeout(_busy_ms(remaining()))
             with store.write() as tx:
                 expire(tx, cfg)
             failed: set[tuple[str, str]] = set()
@@ -498,17 +554,22 @@ def deliver(
                 if remaining() <= 0:
                     report.stopped = "budget"
                     break
-                claim = _claim_next(store, cfg, failed, remaining, report)
-                if claim is None:
-                    break
-                report.attempted += 1
-                report.hooks.append(claim.hook)
+                taken: list[_Claimed] = []
                 try:
+                    claim = _claim_next(store, cfg, failed, remaining, report, taken)
+                    if claim is None:
+                        break
+                    report.attempted += 1
+                    report.hooks.append(claim.hook)
                     ok, extra = _run_hook(cfg, claim)
+                    _record(store, cfg, claim, ok, extra, remaining)
+                except (TqError, sqlite3.Error):
+                    raise  # a lock that did not clear: the lease expires by itself
                 except BaseException:
-                    _release_lease(store, claim)
+                    # an interrupt anywhere after the lease was written: the row is due again
+                    for held in taken:
+                        _release_lease(store, held)
                     raise
-                _record(store, cfg, claim, ok, extra)
                 if ok:
                     report.delivered += 1
                 else:
