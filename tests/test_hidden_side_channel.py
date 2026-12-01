@@ -17,9 +17,18 @@ import pytest
 
 from tests.cmdhelpers import run, write_config
 from tests.fakes import FakeBins, ticket
+from tests.helpers import validate_against
 from tests.manualhelpers import CONFIG, config_file
-from tests.readhelpers import add_claim, add_pin, add_skip, mark_refreshed, seed_ok, set_account
-from ticket_queue import statedir, ticketstore
+from tests.readhelpers import (
+    add_claim,
+    add_pin,
+    add_skip,
+    mark_refreshed,
+    seed_ok,
+    set_account,
+    sql,
+)
+from ticket_queue import boardstate, departures, statedir, ticketstore
 from ticket_queue.hiddenrules import HiddenRules
 from ticket_queue.store import Store
 
@@ -200,3 +209,307 @@ def test_hidden_tickets_in_a_fetch_change_no_refresh_output(
     hidden = refresh_world(tmp_path / "b", monkeypatch, fakebin, capsys, with_hidden=True)
     found = differences(plain, hidden)
     assert not found, "\n".join(found)
+
+
+# --- pin writes (issue #95, round 1) -------------------------------------------------------------
+
+MANUAL_CONFIG = CONFIG + "hidden:\n  projects: [SECRET]\n  labels: [secret]\n"
+KINDS = ["tombstone", "config"]
+
+
+def store_hidden(kind: str, key: str, *, site: str = "main", board: str | None = "zeta") -> None:
+    """A hidden row: a tombstone, or a full row that only the current config hides (unswept)."""
+    over: dict[str, Any] = {"labels": ["secret"]} if not key.startswith("SECRET") else {}
+    if kind == "tombstone":
+        raw = ticket(key, site=site, **over)
+        with Store.open() as store, store.write() as tx:
+            ticketstore.write_ticket(
+                tx,
+                raw,
+                read_at=datetime.now(UTC) - timedelta(hours=1),
+                hidden=HiddenRules(projects=["SECRET"], labels=["secret"]),
+                board=board,
+            )
+    else:
+        seed_ok(key, site=site, board=board, **over)
+
+
+def log_records() -> list[Any]:
+    log = statedir.state_directory() / "log.jsonl"
+    return sanitize([json.loads(x) for x in log.read_text().splitlines()]) if log.exists() else []
+
+
+def run_all(
+    cfg: Path, capsys: pytest.CaptureFixture[str], steps: list[tuple[str, ...]]
+) -> list[Any]:
+    out: list[Any] = []
+    for argv in steps:
+        code, text, err = run(capsys, cfg, *argv, "--json")
+        out.append(
+            {
+                "argv": argv,
+                "code": code,
+                "out": sanitize(json.loads(text)) if text.strip() else None,
+                "err": TS.sub("<ts>", err),
+            }
+        )
+    out.append(log_records())
+    return out
+
+
+PIN_STEPS: list[tuple[str, ...]] = [
+    ("pin", "AB-1"),
+    ("pin", "AB-2", "--top"),
+    ("pin", "AB-2", "--top"),
+    ("pin", "AB-4", "--top", "--dry-run"),
+    ("move", "AB-1", "--to", "1"),
+    ("move", "AB-1", "--to", "1"),
+    ("move", "AB-4", "--to", "1"),
+    ("move", "AB-4", "--after", "AB-1"),
+    ("move", "AB-2", "--before", "AB-4"),
+    ("move", "AB-2", "--to", "9"),
+    ("move", "AB-3", "--to", "2"),
+    ("unpin", "AB-1"),
+    ("unpin", "AB-1"),
+    ("pin", "AB-4", "--top"),
+]
+
+
+def pin_world(world: Path, monkeypatch: pytest.MonkeyPatch, kind: str, slot: int | None) -> Path:
+    monkeypatch.setenv("XDG_STATE_HOME", str(world / "state"))
+    set_account("acct-me")
+    for k in ("AB-1", "AB-2", "AB-3", "AB-4"):
+        seed_ok(k)
+    add_pin("AB-4", 1)
+    if slot is not None:
+        store_hidden(kind, "SECRET-3")
+        sql("UPDATE pins SET pin_position = pin_position + 1 WHERE pin_position >= ?", slot)
+        add_pin("SECRET-3", slot)
+    mark_refreshed("zeta")
+    return config_file(world, MANUAL_CONFIG)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("slot", [1, 2])
+def test_a_hidden_pin_changes_no_pin_move_or_unpin_output(
+    kind: str,
+    slot: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plain = run_all(pin_world(tmp_path / "a", monkeypatch, kind, None), capsys, PIN_STEPS)
+    hidden = run_all(pin_world(tmp_path / "b", monkeypatch, kind, slot), capsys, PIN_STEPS)
+    found = differences(plain, hidden)
+    assert not found, "\n".join(found)
+
+
+def test_a_hidden_pin_takes_no_printed_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = pin_world(tmp_path, monkeypatch, "config", 1)  # stored: SECRET-3 at 1, AB-4 at 2
+    code, text, _ = run(capsys, cfg, "pin", "AB-1", "--json")
+    body = json.loads(text)
+    assert code == 0
+    assert body["pin"]["pin_position"] == 2
+    assert [p["key"] for p in body["pins"]] == ["AB-4", "AB-1"]
+    validate_against("cli/pin.json", body)
+    _, text, _ = run(capsys, cfg, "move", "AB-1", "--to", "1", "--json")
+    validate_against("cli/move.json", json.loads(text))
+    _, text, _ = run(capsys, cfg, "unpin", "AB-1", "--json")
+    validate_against("cli/unpin.json", json.loads(text))
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_an_expired_hidden_pin_is_not_named_in_the_log(
+    kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg = pin_world(tmp_path, monkeypatch, kind, 1)
+    sql(
+        "UPDATE pins SET expires_at = ? WHERE key = 'SECRET-3'",
+        (datetime.now(UTC) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    run(capsys, cfg, "pin", "AB-1", "--json")
+    assert "SECRET-3" not in json.dumps(log_records())
+    assert sql("SELECT 1 FROM pins WHERE key = 'SECRET-3'") == []  # still dropped
+
+
+# --- ambiguity (issue #95, round 1) --------------------------------------------------------------
+
+AMBIGUOUS_STEPS: list[tuple[str, ...]] = [
+    ("pin", "AB-7"),
+    ("move", "AB-4", "--after", "AB-7"),
+    ("move", "AB-7", "--top"),
+    ("skip", "AB-7", "--for", "1h"),
+    ("unskip", "AB-7"),
+    ("unpin", "AB-7"),
+    ("unpin", "AB-7"),
+]
+
+
+def ambiguity_world(
+    world: Path, monkeypatch: pytest.MonkeyPatch, kind: str, *, with_hidden: bool
+) -> Path:
+    monkeypatch.setenv("XDG_STATE_HOME", str(world / "state"))
+    set_account("acct-me")
+    for k in ("AB-4", "AB-7"):
+        seed_ok(k)
+    add_pin("AB-4", 1)
+    if with_hidden:
+        store_hidden(kind, "AB-7", site="other", board=None)
+        add_pin("AB-7", 2, site="other")
+        add_skip("AB-7", site="other")
+    mark_refreshed("zeta")
+    return config_file(world, MANUAL_CONFIG)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_hidden_twin_on_another_site_makes_no_key_ambiguous(
+    kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg = ambiguity_world(tmp_path / "a", monkeypatch, kind, with_hidden=False)
+    plain = run_all(cfg, capsys, AMBIGUOUS_STEPS)
+    cfg = ambiguity_world(tmp_path / "b", monkeypatch, kind, with_hidden=True)
+    hidden = run_all(cfg, capsys, AMBIGUOUS_STEPS)
+    found = differences(plain, hidden)
+    assert not found, "\n".join(found)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("pin", "SECRET-5"),
+        ("move", "SECRET-5", "--top"),
+        ("unpin", "SECRET-5"),
+        ("skip", "SECRET-5"),
+        ("unskip", "SECRET-5"),
+        ("move", "AB-4", "--after", "SECRET-5"),
+    ],
+)
+def test_a_key_hidden_on_every_site_is_refused_not_ambiguous(
+    kind: str,
+    argv: tuple[str, ...],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    seed_ok("AB-4")
+    add_pin("AB-4", 1)
+    for site in ("main", "other"):
+        store_hidden(kind, "SECRET-5", site=site)
+        add_pin("SECRET-5", 2 if site == "main" else 3, site=site)
+        add_skip("SECRET-5", site=site)
+    cfg = config_file(tmp_path, MANUAL_CONFIG)
+    code, text, _ = run(capsys, cfg, *argv, "--json")
+    body = json.loads(text)
+    assert code == 20
+    assert body["error"]["reason"] == "hidden"
+    assert "candidates" not in json.dumps(body)
+
+
+# --- refresh counters (issue #95, round 1) -------------------------------------------------------
+
+TWO_BOARDS = """\
+ticketctl:
+  default_site: main
+boards:
+  main:
+    source: {projects: [APP]}
+    rules: {sprint: false}
+  side:
+    source: {projects: [SIDE, SECRET]}
+    rules: {sprint: false}
+hidden:
+  projects: [SECRET]
+"""
+
+
+def departures_world(
+    world: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fakebin: FakeBins,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    *,
+    with_hidden: bool,
+) -> list[Any]:
+    monkeypatch.setenv("XDG_STATE_HOME", str(world / "state"))
+    world.mkdir(parents=True, exist_ok=True)
+    cfg = write_config(world, TWO_BOARDS)
+    account = {"account_id": "acct-me", "display_name": "Me"}
+    visible = [ticket("APP-1"), ticket("SIDE-1")]
+    extra = [ticket("SECRET-1")] if with_hidden else []
+    if with_hidden and kind == "config":
+        seed_ok("SECRET-1", board="side")  # a full row that only the config hides
+    steps = [
+        (visible, ("refresh", "--board", "main")),
+        ([*visible, *extra], ("refresh", "--board", "side")),
+        ([*visible, *extra], ("refresh", "--board", "side", "--dry-run")),
+        ([*visible, *extra], ("refresh", "--board", "side")),
+        ([*visible, *extra], ("refresh",)),
+        ([*visible, *extra], ("boards",)),
+    ]
+    results: list[Any] = []
+    for i, (tickets, argv) in enumerate(steps):
+        if i == 2 and with_hidden:
+            add_claim("SECRET-1")  # claimed, so re-read, but in no count
+        fakebin.scenario("ticketctl", tickets=tickets, account=account)
+        code, text, err = run(capsys, cfg, *argv, "--json")
+        results.append(
+            {
+                "code": code,
+                "out": sanitize(json.loads(text)) if text.strip() else None,
+                "err": TS.sub("<ts>", err),
+            }
+        )
+    results.append(log_records())
+    return results
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_hidden_claimed_ticket_changes_no_departure_counter(
+    kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fakebin: FakeBins,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plain = departures_world(tmp_path / "a", monkeypatch, fakebin, capsys, kind, with_hidden=False)
+    hidden = departures_world(tmp_path / "b", monkeypatch, fakebin, capsys, kind, with_hidden=True)
+    found = differences(plain, hidden)
+    assert not found, "\n".join(found)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_hidden_unchecked_re_read_is_in_no_count(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    store_hidden(kind, "SECRET-1")
+    seed_ok("APP-1")
+    unchecked = (("main", "SECRET-1"), ("main", "APP-1"))
+    result = departures.DepartureResult(unchecked=3, unchecked_keys=unchecked)  # 1 invalid key
+    with Store.open() as store, store.write() as tx:
+        applied = departures.apply(tx, result, hidden=HiddenRules(projects=["SECRET"]))
+    assert (applied.checked, applied.unchecked) == (0, 2)
+
+
+def test_a_corrupt_member_row_degrades_estimate_ambiguous_to_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    seed_ok("AB-1", incomplete=["estimate"])
+    seed_ok("AB-2", incomplete=["estimate"])
+    with Store.open() as store, store.read() as conn:
+        assert boardstate.estimate_ambiguous(conn, "zeta")
+    sql("UPDATE tickets SET ticket_json = 'not json' WHERE key = 'AB-2'")
+    with Store.open() as store, store.read() as conn:
+        assert not boardstate.estimate_ambiguous(conn, "zeta")

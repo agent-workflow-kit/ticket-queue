@@ -59,9 +59,16 @@ def _stale(refreshed_at: str | None, stale_after: str, now: datetime) -> bool:
     return now - moment > grammars.parse_duration(stale_after)
 
 
+class Unreadable:
+    """A member whose stored row cannot be read (a corrupt ``ticket_json``): never hidden."""
+
+
+UNREADABLE = Unreadable()
+
+
 def visible_members(
     conn: sqlite3.Connection, board: str, hidden: HiddenRules
-) -> Iterator[StoredTicket | None]:
+) -> Iterator[StoredTicket | Unreadable | None]:
     """The board's member rows that are not hidden (None: a member with no ticket row).
 
     The same predicate as the read commands' (``rules.is_hidden``: a tombstone, or a stored row
@@ -70,7 +77,11 @@ def visible_members(
     for site, key in conn.execute(
         "SELECT site, key FROM board_members WHERE board = ? ORDER BY site, key", (board,)
     ).fetchall():
-        ticket = model.load_ticket(conn, site, key)
+        try:
+            ticket = model.load_ticket(conn, site, key)
+        except ValueError:
+            yield UNREADABLE
+            continue
         if ticket is None or not is_hidden(ticket, hidden):
             yield ticket
 
@@ -84,6 +95,8 @@ def estimate_ambiguous(
         if ticket is None:
             continue
         seen += 1
+        if isinstance(ticket, Unreadable):
+            return False
         incomplete = ticket.fields.get("incomplete") if isinstance(ticket.fields, dict) else None
         if not isinstance(incomplete, list) or "estimate" not in incomplete:
             return False

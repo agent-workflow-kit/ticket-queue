@@ -38,6 +38,7 @@ from . import accounts, gateway, grammars, model, ticketstore
 from .config_model import Board, Ticketctl
 from .exitcodes import TqError
 from .fetch import FIELDS, MAX_TOTAL_BYTES, FetchedTicket, FetchResult
+from .hiddenrows import hidden_among
 from .hiddenrules import HiddenRules
 from .model import StoredTicket
 from .ordering import Candidate, make_candidate, rank
@@ -207,8 +208,9 @@ class GoneKey:
 class DepartureResult:
     tickets: tuple[RereadTicket, ...] = ()
     gone: tuple[GoneKey, ...] = ()
-    unchecked: int = 0
+    unchecked: int = 0  # every key that is not settled, ``unchecked_keys`` included
     calls: int = 0
+    unchecked_keys: tuple[tuple[str, str], ...] = ()  # the ``(site, key)`` among them
 
     @property
     def checked(self) -> int:
@@ -319,6 +321,7 @@ def reread(
     tickets: list[RereadTicket] = []
     gone: list[GoneKey] = []
     unchecked = bad
+    unsettled: list[tuple[str, str]] = []
     calls = total = 0
     t0 = monotonic()
     stop = False
@@ -327,6 +330,7 @@ def reread(
         remaining = deadline_s - (monotonic() - t0)
         if stop or remaining <= 0:
             unchecked += len(asked)
+            unsettled.extend((site, k) for k in asked)
             continue
         read_at = now()
         try:
@@ -343,6 +347,7 @@ def reread(
                 total += MAX_TOTAL_BYTES
                 stop = True
             unchecked += len(asked)
+            unsettled.extend((site, k) for k in asked)
             continue
         calls += 1
         total += len(res.stdout.encode("utf-8", "replace")) + len(
@@ -351,6 +356,7 @@ def reread(
         if total > MAX_TOTAL_BYTES:
             stop = True
             unchecked += len(asked)
+            unsettled.extend((site, k) for k in asked)
             continue
         outcomes = _batch_outcomes(site, asked, res)
         for key in asked:
@@ -362,7 +368,8 @@ def reread(
                 gone.append(GoneKey(site, key, read_at))
             else:
                 unchecked += 1
-    return DepartureResult(tuple(tickets), tuple(gone), unchecked, calls)
+                unsettled.append((site, key))
+    return DepartureResult(tuple(tickets), tuple(gone), unchecked, calls, tuple(unsettled))
 
 
 # --- the commit phase ---------------------------------------------------------------------------
@@ -383,25 +390,33 @@ def apply(tx: Tx, result: DepartureResult, *, hidden: HiddenRules) -> Applied:
     re-read never creates a ticket.
     """
     checked = 0
-    unchecked = result.unchecked
+    # a hidden ticket is re-read (a claim ending on it needs that) but is in no count (#95)
+    unchecked = result.unchecked - len(hidden_among(tx.conn, hidden, result.unchecked_keys))
     ended: list[dict[str, Any]] = []
     written: set[tuple[str, str]] = set()  # canonical keys the re-read tickets landed on
     for item in sorted(result.tickets, key=lambda t: (t.site, t.key)):
         if model.load_ticket(tx.conn, item.site, item.key) is None:
             unchecked += 1
             continue
+        was_hidden = bool(hidden_among(tx.conn, hidden, [(item.site, item.key)]))
         res = ticketstore.write_ticket(
             tx, item.raw, read_at=item.read_at, hidden=hidden, board=None,
             requested_key=item.requested_key,
         )  # fmt: skip
         written.add((res.site, res.key))
         ended.extend(res.ended_claims)
+        if was_hidden or hidden_among(tx.conn, hidden, [(res.site, res.key)]):
+            continue
         if res.applied:
             checked += 1
         else:  # a newer read won: this one verified nothing
             unchecked += 1
     for departed in sorted(result.gone, key=lambda g: (g.site, g.key)):
-        if (departed.site, departed.key) in written:  # a moved ticket now lives there
+        ident = (departed.site, departed.key)
+        if hidden_among(tx.conn, hidden, [ident]):
+            ticketstore.mark_gone(tx, *ident, read_at=departed.read_at)
+            continue
+        if ident in written:  # a moved ticket now lives there
             unchecked += 1
             continue
         if model.load_ticket(tx.conn, departed.site, departed.key) is None:

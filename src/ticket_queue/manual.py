@@ -26,6 +26,7 @@ from typing import Any
 from . import grammars, identity, inputfile, liveread, logs, render, ticketstore
 from .cli import Context, Outcome
 from .exitcodes import TqError
+from .hiddenrows import hidden_among
 from .hiddenrules import HiddenRules
 from .model import StoredTicket, load_ticket
 from .rules import Eligibility, RuleInputs, StoreFacts, evaluate, is_live
@@ -114,6 +115,39 @@ def _find_row(
         ).fetchone():
             found.append((s, canonical))
     return found
+
+
+def _refuse_hidden(key: str) -> TqError:
+    """Only the key as typed: a canonical key behind an alias, or a site, is never named."""
+    return TqError("refused", f"{key} is hidden", reason="hidden", details={"key": key})
+
+
+def _visible_found(
+    conn: sqlite3.Connection, ctx: Context, key: str, found: list[tuple[str, str]]
+) -> list[tuple[str, str]]:
+    """``found`` without the tickets the hidden rule fails (a tombstone, or one the current config
+    hides): a hidden candidate is never named, as ``show`` and ``claim`` do. When every candidate
+    is hidden the ticket is hidden (exit 20), never ambiguous (#95)."""
+    hidden = hidden_among(conn, _hidden(ctx), found)
+    visible = [f for f in found if f not in hidden]
+    if found and not visible:
+        raise _refuse_hidden(key)
+    return visible
+
+
+def _find_row_visible(
+    conn: sqlite3.Connection, ctx: Context, table: str, site: str | None, key: str
+) -> tuple[str, str] | None:
+    """The one ``pins`` / ``skips`` row named, never a hidden ticket's. When only hidden tickets'
+    rows match, the key is hidden (exit 20) unless a visible ticket also bears it: then the visible
+    one has no such row, as if the hidden twin were not stored."""
+    rows = _find_row(conn, table, site, key)
+    hidden = hidden_among(conn, _hidden(ctx), rows)
+    visible = [r for r in rows if r not in hidden]
+    if rows and not visible:
+        _visible_found(conn, ctx, key, _find_ticket(conn, site, key))  # raises when all hidden
+        return None
+    return _one(key, visible)
 
 
 def _one(key: str, found: list[tuple[str, str]]) -> tuple[str, str] | None:
@@ -232,12 +266,15 @@ def _sweep_first(ctx: Context, store: Store, now: datetime) -> None:
 def _sweep(tx: Tx, ctx: Context, now: datetime) -> None:
     conn = tx.conn
     dropped = [p for p in _pins(conn) if not is_live(p[3], now)]
+    hidden = hidden_among(conn, _hidden(ctx), [(p[0], p[1]) for p in dropped])
     for site, key, _, _ in dropped:
         conn.execute("DELETE FROM pins WHERE site = ? AND key = ?", (site, key))
     if dropped:
         _renumber(conn, [(s, k) for s, k, _, _ in _pins(conn)])
     if not ctx.dry_run:
         for site, key, _, _ in dropped:
+            if (site, key) in hidden:  # the log never names a hidden ticket (#95)
+                continue
             tx.append_log(
                 logs.LogFile.from_config(ctx.cfg),
                 {
@@ -283,10 +320,18 @@ def _pin_object(
     }
 
 
-def _pin_list(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    return [
-        {"key": k, "site": s, "pin_position": i} for i, (s, k, _, _) in enumerate(_pins(conn), 1)
-    ]
+def _visible_order(
+    conn: sqlite3.Connection, ctx: Context, order: list[tuple[str, str]]
+) -> list[tuple[str, str]]:
+    """``order`` without the pins of hidden tickets: the order every printed or logged
+    ``pin_position`` and ``move`` target counts in, so a hidden pin takes no slot (#95)."""
+    hidden = hidden_among(conn, _hidden(ctx), order)
+    return [p for p in order if p not in hidden]
+
+
+def _pin_list(conn: sqlite3.Connection, ctx: Context) -> list[dict[str, Any]]:
+    visible = _visible_order(conn, ctx, [(s, k) for s, k, _, _ in _pins(conn)])
+    return [{"key": k, "site": s, "pin_position": i} for i, (s, k) in enumerate(visible, 1)]
 
 
 def _warnings(pin: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -319,7 +364,7 @@ def _locate_for_pin(conn: sqlite3.Connection, ctx: Context, arg: str) -> tuple[S
     went dormant stays and can be reordered, renewed or repeated.
     """
     site, key = _split(arg, ctx)
-    found = _one(key, _find_ticket(conn, site, key))
+    found = _one(key, _visible_found(conn, ctx, key, _find_ticket(conn, site, key)))
     if found is None:
         raise TqError(
             "refused",
@@ -373,6 +418,7 @@ def pin(ctx: Context) -> Outcome:
             site, key = ticket.site, ticket.key
             rows = _pins(conn)
             order = [(s, k) for s, k, _, _ in rows]
+            hidden = hidden_among(conn, _hidden(ctx), order)
             new_expiry = (
                 None
                 if expires is None
@@ -396,12 +442,13 @@ def pin(ctx: Context) -> Outcome:
                             (new_expiry, site, key),
                         )
                         changed = True
-                if ctx.args.top and order[0] != (site, key):
+                first_visible = next(p for p in order if p not in hidden)
+                if ctx.args.top and first_visible != (site, key):
                     order.remove((site, key))
                     order.insert(0, (site, key))
                     changed = True
             _renumber(conn, order)
-            position = order.index((site, key)) + 1
+            position = [p for p in order if p not in hidden].index((site, key)) + 1
             obj = _pin_object(conn, ctx, now, site, key, position)
             if changed and not ctx.dry_run:
                 _log(tx, ctx, "pin", site, key, pin_position=position, expires_at=obj["expires_at"])
@@ -412,7 +459,7 @@ def pin(ctx: Context) -> Outcome:
                 "requested_keys": obj["requested_keys"],
                 "pin": obj,
                 "unchanged": not changed,
-                "pins": _pin_list(conn),
+                "pins": _pin_list(conn, ctx),
                 "warnings": _warnings(obj),
                 "dry_run": ctx.dry_run,
             }
@@ -444,7 +491,7 @@ def move(ctx: Context) -> Outcome:
             anchor_arg = args.before or args.after
             if anchor_arg is not None:
                 a_site, a_key = _split(anchor_arg, ctx)
-                anchor = _one(a_key, _find_row(conn, "pins", a_site, a_key))
+                anchor = _find_row_visible(conn, ctx, "pins", a_site, a_key)
                 if anchor is None:
                     raise TqError(
                         "invalid_argument",
@@ -458,16 +505,23 @@ def move(ctx: Context) -> Outcome:
                 _check_pinnable(conn, ctx, ticket, now, False)
             rows = _pins(conn)
             order = [(s, k) for s, k, _, _ in rows]
-            before = order.index((site, key)) if pinned else None
-            rest = [p for p in order if p != (site, key)]
+            me = (site, key)
+            visible = _visible_order(conn, ctx, order)
+            before = visible.index(me) if pinned else None
+            rest = [p for p in order if p != me]
+            visible_rest = [p for p in visible if p != me]
             if args.top:
                 at = 0
             elif args.to is not None:
-                at = min(args.to - 1, len(rest))
+                # --to counts the visible pins; hidden pins keep their relative order
+                v = min(args.to - 1, len(visible_rest))
+                at = rest.index(visible_rest[v]) if v < len(visible_rest) else len(rest)
             else:
                 assert anchor is not None
                 at = rest.index(anchor) + (1 if args.after else 0)
-            final = [*rest[:at], (site, key), *rest[at:]]
+            final = [*rest[:at], me, *rest[at:]]
+            if pinned and _visible_order(conn, ctx, final) == visible:
+                final = order  # nothing visible moved: a hidden pin's slot is never rewritten
             changed = not pinned or final != order
             if not pinned:
                 conn.execute(
@@ -476,9 +530,10 @@ def move(ctx: Context) -> Outcome:
                     (site, key, _ts(now)),
                 )
             _renumber(conn, final)
-            obj = _pin_object(conn, ctx, now, site, key, at + 1)
+            position = _visible_order(conn, ctx, final).index(me) + 1
+            obj = _pin_object(conn, ctx, now, site, key, position)
             if changed and not ctx.dry_run:
-                extra: dict[str, Any] = {"to": at + 1}
+                extra: dict[str, Any] = {"to": position}
                 if before is not None:
                     extra["from"] = before + 1
                 _log(tx, ctx, "move", site, key, **extra)
@@ -488,7 +543,7 @@ def move(ctx: Context) -> Outcome:
                 "requested_keys": obj["requested_keys"],
                 "pin": obj,
                 "unchanged": not changed,
-                "pins": _pin_list(conn),
+                "pins": _pin_list(conn, ctx),
                 "pinned_first": not pinned,
                 "warnings": _warnings(obj),
                 "dry_run": ctx.dry_run,
@@ -513,7 +568,7 @@ def unpin(ctx: Context) -> Outcome:
             if ctx.dry_run:
                 _sweep(tx, ctx, now)
             site, key = _split(ctx.args.key, ctx)
-            found = _one(key, _find_row(conn, "pins", site, key))
+            found = _find_row_visible(conn, ctx, "pins", site, key)
             if found is None:
                 canonical = ticketstore.resolve_key(conn, site, key) if site else key
                 return {
@@ -524,7 +579,7 @@ def unpin(ctx: Context) -> Outcome:
                     ),
                     "pin": None,
                     "unchanged": True,
-                    "pins": _pin_list(conn),
+                    "pins": _pin_list(conn, ctx),
                     "warnings": [],
                     "dry_run": ctx.dry_run,
                 }
@@ -540,7 +595,7 @@ def unpin(ctx: Context) -> Outcome:
                 "requested_keys": requested,
                 "pin": None,
                 "unchanged": False,
-                "pins": _pin_list(conn),
+                "pins": _pin_list(conn, ctx),
                 "warnings": [],
                 "dry_run": ctx.dry_run,
             }
@@ -625,7 +680,7 @@ def skip(ctx: Context) -> Outcome:
         until = _until(ctx, now)
         site, key = _split(args.key, ctx)
         with store.read() as conn:
-            found = _one(key, _find_ticket(conn, site, key))
+            found = _one(key, _visible_found(conn, ctx, key, _find_ticket(conn, site, key)))
         fetched: dict[str, Any] | None = None
         issued = now
         if found is None:
@@ -706,7 +761,7 @@ def unskip(ctx: Context) -> Outcome:
             if ctx.dry_run:
                 _sweep(tx, ctx, now)
             site, key = _split(ctx.args.key, ctx)
-            found = _one(key, _find_row(conn, "skips", site, key))
+            found = _find_row_visible(conn, ctx, "skips", site, key)
             if found is None:
                 canonical = ticketstore.resolve_key(conn, site, key) if site else key
                 return {
