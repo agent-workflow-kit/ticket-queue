@@ -12,8 +12,7 @@ pins are dropped (``pin_dropped``, reason ``expired``) and expired skips are del
 
 TODO(#32): the full housekeeping sweep (lapsed claims, done and gone pins, the hidden digest)
 replaces ``_sweep``; ``prune`` owns the ``retention`` drop of a dormant pin.
-TODO(#30): a pin has no hook in 0.x; a future post-pin event would be enqueued in the same
-transaction, next to ``_log``.
+A pin has no hook in 0.x (the hook table in docs/interface.md has no post-pin event).
 """
 
 from __future__ import annotations
@@ -451,7 +450,6 @@ def pin(ctx: Context) -> Outcome:
             obj = _pin_object(conn, ctx, now, site, key, position)
             if changed and not ctx.dry_run:
                 _log(tx, ctx, "pin", site, key, pin_position=position, expires_at=obj["expires_at"])
-                # TODO(#30): enqueue a post-pin outbox event here when one exists.
             return {
                 "key": key,
                 "site": site,

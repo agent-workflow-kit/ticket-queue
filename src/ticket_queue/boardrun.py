@@ -114,6 +114,6 @@ def run_board(
     with open_store() as store:
         commit = refresh.commit_board(
             store, fetched, hidden=hidden, lease=lease, log=log, departures=reread,
-            dry_run=dry_run, decision_ids=decision_ids, duration_ms=duration,
+            dry_run=dry_run, decision_ids=decision_ids, duration_ms=duration, hooks=cfg.hooks,
         )  # fmt: skip
     return BoardRun(board, fetched=fetched, rereads=reread, commit=commit, duration_ms=duration)

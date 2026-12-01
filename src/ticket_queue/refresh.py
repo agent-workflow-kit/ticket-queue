@@ -29,7 +29,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import departures as departures_mod
-from . import leases, logs, model, ticketstore
+from . import leases, logs, model, outbox, ticketstore
+from .config_model import Hooks
 from .failures import Failure
 from .fetch import FetchResult, parse_ts
 from .hiddenrules import HiddenRules
@@ -41,7 +42,7 @@ from .store import Store, Tx, format_ts
 # Departure re-reads (step 3): the fetch phase's ``DepartureResult`` is applied in ``_commit``
 # between the upserts and the removal; the failure table is ``failures.py``.
 # The refresh command (cmd_refresh.py) wires these pieces together (issue #21).
-# TODO(#30): write a ``post-release`` outbox event for every ``ended_claims`` record below.
+# A ``post-release`` outbox event is written for every ``ended_claims`` record (``_commit``).
 # todo(#32): delete board_members/boards rows of removed, renamed or disabled boards (prune, or
 #   the next refresh); ``commit_board`` only maintains the boards it is given.
 
@@ -280,6 +281,7 @@ def _commit(
     duration_ms: int,
     dry_run: bool,
     departures: departures_mod.DepartureResult | None,
+    hooks: Hooks | None = None,
 ) -> CommitResult:
     if lease is not None:
         _check_lease(lease, tx.store, fetched.board)
@@ -343,8 +345,14 @@ def _commit(
     # Build and check every record before appending any, so a failure to build one leaves no
     # orphan line. A COMMIT failure after the appends can still leave orphan lines; the log's
     # floor_seq/tail scan keeps ``seq`` unique and the gap is normal.
-    records = [  # TODO(#30): the outbox event goes in this transaction too
-        {**log_fields, **_release_record(tx, fetched.board, claim)} for claim in ended
+    event_ids: list[str | None] = [_planned_event(tx, hooks, hidden, claim) for claim in ended]
+    records = [
+        {
+            **log_fields,
+            **_release_record(tx, fetched.board, claim),
+            **({} if eid is None else {"event_id": eid}),
+        }
+        for claim, eid in zip(ended, event_ids, strict=True)
     ]
     records.append({**log_fields, **_refresh_record(fetched, status, counts, duration_ms)})
     for rec in records:
@@ -353,7 +361,51 @@ def _commit(
         json.dumps(rec, allow_nan=False)
     for rec in records:
         tx.append_log(log, rec)
+    assert hooks is not None or not any(event_ids)
+    for claim, eid, rec in zip(ended, event_ids, records, strict=False):
+        if eid is not None and hooks is not None:
+            outbox.enqueue_ticket(
+                tx, hooks, "post-release", eid, site=claim["site"], key=claim["key"],
+                board=fetched.board, holder=claim.get("holder"),
+                labels=list(claim.get("labels") or ()), requested_keys=rec["requested_keys"],
+                extra={
+                    "failed": False,
+                    "reason": claim["reason"],
+                    "forced": False,
+                    "actor": log_fields["actor"],
+                    "claimed_at": claim.get("claimed_at") or now,
+                    "consecutive_failures": _failures(tx, claim["site"], claim["key"]),
+                },
+            )  # fmt: skip
     return result
+
+
+def _failures(tx: Tx, site: str, key: str) -> int:
+    row = tx.conn.execute(
+        "SELECT consecutive_failures FROM ticket_state WHERE site = ? AND key = ?", (site, key)
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def _planned_event(
+    tx: Tx, hooks: Hooks | None, hidden: HiddenRules, claim: dict[str, Any]
+) -> str | None:
+    """The id of the ``post-release`` event of an ended claim, None when none is to be written
+    (no entry, or the ticket, or the one it merged into, is hidden)."""
+    if hooks is None or not outbox.wanted(hooks, "post-release"):
+        return None
+    site, key = claim["site"], claim["key"]
+    names = {key} | {
+        r[0]
+        for r in tx.conn.execute(
+            "SELECT key FROM aliases WHERE site = ? AND alias_key = ?", (site, key)
+        )
+    }
+    for name in names:
+        ticket = model.load_ticket(tx.conn, site, name)
+        if ticket is not None and is_hidden(ticket, hidden):
+            return None
+    return outbox.new_event_id()
 
 
 def commit_board(
@@ -369,6 +421,7 @@ def commit_board(
     duration_ms: int = 0,
     dry_run: bool = False,
     departures: departures_mod.DepartureResult | None = None,
+    hooks: Hooks | None = None,
 ) -> CommitResult:
     """Commit one board's fetch in one write transaction (see the module docstring).
 
@@ -410,7 +463,7 @@ def commit_board(
         with store.write() as tx:
             return _commit(
                 tx, fetched, hidden=hidden, lease=lease, log=log, log_fields=log_fields,
-                duration_ms=duration_ms, dry_run=dry_run, departures=departures,
+                duration_ms=duration_ms, dry_run=dry_run, departures=departures, hooks=hooks,
             )  # fmt: skip
     except _DryRun as plan:
         return plan.result

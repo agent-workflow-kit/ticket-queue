@@ -7,7 +7,7 @@ called again, and the board warnings. A board never refreshed keeps the short sh
 ``refreshed_at`` null, stale); a missing store is not created (every board has the short shape);
 a board with ``enabled: false`` is ``excluded`` and never stale.
 
-TODO(#30): ``undelivered_events`` is the outbox count.
+``undelivered_events`` is the outbox count (rows not yet delivered, one per hook entry).
 ``eligible``, ``claimed``, ``pinned``, ``pinned_blocked`` and ``skipped`` are counted from the
 same evaluation as ``list`` (``readview``), so the two agree.
 """
@@ -17,7 +17,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from . import boardstate, failures, readview, render
+from . import boardstate, failures, outbox, readview, render
 from .cli import Context, Outcome
 from .store import Store
 from .store import exists as store_exists
@@ -37,6 +37,7 @@ def boards(ctx: Context) -> Outcome:
     cfg = ctx.cfg
     names = [n for n, b in cfg.boards.items() if ctx.site is None or b.site == ctx.site]
     now = datetime.now(UTC)
+    undelivered = 0
     if store_exists():  # a missing store is not created by a read
         with Store.open(now=now) as store, store.read() as conn:
             enabled = [n for n, b in cfg.boards.items() if b.enabled]
@@ -45,11 +46,12 @@ def boards(ctx: Context) -> Outcome:
                 boardstate.board_state(conn, cfg, n, now, counts=counts.get(n, boardstate.ZERO))
                 for n in names
             ]
+            undelivered = outbox.undelivered_count(conn)
     else:
         states = [boardstate.board_state(None, cfg, n, now) for n in names]
     data: dict[str, Any] = {
         "count": len(states),
-        "undelivered_events": 0,  # TODO(#30): the outbox
+        "undelivered_events": undelivered,
         "warnings": [],
         "refreshed_at": {s["board"]: s["refreshed_at"] for s in states},
         "stale": any(s["stale"] for s in states),

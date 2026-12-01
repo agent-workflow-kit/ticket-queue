@@ -356,6 +356,56 @@ def run(
     return subprocess.CompletedProcess(args, proc.returncode, _decode(out), _decode(err))
 
 
+DETACHED_STDIN_MAX = 60 * 1024  # fits an empty pipe (64 KiB on Linux): the write never blocks
+
+
+def spawn_detached(
+    argv: Sequence[str], *, stdin: str, env: Mapping[str, str], cwd: str | None = None
+) -> int:
+    """Start ``argv`` (no shell, own session) with ``stdin`` on its input and forget it.
+
+    For an ``async`` hook: output goes to /dev/null, nothing is waited for and no group is ever
+    signalled afterwards. Returns the pid. Raises like ``run`` for a program that cannot start.
+    """
+    args = _check_argv(argv)
+    child_env = _check_env(env)
+    payload = stdin.encode("utf-8", errors="surrogateescape")
+    if len(payload) > DETACHED_STDIN_MAX:
+        raise ValueError("the input is too large for a detached child")
+    if cwd is not None and not os.path.isdir(cwd):
+        raise SpawnFailed(f"{args[0]}: working directory {cwd!r} is not a directory", argv0=args[0])
+    try:
+        proc = subprocess.Popen(
+            args,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=child_env,
+            cwd=cwd,
+            shell=False,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        if _resolves(args[0], child_env, cwd):
+            raise SpawnFailed(f"{args[0]}: {exc.strerror}", argv0=args[0]) from exc
+        raise ToolNotFound(f"{args[0]}: {exc.strerror}", argv0=args[0]) from exc
+    except OSError as exc:
+        raise SpawnFailed(f"{args[0]}: {exc.strerror}", argv0=args[0]) from exc
+    assert proc.stdin is not None
+    try:
+        proc.stdin.write(payload)
+        proc.stdin.flush()
+    except (BrokenPipeError, OSError):
+        pass  # the child closed its input early: its choice
+    finally:
+        try:
+            proc.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+    return proc.pid
+
+
 def _communicate(
     proc: subprocess.Popen[bytes],
     payload: bytes | None,

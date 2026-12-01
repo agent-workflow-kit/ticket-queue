@@ -74,6 +74,8 @@ class Outcome:
     # say: data, not a report. Only a command that prints JSON lines (export) sets it; text alone
     # follows the one-object rule.
     stream: Iterator[str] | None = None
+    # stderr lines printed even with --quiet (refresh: a board failure that fires post-refresh)
+    alerts: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.exit_code not in (EXIT_OK, 12, EXIT_NO_CANDIDATE):
@@ -685,6 +687,8 @@ def _outcome_writes(ctx: Context, outcome: Outcome) -> _Writes:
             writes.append(("out", outcome.text))  # a handler sanitizes ticket text (render.py)
     if not ctx.quiet:
         writes.extend(("err", f"{render.sanitize_line(note)}\n") for note in outcome.notes)
+    else:
+        writes.extend(("err", f"{render.sanitize_line(note)}\n") for note in outcome.alerts)
     return writes
 
 
@@ -765,13 +769,64 @@ def _call_handler(ctx: Context) -> Outcome:
     return outcome
 
 
+# Commands whose delivery phase runs after their output (docs/interface.md, Hook delivery): the ones
+# that change local state. ``next`` only with --claim or --refresh; read commands never deliver.
+_DELIVERING = frozenset(
+    {"refresh", "claim", "release", "pin", "unpin", "move", "skip", "unskip", "rerank", "prune"}
+)
+REFRESH_BUDGET_COMMANDS = frozenset({"refresh"})
+_delivery: dict[str, Context | None] = {"ctx": None}
+
+
+def _wants_delivery(ctx: Context) -> bool:
+    if ctx.dry_run:
+        return False
+    if ctx.command == "next":
+        return bool(ctx.args.claim or ctx.args.refresh)
+    return ctx.command in _DELIVERING
+
+
+def _close_output() -> None:
+    """Flush stdout and stderr and point both at /dev/null: a caller reading them sees the end
+    of the output before the hooks run (only for a real invocation, see ``main``)."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+    for stream in (sys.stdout, sys.stderr):
+        _silence(stream)
+
+
+def _deliver_after_output(close_output: bool) -> None:
+    """The delivery phase of a writing command; a failure here never changes the exit code."""
+    ctx, _delivery["ctx"] = _delivery["ctx"], None
+    if ctx is None or not _wants_delivery(ctx) or _held["pending"] is not None:
+        return
+    from . import outbox  # not needed by a read command
+
+    try:
+        if not outbox.has_pending():
+            return
+        if close_output:
+            _close_output()
+        budget = (
+            outbox.REFRESH_BUDGET_S if ctx.command in REFRESH_BUDGET_COMMANDS else outbox.BUDGET_S
+        )
+        outbox.deliver(ctx.cfg, budget_s=budget)
+    except Exception:  # noqa: BLE001 - delivery never fails a command
+        pass
+
+
 def _produce(argv: Sequence[str]) -> tuple[int, _Writes, Iterator[str] | None]:
     """Run the command and build everything to print; nothing is written here.
 
     The third item is a streaming outcome's lines (export), already opened, written by ``_run``."""
     as_json, verbose = _wants_json(argv), _wants_verbose(argv)
+    _delivery["ctx"] = None
     try:
         ctx = _context(argv)
+        _delivery["ctx"] = ctx
         as_json, verbose = ctx.json, ctx.verbose
         if ctx.command == "release" and ctx.args.force:
             identity.require_human(ctx.actor)
@@ -786,7 +841,7 @@ def _produce(argv: Sequence[str]) -> tuple[int, _Writes, Iterator[str] | None]:
         return (*_internal(exc, as_json=as_json, verbose=verbose), None)
 
 
-def _run(argv: Sequence[str]) -> int:
+def _run(argv: Sequence[str], *, close_output: bool = False) -> int:
     try:
         code, writes, stream = _produce(argv)
         try:
@@ -796,7 +851,8 @@ def _run(argv: Sequence[str]) -> int:
             _close_stream(stream)
             raise
         if stream is not None:
-            return _deferred_exit(_write_stream(stream) or code)
+            code = _write_stream(stream) or code
+        _deliver_after_output(close_output)
         return _deferred_exit(code)
     except KeyboardInterrupt:  # only when the SIGINT handler could not be installed (a thread)
         _write(sys.stderr, f"{PROG}: interrupted\n")
@@ -809,4 +865,4 @@ def _run(argv: Sequence[str]) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     with _signal_exits():
-        return _run(args)
+        return _run(args, close_output=argv is None)
