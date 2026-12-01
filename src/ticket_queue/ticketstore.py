@@ -34,7 +34,7 @@ import json
 import math
 import re
 import sqlite3
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -434,6 +434,41 @@ def delete_tickets(tx: Tx, site: str, keys: Iterable[str]) -> int:
         tx.conn.execute("DELETE FROM board_members WHERE site = ? AND key = ?", (site, key))
         total += tx.conn.execute(
             "DELETE FROM tickets WHERE site = ? AND key = ?", (site, key)
+        ).rowcount
+    return total
+
+
+def foreign_members(
+    conn: sqlite3.Connection, enabled: Collection[str], limit: int
+) -> list[tuple[str, str, str]]:
+    """Up to ``limit`` member rows ``(site, key, board)`` of a board not in ``enabled``."""
+    marks = ",".join("?" * len(enabled))
+    rows = conn.execute(
+        "SELECT site, key, board FROM board_members "
+        f"WHERE board NOT IN ({marks}) ORDER BY site, key, board LIMIT ?",  # noqa: S608
+        [*sorted(enabled), limit],
+    )
+    return [(r[0], r[1], r[2]) for r in rows]
+
+
+def orphan_members(conn: sqlite3.Connection, limit: int) -> list[tuple[str, str, str]]:
+    """Up to ``limit`` member rows whose ticket row is gone."""
+    rows = conn.execute(
+        "SELECT site, key, board FROM board_members m WHERE NOT EXISTS "
+        "(SELECT 1 FROM tickets t WHERE t.site = m.site AND t.key = m.key) "
+        "ORDER BY site, key, board LIMIT ?",
+        (limit,),
+    )
+    return [(r[0], r[1], r[2]) for r in rows]
+
+
+def delete_member_rows(tx: Tx, rows: Iterable[tuple[str, str, str]]) -> int:
+    """Delete exactly these ``(site, key, board)`` member rows (prune); returns the count."""
+    total = 0
+    for site, key, board in rows:
+        total += tx.conn.execute(
+            "DELETE FROM board_members WHERE site = ? AND key = ? AND board = ?",
+            (site, key, board),
         ).rowcount
     return total
 
@@ -855,8 +890,9 @@ def sweep_hidden(tx: Tx, hidden: HiddenRules) -> list[tuple[str, str]]:
     them); the new digest is stored in meta ``hidden.hash``. A tombstone keeps its ``read_at``.
     """
     digest = hidden.digest()
-    if tx.get_meta(META_HIDDEN_HASH) == digest:
-        return []
+    stored = tx.get_meta(META_HIDDEN_HASH)
+    if stored == digest or (stored is None and digest == NO_HIDDEN.digest()):
+        return []  # unchanged; or never recorded with empty lists, which no row can fail
     now = _now_ts(tx)
     done: list[tuple[str, str]] = []
     rows = tx.conn.execute(
@@ -864,9 +900,14 @@ def sweep_hidden(tx: Tx, hidden: HiddenRules) -> list[tuple[str, str]]:
         "ORDER BY site, key"
     ).fetchall()
     for site, key, text, read_at in rows:
-        fields = json.loads(text)
-        unknown = "labels" not in fields
-        labels = list(fields.get("labels", []))
+        try:
+            fields = json.loads(text)
+            unknown = "labels" not in fields
+            labels = list(fields.get("labels", []))
+        except (ValueError, TypeError, AttributeError):  # a damaged row fails closed
+            _tombstone(tx, site, key, None, read_at, now, True, keep_state=True)
+            done.append((site, key))
+            continue
         if (unknown and bool(hidden.labels)) or hidden.hides(key, labels):
             _tombstone(
                 tx, site, key, None if unknown else labels, read_at, now, True, keep_state=True
