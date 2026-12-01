@@ -290,7 +290,7 @@ def pin_world(world: Path, monkeypatch: pytest.MonkeyPatch, kind: str, slot: int
 
 
 @pytest.mark.parametrize("kind", KINDS)
-@pytest.mark.parametrize("slot", [1, 2])
+@pytest.mark.parametrize("slot", [1, 2, 3, 5])
 def test_a_hidden_pin_changes_no_pin_move_or_unpin_output(
     kind: str,
     slot: int,
@@ -302,6 +302,41 @@ def test_a_hidden_pin_changes_no_pin_move_or_unpin_output(
     hidden = run_all(pin_world(tmp_path / "b", monkeypatch, kind, slot), capsys, PIN_STEPS)
     found = differences(plain, hidden)
     assert not found, "\n".join(found)
+
+
+ANCHOR_STEPS: list[tuple[str, ...]] = [
+    ("unpin", "SECRET-3"),
+    ("unskip", "SECRET-3"),
+    ("move", "AB-4", "--before", "SECRET-3"),
+    ("move", "AB-4", "--after", "SECRET-3"),
+]
+
+
+def anchor_world(world: Path, monkeypatch: pytest.MonkeyPatch, kind: str, stored: bool) -> Path:
+    monkeypatch.setenv("XDG_STATE_HOME", str(world / "state"))
+    set_account("acct-me")
+    seed_ok("AB-4")
+    add_pin("AB-4", 1)
+    store_hidden(kind, "SECRET-3")
+    if stored:
+        add_pin("SECRET-3", 2)
+        add_skip("SECRET-3")
+    mark_refreshed("zeta")
+    return config_file(world, MANUAL_CONFIG)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_unpin_unskip_and_move_anchor_refuse_a_hidden_key_pinned_or_not(
+    kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plain = run_all(anchor_world(tmp_path / "a", monkeypatch, kind, False), capsys, ANCHOR_STEPS)
+    stored = run_all(anchor_world(tmp_path / "b", monkeypatch, kind, True), capsys, ANCHOR_STEPS)
+    found = differences(plain, stored)
+    assert not found, "\n".join(found)
+    assert [step["code"] for step in plain[:-1]] == [20, 20, 20, 20]
 
 
 def test_a_hidden_pin_takes_no_printed_slot(
@@ -500,6 +535,26 @@ def test_a_hidden_unchecked_re_read_is_in_no_count(
     with Store.open() as store, store.write() as tx:
         applied = departures.apply(tx, result, hidden=HiddenRules(projects=["SECRET"]))
     assert (applied.checked, applied.unchecked) == (0, 2)
+
+
+def test_a_gone_key_a_hidden_moved_ticket_landed_on_is_not_marked_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    seed_ok("APP-1")
+    now = datetime.now(UTC)
+    moved = departures.RereadTicket("main", "APP-1", ticket("SECRET-9"), now, requested_key="APP-1")
+    result = departures.DepartureResult(
+        tickets=(moved,), gone=(departures.GoneKey("main", "SECRET-9", now),)
+    )
+    marked: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        ticketstore, "mark_gone", lambda tx, site, key, **kw: marked.append((site, key))
+    )
+    with Store.open() as store, store.write() as tx:
+        applied = departures.apply(tx, result, hidden=HiddenRules(projects=["SECRET"]))
+    assert marked == []
+    assert (applied.checked, applied.unchecked) == (0, 0)
 
 
 def test_a_corrupt_member_row_degrades_estimate_ambiguous_to_false(

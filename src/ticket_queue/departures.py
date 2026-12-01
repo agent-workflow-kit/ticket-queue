@@ -413,11 +413,13 @@ def apply(tx: Tx, result: DepartureResult, *, hidden: HiddenRules) -> Applied:
             unchecked += 1
     for departed in sorted(result.gone, key=lambda g: (g.site, g.key)):
         ident = (departed.site, departed.key)
-        if hidden_among(tx.conn, hidden, [ident]):
-            ticketstore.mark_gone(tx, *ident, read_at=departed.read_at)
-            continue
+        is_hidden = bool(hidden_among(tx.conn, hidden, [ident]))
         if ident in written:  # a moved ticket now lives there
-            unchecked += 1
+            if not is_hidden:
+                unchecked += 1
+            continue
+        if is_hidden:
+            ticketstore.mark_gone(tx, *ident, read_at=departed.read_at)
             continue
         if model.load_ticket(tx.conn, departed.site, departed.key) is None:
             unchecked += 1

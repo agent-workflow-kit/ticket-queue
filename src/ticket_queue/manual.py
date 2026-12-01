@@ -141,12 +141,11 @@ def _find_row_visible(
     """The one ``pins`` / ``skips`` row named, never a hidden ticket's. When only hidden tickets'
     rows match, the key is hidden (exit 20) unless a visible ticket also bears it: then the visible
     one has no such row, as if the hidden twin were not stored."""
+    # raises when the ticket exists and every candidate is hidden, whether or not a row is stored
+    _visible_found(conn, ctx, key, _find_ticket(conn, site, key))
     rows = _find_row(conn, table, site, key)
     hidden = hidden_among(conn, _hidden(ctx), rows)
     visible = [r for r in rows if r not in hidden]
-    if rows and not visible:
-        _visible_found(conn, ctx, key, _find_ticket(conn, site, key))  # raises when all hidden
-        return None
     return _one(key, visible)
 
 
