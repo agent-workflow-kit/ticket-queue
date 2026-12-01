@@ -244,9 +244,9 @@ def tickets(tx: Tx, st: State, now: datetime, limit: int) -> bool:
     for site, keys in by_site.items():
         ticketstore.delete_tickets(tx, site, keys)
         for key in keys:
-            conn.execute(
-                "DELETE FROM ticket_state WHERE site = ? AND key = ?", (site, key)
-            )  # a zero count: the query above kept every ticket whose count is above zero
+            # The state row holds a zero count, or belongs to a hidden ticket (the query above
+            # keeps only visible tickets whose failure count is above zero).
+            conn.execute("DELETE FROM ticket_state WHERE site = ? AND key = ?", (site, key))
     if rows:
         ticketstore.prune_aliases(tx)
     return len(rows) == limit
