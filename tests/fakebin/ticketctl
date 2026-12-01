@@ -36,6 +36,7 @@ import argparse
 import base64
 import binascii
 import datetime
+import fcntl
 import hashlib
 import json
 import os
@@ -871,22 +872,30 @@ def cmd_search(g, a, sc):
 
 
 def canned(argv, sc):
-    """The first scenario response whose match tokens are all in argv (and has uses left)."""
+    """The first scenario response whose match tokens are all in argv (and has uses left).
+
+    The use counts are read, bumped and written under an exclusive flock, so concurrent fake
+    invocations never lose or corrupt a count.
+    """
     path = os.path.join(HERE, "responses-used-ticketctl.json")
-    try:
-        with open(path, encoding="utf-8") as fh:
-            used = json.load(fh)
-    except FileNotFoundError:
-        used = {}
-    for i, rule in enumerate(sc.get("responses", [])):
-        if all(tok in argv for tok in rule.get("match", [])):
-            times = rule.get("times")
-            if times is not None and used.get(str(i), 0) >= times:
-                continue
-            used[str(i)] = used.get(str(i), 0) + 1
-            with open(path, "w", encoding="utf-8") as fh:
-                json.dump(used, fh)
-            return rule
+    with open(path + ".lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                used = json.load(fh)
+        except FileNotFoundError:
+            used = {}
+        for i, rule in enumerate(sc.get("responses", [])):
+            if all(tok in argv for tok in rule.get("match", [])):
+                times = rule.get("times")
+                if times is not None and used.get(str(i), 0) >= times:
+                    continue
+                used[str(i)] = used.get(str(i), 0) + 1
+                tmp = f"{path}.{os.getpid()}.tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(used, fh)
+                os.replace(tmp, path)
+                return rule
     return None
 
 

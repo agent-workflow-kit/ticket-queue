@@ -29,7 +29,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from . import claims, departures, liveread, manual, readview, ticketout, ticketstore
-from .cli import Context
+from .cli import Context, hold_signals
 from .exitcodes import TqError
 from .model import load_ticket
 from .rules import RULES
@@ -52,6 +52,7 @@ class Scan:
     passed_over: list[dict[str, Any]] = field(default_factory=list)
     examined: int = 0
     claimed: dict[str, Any] | None = None  # {"ticket", "claim", "boards", "states"} once claimed
+    unexamined: int = 0  # candidates left when the scan stopped (not counting duplicates)
 
 
 def _now() -> datetime:
@@ -96,8 +97,7 @@ def _examine(
     if ctx.dry_run:
         manual._sweep(tx, ctx, now)
     kind, payload = fetched
-    if kind == departures.UNCHECKED:  # nothing was verified, nothing is stored
-        return {"passed": _passed(cand, cand.key, cand.requested_keys, "read_failed")}
+    assert kind != departures.UNCHECKED  # ``scan`` settles an unchecked read without a lock
     if kind == departures.GONE:
         ticketstore.mark_gone(tx, cand.site, cand.key, read_at=issued)
         found = ticketstore.requested_keys(conn, cand.site, cand.key)
@@ -140,6 +140,8 @@ def _examine(
         tx, ctx, site=site, key=key, board=board, holder=ctx.args.holder, labels=labels, now=now,
         ttl_s=ttl, existing=existing, previous=None,
     )  # fmt: skip
+    if not ctx.dry_run:
+        hold_signals()  # the claim commits with this transaction: print it before a signal exits
     view = readview.load(conn, ctx, now, names, extra=[(site, key)])
     ranked = view.find(site, key)
     assert ranked is not None
@@ -174,40 +176,64 @@ def _read(ctx: Context, site: str, keys: Sequence[str]) -> tuple[datetime, dict[
     return issued, liveread.get_batch(ctx.cfg, site, keys)
 
 
+def _passed_unread(cand: Candidate) -> dict[str, Any]:
+    return _passed(cand, cand.key, cand.requested_keys, "read_failed")
+
+
 def scan(
     ctx: Context, store: Store, candidates: Sequence[Candidate], names: list[str], ttl_s: int | None
 ) -> Scan:
-    """Examine ``candidates`` in order until one is claimed or ``claim.scan_limit`` is reached."""
+    """Examine ``candidates`` in order until one is claimed or ``claim.scan_limit`` is reached.
+
+    A ticket that moved can be listed under its old and its new key: once a canonical
+    ``(site, key)`` was examined, a later candidate resolving to it is skipped without a read (its
+    own key already seen) or without an examination (its read answered with the seen ticket), and
+    it is charged no scan-limit slot.
+    """
     limit = ctx.cfg.claim.scan_limit
     out = Scan()
-    todo = list(candidates[:limit])
+    seen: set[tuple[str, str]] = set()
     index = 0
-    while index < len(todo):
-        site = todo[index].site
-        batch = [todo[index]]
-        while (
-            len(batch) < BATCH and index + len(batch) < len(todo)
-            and todo[index + len(batch)].site == site
-            and todo[index + len(batch)].key not in {c.key for c in batch}
-        ):  # fmt: skip
-            batch.append(todo[index + len(batch)])
-        index += len(batch)
+    while index < len(candidates) and out.examined < limit:
+        site = candidates[index].site
+        batch: list[Candidate] = []
+        room = min(BATCH, limit - out.examined)
+        while index < len(candidates) and len(batch) < room and candidates[index].site == site:
+            cand = candidates[index]
+            if cand.key in {c.key for c in batch}:
+                break
+            index += 1
+            if (site, cand.key) not in seen:
+                batch.append(cand)
+        if not batch:
+            continue
         issued, outcomes = _read(ctx, site, [c.key for c in batch])
         for cand in batch:
             fetched = outcomes.get(cand.key, (departures.UNCHECKED, None))
+            canonical = (site, cand.key)
+            if fetched[0] == departures.TICKET and fetched[1] is not None:
+                canonical = (site, str(fetched[1][0]["key"]))
+            if canonical in seen:
+                continue  # the same ticket under another key: examined already
             out.examined += 1
+            seen.add(canonical)
+            if fetched[0] == departures.UNCHECKED:  # nothing verified, nothing stored: no lock
+                out.passed_over.append(_passed_unread(cand))
+                continue
             try:
                 result = _attempt(store, ctx, cand, fetched, issued, names, ttl_s)
             except TqError as err:
                 if err.code != "unavailable" or err.reason != "contended":
                     raise
                 issued, again = _read(ctx, site, [cand.key])  # steps 2 to 4 once more
-                result = _attempt(
-                    store, ctx, cand, again.get(cand.key, (departures.UNCHECKED, None)), issued,
-                    names, ttl_s,
-                )  # fmt: skip
+                again_fetched = again.get(cand.key, (departures.UNCHECKED, None))
+                if again_fetched[0] == departures.UNCHECKED:
+                    out.passed_over.append(_passed_unread(cand))
+                    continue
+                result = _attempt(store, ctx, cand, again_fetched, issued, names, ttl_s)
             if "claimed" in result:
                 out.claimed = result["claimed"]
                 return out
             out.passed_over.append(result["passed"])
+    out.unexamined = sum(1 for c in candidates[index:] if (c.site, c.key) not in seen)
     return out

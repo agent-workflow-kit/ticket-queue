@@ -235,6 +235,37 @@ def test_canned_response_times_are_consumed(fakebin: FakeBins) -> None:
     assert jtc("whoami")[0] == 0
 
 
+@pytest.mark.parametrize("tool", ["ticketctl", "claude-session"])
+def test_canned_response_counts_survive_concurrent_invocations(
+    fakebin: FakeBins, tool: str
+) -> None:
+    match = ["whoami"] if tool == "ticketctl" else ["list"]
+    fakebin.scenario(
+        tool,
+        responses=[{"match": match, "exit": 12, "stdout": "busy", "times": 8, "unchecked": True}],
+    )
+    procs = [
+        subprocess.Popen(
+            [tool, *match],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(8)
+    ]
+    try:
+        codes = [p.wait(timeout=60) for p in procs]
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=30)
+    assert codes == [12] * 8  # no count was lost: all 8 uses were served
+    after = subprocess.run([tool, *match], capture_output=True, text=True, timeout=30)
+    assert after.returncode != 12  # and the 9th is past ``times``
+
+
 def test_stdin_is_logged_only_when_an_argument_is_dash(fakebin: FakeBins) -> None:
     fakebin.scenario("ticketctl", tickets=TICKETS)
     tc("--json", "search", "--jql-file", "-", stdin="project = X")

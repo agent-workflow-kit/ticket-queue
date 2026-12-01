@@ -33,6 +33,7 @@ and ``responses`` (canned replies ``{"match", "exit", "stdout", "stderr", "sleep
 import argparse
 import base64
 import datetime
+import fcntl
 import json
 import os
 import re
@@ -813,15 +814,17 @@ def cmd_forget(a, sc, sessions):
 
 def canned(argv, sc):
     path = os.path.join(HERE, "responses-used-claude-session.json")
-    used = load(path, {})
-    for i, rule in enumerate(sc.get("responses", [])):
-        if all(tok in argv for tok in rule.get("match", [])):
-            times = rule.get("times")
-            if times is not None and used.get(str(i), 0) >= times:
-                continue
-            used[str(i)] = used.get(str(i), 0) + 1
-            save(path, used)
-            return rule
+    with open(path + ".lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # concurrent fakes must not lose a count
+        used = load(path, {})
+        for i, rule in enumerate(sc.get("responses", [])):
+            if all(tok in argv for tok in rule.get("match", [])):
+                times = rule.get("times")
+                if times is not None and used.get(str(i), 0) >= times:
+                    continue
+                used[str(i)] = used.get(str(i), 0) + 1
+                save(path, used)
+                return rule
     return None
 
 

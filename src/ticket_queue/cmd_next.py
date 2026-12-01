@@ -55,7 +55,7 @@ def _refresh(ctx: Context, names: list[str]) -> tuple[list[dict[str, Any]], Outc
     if not stale:
         return [], None
     args = argparse.Namespace(**{**vars(ctx.args), "full": False, "rerank": False, "board": None})
-    outcome = cmd_refresh.run_boards(replace(ctx, args=args, dry_run=False), stale)
+    outcome = cmd_refresh.run_boards(replace(ctx, args=args), stale)
     assert outcome.data is not None
     return list(outcome.data["boards"]), outcome
 
@@ -146,7 +146,7 @@ def _claim(
             with store.read() as conn:
                 view = readview.load(conn, ctx, now, names)
                 states = ticketout.board_states(conn, ctx, view, names)
-            if result.examined >= ctx.cfg.claim.scan_limit and len(order) > result.examined:
+            if result.examined >= ctx.cfg.claim.scan_limit and result.unexamined > 0:
                 warnings.append(
                     {
                         "code": "scan_limit_reached",

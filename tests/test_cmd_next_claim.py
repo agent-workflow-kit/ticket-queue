@@ -239,15 +239,15 @@ def test_a_pin_overrides_a_soft_rule_on_the_fresh_ticket(
     assert "soft_rule_overridden" in {w["code"] for w in body["ticket"]["warnings"]}
 
 
-def test_a_candidate_skipped_or_claimed_since_the_list_is_passed_over(
+def test_a_candidate_skipped_or_claimed_before_the_list_is_never_a_candidate(
     tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
 ) -> None:
     pair(1)
     pair(2)
     live(fakebin, good("AB-1", **prio(1)), good("AB-2", **prio(2)), pair(3))
     seed_ok("AB-3", **prio(3))
-    # The stored view is read first, the writes below land between the list and the examination
-    # (a hook on the fake is not needed: the examination reads the rows it finds at that time).
+    # Both rows exist before the command starts: the list leaves them out (see the race tests
+    # below for a skip or claim that lands after the list).
     add_skip("AB-1")
     add_claim("AB-2", holder="other")
     body = go(capsys, config_file(tmp_path), "--holder", "h")
@@ -452,3 +452,210 @@ def test_golden_claim_output(
     code, out, _ = run(capsys, cfg, "next", "--claim", "--holder", "h")
     assert code == 22
     assert_golden("next-claim-empty.txt", out)
+
+
+def test_dry_run_with_refresh_stores_nothing_and_scans_the_stored_pool(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tests.refreshhelpers import config as refresh_config
+
+    cfg = refresh_config(tmp_path)
+    seed_ok("APP-1", board="main", sprints=[])
+    fakebin.scenario(
+        "ticketctl",
+        account={"account_id": "acct-me", "display_name": "Me"},
+        tickets=[good("APP-1", sprints=[]), good("APP-9", sprints=[])],
+    )
+    before = dump()
+    code, out, _ = run(
+        capsys, cfg, "next", "--claim", "--refresh", "--dry-run", "--holder", "h", "--json"
+    )
+    body = json.loads(out)
+    validate_against("cli/next.json", body)
+    assert code == 0, out
+    assert body["dry_run"] is True and body["claim"]["key"] == "APP-1"
+    assert body["refresh"]  # the refresh ran and reported
+    assert dump() == before  # nothing stored: not the refresh, not the claim
+    assert sql("SELECT count(*) FROM tickets WHERE key = 'APP-9'") == [(0,)]
+
+
+def test_a_signal_after_the_claim_is_printed_then_exits_143(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import signal
+
+    from ticket_queue import cli
+
+    def handler(ctx: cli.Context) -> cli.Outcome:
+        cli.hold_signals()  # the claim transaction is about to commit
+        os.kill(os.getpid(), signal.SIGTERM)  # our own pid, recorded by os.getpid()
+        return cli.Outcome(text="claimed AB-1\n")
+
+    monkeypatch.setitem(cli.HANDLERS, "boards", handler)
+    code = main(["boards"])
+    out, err_ = capsys.readouterr()
+    assert code == 143 and out == "claimed AB-1\n"
+    assert err_ == "ticket-queue: terminated by SIGTERM\n"
+
+
+def test_a_signal_before_the_claim_still_exits_at_once(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import signal
+
+    from ticket_queue import cli
+
+    def handler(ctx: cli.Context) -> cli.Outcome:
+        os.kill(os.getpid(), signal.SIGINT)
+        raise AssertionError("the signal handler did not raise")
+
+    monkeypatch.setitem(cli.HANDLERS, "boards", handler)
+    code = main(["boards"])
+    out, err_ = capsys.readouterr()
+    assert code == 130 and out == ""
+    assert err_ == "ticket-queue: terminated by SIGINT\n"
+
+
+def write_after_the_list(monkeypatch: pytest.MonkeyPatch, write: Any) -> None:
+    """Run ``write()`` once, between the candidate list being built and the first live read."""
+    real = nextclaim.liveread.get_batch
+    done_once: list[bool] = []
+
+    def hooked(*args: Any, **kwargs: Any) -> Any:
+        if not done_once:
+            done_once.append(True)
+            write()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(nextclaim.liveread, "get_batch", hooked)
+
+
+def test_a_claim_landing_after_the_list_is_passed_over_as_claimed(
+    tmp_path: Path,
+    fakebin: FakeBins,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # AB-1 is a candidate when the list is built; another holder claims it before it is examined.
+    # Only the `claimed` verdict of the examination can reject it (the live ticket is fine).
+    live(fakebin, pair(1), pair(2))
+    write_after_the_list(monkeypatch, lambda: add_claim("AB-1", holder="other"))
+    body = go(capsys, config_file(tmp_path), "--holder", "h")
+    assert body["passed_over"] == [
+        {
+            "key": "AB-1",
+            "site": "main",
+            "requested_keys": [],
+            "outcome": "claim_skipped",
+            "reason": "claimed",
+        }
+    ]
+    assert body["ticket"]["key"] == "AB-2"
+    assert [(r["key"], r["holder"]) for r in claim_rows()] == [("AB-1", "other"), ("AB-2", "h")]
+
+
+def test_a_skip_landing_after_the_list_is_passed_over_as_skipped(
+    tmp_path: Path,
+    fakebin: FakeBins,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    live(fakebin, pair(1), pair(2))
+    write_after_the_list(monkeypatch, lambda: add_skip("AB-1"))
+    body = go(capsys, config_file(tmp_path), "--holder", "h")
+    assert [(p["key"], p["reason"]) for p in body["passed_over"]] == [("AB-1", "skipped")]
+    assert body["ticket"]["key"] == "AB-2"
+    assert [r["key"] for r in claim_rows()] == ["AB-2"]
+
+
+def test_a_read_failed_candidate_takes_no_write_transaction(
+    tmp_path: Path,
+    fakebin: FakeBins,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pair(1)
+    live(
+        fakebin,
+        pair(2),
+        key_errors={"AB-1": {"exit": 12, "code": "unavailable", "reason": None}},
+    )
+    real = nextclaim.manual._transact
+    taken: list[str] = []
+
+    def counting(ctx: Any, store: Any, work: Any) -> Any:
+        taken.append("tx")
+        return real(ctx, store, work)
+
+    monkeypatch.setattr(nextclaim.manual, "_transact", counting)
+    body = go(capsys, config_file(tmp_path), "--holder", "h")
+    assert [(p["key"], p["reason"]) for p in body["passed_over"]] == [("AB-1", "read_failed")]
+    assert body["ticket"]["key"] == "AB-2"
+    assert taken == ["tx"]  # AB-2's only; the unchecked AB-1 locked nothing
+
+
+def test_only_read_failed_candidates_take_no_write_transaction_at_all(
+    tmp_path: Path,
+    fakebin: FakeBins,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pair(1)
+    live(fakebin, {**good("AB-1", **prio(1)), "incomplete": ["ticket"]})  # a stub: unchecked
+    monkeypatch.setattr(
+        nextclaim.manual,
+        "_transact",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("a write transaction was taken")),
+    )
+    body = go(capsys, config_file(tmp_path), "--holder", "h", code=22)
+    assert [(p["key"], p["reason"]) for p in body["passed_over"]] == [("AB-1", "read_failed")]
+
+
+MOVED = {
+    "key": "AB-2",
+    "site": "main",
+    "requested_keys": ["AB-1"],
+    "outcome": "claim_skipped",
+    "reason": "done",
+}
+
+
+def test_a_moved_ticket_is_examined_and_listed_once_alias_first(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_ok("AB-1", **prio(1))
+    seed_ok("AB-2", **prio(2))
+    live(fakebin, done(good("AB-2", **prio(2))), aliases={"AB-1": "AB-2"})
+    body = go(capsys, config_file(tmp_path), "--holder", "h", code=22)
+    assert body["passed_over"] == [MOVED]
+
+
+def test_a_moved_ticket_is_examined_and_listed_once_canonical_first(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_ok("AB-2", **prio(1))
+    seed_ok("AB-1", **prio(2))
+    live(fakebin, done(good("AB-2", **prio(1))), aliases={"AB-1": "AB-2"})
+    body = go(capsys, config_file(tmp_path), "--holder", "h", code=22)
+    assert len(body["passed_over"]) == 1
+    assert body["passed_over"][0]["key"] == "AB-2" and body["passed_over"][0]["reason"] == "done"
+
+
+def test_a_duplicate_of_a_moved_ticket_charges_no_scan_limit_slot(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_ok("AB-1", **prio(1))
+    seed_ok("AB-2", **prio(2))
+    seed_ok("AB-3", **prio(3))
+    live(
+        fakebin,
+        done(good("AB-2", **prio(2))),
+        good("AB-3", **prio(3)),
+        aliases={"AB-1": "AB-2"},
+    )
+    cfg = config_file(tmp_path, with_limit(2))
+    body = go(capsys, cfg, "--holder", "h")
+    assert body["passed_over"] == [MOVED]
+    assert body["ticket"]["key"] == "AB-3"  # AB-1 and AB-2 were one ticket: two slots were enough
