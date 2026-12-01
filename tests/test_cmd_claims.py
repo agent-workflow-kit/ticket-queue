@@ -244,6 +244,35 @@ def test_hidden_entries_follow_the_holder_and_label_filters(
     assert claims(capsys, cfg, "--label", "a=c")["claims"] == []
 
 
+def project_hide_config(tmp_path: Path) -> Path:
+    text = (
+        "ticketctl:\n  default_site: main\nboards:\n  zeta:\n    source: {query: mine}\n"
+        "hidden:\n  projects: [HID]\n"
+    )
+    return config_file(tmp_path, text)
+
+
+def test_a_rowless_claim_of_a_hidden_project_is_printed_hidden(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_claim("HID-1", labels=["a=b"])
+    cfg = project_hide_config(tmp_path)
+    body = claims(capsys, cfg)
+    assert body["claims"] == [
+        {"site": "main", "key": "HID-1", "requested_keys": [], "hidden": True}
+    ]
+    assert claims(capsys, cfg, "--board", "zeta")["claims"] == []
+    assert claims(capsys, cfg, "--holder", "other")["claims"] == []
+
+
+def test_a_rowless_claim_of_a_visible_project_stays_gone(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_claim("AB-1")
+    body = claims(capsys, project_hide_config(tmp_path))
+    assert [c["ticket_state"] for c in body["claims"]] == ["gone"]
+
+
 # --- filters -------------------------------------------------------------------------------------
 
 
@@ -384,7 +413,10 @@ def test_goldens(
         add_claim(k, holder=h, labels=["run=7"])
     sql("UPDATE claims SET claimed_at='2026-11-01T10:00:00Z', renewed_at='2026-11-01T10:30:00Z'")
     sql("UPDATE claims SET expires_at='2026-11-01T14:00:00Z', ttl_s = 14400")
-    sql("UPDATE boards SET last_refresh_at = '2026-11-01T11:59:00Z'")
+    sql(
+        "INSERT INTO boards(name, last_refresh_at, last_full_at, status) "
+        "VALUES ('zeta', '2026-11-01T11:59:00Z', '2026-11-01T11:59:00Z', 'ok')"
+    )
     cfg = hide_config(tmp_path)
     code, out, _ = run(capsys, cfg, "claims", "--json")
     assert code == 0

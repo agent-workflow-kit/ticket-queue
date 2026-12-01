@@ -11,7 +11,7 @@ drops ``consecutive_failures`` (which ``release`` reports). Entries are in ``cla
 is printed as its keys only, with no board, state or text; it follows the ``--holder``, ``--label``
 and ``--site`` filters (claim data, not ticket data) but is left out by ``--board``, which would
 otherwise name its pool. A claim whose ticket row is not stored is ``gone``, with a null title,
-status and url.
+status and url (unless its project is hidden: then it is printed as a hidden claim).
 
 TODO(#32): the full lapsed sweep and ``prune`` end claims; here lapsed rows are only not shown.
 """
@@ -25,6 +25,7 @@ from typing import Any
 from . import boardstate, failures, model, readview, render, ticketout, ticketstore
 from .cli import Context, Outcome
 from .fetch import parse_ts
+from .hiddenrules import HiddenRules
 from .store import Store
 from .store import exists as store_exists
 
@@ -103,8 +104,10 @@ def claims(ctx: Context) -> Outcome:
             )
             view = readview.load(conn, ctx, now, names, extra=chosen)
             by_ident = {(r.candidate.ticket.site, r.candidate.ticket.key): r for r in view.ranked}
+            rules = HiddenRules(projects=cfg.hidden.projects, labels=cfg.hidden.labels)
             for ident in chosen:
-                if ident in view.hidden:
+                # a row-less claim is hidden when its project is (no labels are known)
+                if ident in view.hidden or (ident not in by_ident and rules.hides(ident[1], ())):
                     if ctx.args.board is None:
                         # a hidden claim's aliases stay unlisted: it is never described
                         entries.append(
