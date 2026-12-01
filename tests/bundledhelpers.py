@@ -6,6 +6,7 @@ nothing touches a real claude-session, the real crontab or ``~/.local/state/tick
 
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 from typing import Any
@@ -66,3 +67,25 @@ def tmp_entries() -> list[str]:
 def flag(argv: list[str], name: str) -> list[str]:
     """The values of every ``name VALUE`` pair in ``argv``."""
     return [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == name]
+
+
+def fake_sid(n: int = 1) -> str:
+    """The id the fake gives its ``n``-th session (its documented scheme: base32 of the count)."""
+    return "cs-" + base64.b32encode(n.to_bytes(5, "big")).decode().lower()
+
+
+def artifact_dir(fakebin: FakeBins, n: int = 1) -> Path:
+    """Where the fake freezes the artifact of its ``n``-th session (without the sequence)."""
+    return fakebin.path / "state" / "private" / fake_sid(n) / "runs" / "1" / "artifact"
+
+
+def plant(path: Path, body: bytes = b"{}") -> dict[str, Any]:
+    """Create ``path`` (parents 0700) and return the report ``artifact`` that describes it."""
+    import hashlib
+
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    path.write_bytes(body)
+    return {
+        "name": path.name, "path": str(path), "sha256": hashlib.sha256(body).hexdigest(),
+        "size": len(body),
+    }  # fmt: skip

@@ -121,6 +121,13 @@ def test_the_log_fields_are_those_of_the_rerank_record(tmp_path: Path) -> None:
     assert fields["run_id"] == RUN
 
 
+def test_a_failure_logs_the_count_the_caller_already_dropped(tmp_path: Path) -> None:
+    with pytest.raises(CommandFailure) as exc:
+        run_command(cfg(script(tmp_path, "import sys; sys.exit(3)")), doc2(), dropped=4)
+    assert exc.value.log_fields()["candidates_dropped"] == 4
+    assert exc.value.dropped == 4
+
+
 # -- isolation: argv, environment, directory, process group ---------------------------------------
 
 

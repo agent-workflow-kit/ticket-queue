@@ -15,16 +15,19 @@ from typing import Any
 
 import pytest
 
-from ticket_queue import gateway, statedir
+from ticket_queue import gateway, plugin_check, statedir
 from ticket_queue.rerank import bundled
 from ticket_queue.rerank import sweep as rerank_sweep
 
 from .bundledhelpers import (
     agent,
+    artifact_dir,
     bundled_marker,
     calls,
     fake_sessions,
+    fake_sid,
     flag,
+    plant,
     rerank,
     rig,
     tmp_entries,
@@ -86,8 +89,7 @@ def test_a_bundled_run_applies_the_result_and_records_sandbox_and_cost(
         "exec",
         "status",
         "forget",
-        "list",
-    ]  # fmt: skip  (a session sweep at the start of each board's run, the second board's skipped)
+    ]  # fmt: skip  (one session sweep, just before the run is counted as started; no run, no sweep)
     assert_clean(fakebin)
     assert_no_floor_absent_flags(fakebin.invocations("claude-session"))
 
@@ -248,6 +250,11 @@ FAILURES: dict[str, tuple[dict[str, Any], str]] = {
         {"agent": agent(report_artifact={"path": "/nonexistent/artifact/x"})},
         "artifact_invalid",
     ),
+    "name_not_ranking": ({"agent": agent(name="other.json")}, "artifact_invalid"),
+    "name_differs_from_path": (
+        {"agent": agent(report_artifact={"name": "other.json"})},
+        "artifact_invalid",
+    ),
 }
 
 
@@ -269,21 +276,21 @@ def test_every_failure_keeps_the_order_logs_it_and_leaves_nothing_behind(
     assert_clean(fakebin)
 
 
+def reported(fakebin: FakeBins, artifact: dict[str, Any]) -> None:
+    """The fake reports ``artifact`` for the run and writes none of its own."""
+    fakebin.scenario("claude-session", agent=agent(no_artifact=True), artifact=artifact)
+
+
 def test_a_symlinked_artifact_is_not_followed(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
 ) -> None:
     cfg = rig(tmp_path, fakebin)
     secret = tmp_path / "secret.json"
     secret.write_text("{}")
-    artifact_dir = fakebin.path / "state/private/cs-aaaaaaab/runs/1/artifact"
-    artifact_dir.mkdir(parents=True, mode=0o700)
-    link = artifact_dir / "ranking.json"
+    link = artifact_dir(fakebin) / "1" / "ranking.json"
+    link.parent.mkdir(parents=True, mode=0o700)
     link.symlink_to(secret)
-    fakebin.scenario(
-        "claude-session",
-        agent=agent(no_artifact=True),
-        artifact={"name": "ranking.json", "path": str(link), "sha256": "0" * 64, "size": 2},
-    )
+    reported(fakebin, {"name": "ranking.json", "path": str(link), "sha256": "0" * 64, "size": 2})
     code, body = rerank(capsys, cfg)
     assert code == 12 and zeta(body)["reason"] == "artifact_invalid"
 
@@ -292,17 +299,12 @@ def test_a_hard_linked_artifact_is_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
 ) -> None:
     cfg = rig(tmp_path, fakebin)
-    artifact_dir = fakebin.path / "state/private/cs-aaaaaaab/runs/1/artifact"
-    artifact_dir.mkdir(parents=True, mode=0o700)
+    linked = artifact_dir(fakebin) / "1" / "ranking.json"
+    linked.parent.mkdir(parents=True, mode=0o700)
     original = tmp_path / "orig.json"
     original.write_text("{}")
-    linked = artifact_dir / "ranking.json"
     os.link(original, linked)
-    fakebin.scenario(
-        "claude-session",
-        agent=agent(no_artifact=True),
-        artifact={"name": "ranking.json", "path": str(linked), "sha256": "0" * 64, "size": 2},
-    )
+    reported(fakebin, {"name": "ranking.json", "path": str(linked), "sha256": "0" * 64, "size": 2})
     code, body = rerank(capsys, cfg)
     assert code == 12 and zeta(body)["reason"] == "artifact_invalid"
 
@@ -311,16 +313,65 @@ def test_an_artifact_under_the_session_directory_is_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
 ) -> None:
     cfg = rig(tmp_path, fakebin)
-    inside = fakebin.path / "state/sessions/cs-aaaaaaab/ranking.json"
-    inside.parent.mkdir(parents=True)
-    inside.write_text("{}")
-    fakebin.scenario(
-        "claude-session",
-        agent=agent(no_artifact=True),
-        artifact={"name": "ranking.json", "path": str(inside), "sha256": "0" * 64, "size": 2},
-    )
+    inside = fakebin.path / "state" / "sessions" / fake_sid() / "ranking.json"
+    reported(fakebin, plant(inside))
     code, body = rerank(capsys, cfg)
     assert code == 12 and zeta(body)["reason"] == "artifact_invalid"
+
+
+def test_a_valid_artifact_path_whose_file_is_absent_is_artifact_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
+) -> None:
+    cfg = rig(tmp_path, fakebin)
+    path = artifact_dir(fakebin) / "1" / "ranking.json"
+    reported(fakebin, {"name": "ranking.json", "path": str(path), "sha256": "0" * 64, "size": 2})
+    code, body = rerank(capsys, cfg)
+    assert code == 12 and zeta(body)["reason"] == "artifact_missing"
+    assert not path.parent.exists()  # the shape is right; nothing was ever written there
+
+
+SEQ_LAYOUTS = {
+    "no_seq_dir": ("ranking.json",),
+    "non_numeric_seq": ("latest", "ranking.json"),
+    "nested_deeper": ("1", "x", "ranking.json"),
+    "dotted_seq": ("1.0", "ranking.json"),
+}
+
+
+@pytest.mark.parametrize("layout", sorted(SEQ_LAYOUTS))
+def test_only_artifact_seq_name_is_accepted_as_the_layout(
+    layout: str, tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
+) -> None:
+    cfg = rig(tmp_path, fakebin)
+    body_ = json.dumps({"schema_version": 1, "run_id": "x", "ranking": []}).encode()
+    path = artifact_dir(fakebin).joinpath(*SEQ_LAYOUTS[layout])
+    reported(fakebin, plant(path, body_))
+    code, body = rerank(capsys, cfg)
+    assert code == 12 and zeta(body)["reason"] == "artifact_invalid"
+
+
+def test_a_symlinked_sequence_directory_is_not_followed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
+) -> None:
+    cfg = rig(tmp_path, fakebin)
+    real = tmp_path / "real"
+    artifact = plant(real / "ranking.json")
+    base = artifact_dir(fakebin)
+    base.mkdir(parents=True, mode=0o700)
+    (base / "1").symlink_to(real)
+    artifact["path"] = str(base / "1" / "ranking.json")
+    reported(fakebin, artifact)
+    code, body = rerank(capsys, cfg)
+    assert code == 12 and zeta(body)["reason"] == "artifact_invalid"
+
+
+def test_the_fake_freezes_its_artifact_under_the_ingest_sequence(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
+) -> None:
+    cfg = rig(tmp_path, fakebin)
+    code, body = rerank(capsys, cfg)
+    assert code == 0, body
+    assert (artifact_dir(fakebin) / "1" / "ranking.json").is_file()
 
 
 def test_a_missing_claude_session_is_tool_missing(
@@ -381,7 +432,7 @@ HOSTILE: dict[str, tuple[dict[str, Any], str]] = {
     ),
     "start_exit_1": (response(["start"], exit=1, stderr="x"), "launch_failed"),
     "status_garbage": (
-        response(["status"], stdout={"csession_id": "cs-aaaaaaab", "run": 3}, unchecked=True),
+        response(["status"], stdout={"csession_id": fake_sid(), "run": 3}, unchecked=True),
         "session_failed",
     ),
     "exec_flood": (response(["exec"], flood_bytes=3 * 1024 * 1024), "session_failed"),
@@ -441,7 +492,8 @@ def test_an_orphan_holding_the_pipes_is_killed_and_the_run_still_fails_cleanly(
         "claude-session", agent=agent(), responses=[response(["exec"], fork_holder=True)]
     )
     code, body = rerank(capsys, cfg)
-    assert code == 12 and zeta(body)["reason"] in {"unreported", "session_failed"}
+    # exec exits 0 with no outcome (the canned reply never ran the session): status has no report
+    assert code == 12 and zeta(body)["reason"] == "unreported"
     assert tmp_entries() == []
 
 
@@ -592,14 +644,14 @@ def test_expired_sessions_of_dead_runs_are_stopped_and_forgotten_at_the_start(
         }  # fmt: skip
 
     (fakebin.path / "sessions.json").write_text(
-        json.dumps([stale("cs-aaaaaaab", "ab" * 16, past), stale("cs-aaaaaaac", "cd" * 16, future)])
+        json.dumps([stale(fake_sid(1), "ab" * 16, past), stale(fake_sid(2), "cd" * 16, future)])
     )
     code, body = rerank(capsys, cfg)
     assert code == 0, body
     by_id = {s["csession_id"]: s for s in fake_sessions(fakebin)}
-    assert by_id["cs-aaaaaaab"].get("forgotten") is True
-    assert not by_id["cs-aaaaaaac"].get("forgotten")  # not yet expired
-    assert any(a[1] == "cs-aaaaaaab" for a in calls(fakebin, "stop"))
+    assert by_id[fake_sid(1)].get("forgotten") is True
+    assert not by_id[fake_sid(2)].get("forgotten")  # not yet expired
+    assert any(a[1] == fake_sid(1) for a in calls(fakebin, "stop"))
 
 
 def test_no_session_sweep_runs_for_a_custom_command(
@@ -703,3 +755,297 @@ def test_a_second_manual_run_replaces_the_stored_result(
     assert rows("SELECT count(*) FROM rerank_results") == [(1,)]
     assert len(calls(fakebin, "start")) == 2
     assert sql("SELECT count(*) FROM leases") == [(0,)]
+
+
+# -- review round 1: sweep timing, plugin pinning, cleanup scope, hostile shapes ----------------
+
+
+def test_a_run_that_is_skipped_calls_claude_session_not_even_for_the_session_sweep(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
+) -> None:
+    cfg = config(tmp_path, None)  # no tickets: nothing to rank, so the run is skipped
+    fakebin.scenario("claude-session", agent=agent())
+    code, body = rerank(capsys, cfg)
+    assert code == 0 and zeta(body)["outcome"] == "skipped", body
+    assert fakebin.argvs("claude-session") == []
+
+
+def test_a_failed_version_check_is_followed_by_no_session_call(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
+) -> None:
+    cfg = rig(tmp_path, fakebin)
+    fakebin.scenario("claude-session", agent=agent(), version="0.36.9")
+    code, body = rerank(capsys, cfg)
+    assert code == 12 and zeta(body)["reason"] == "tool_too_old"
+    assert [a[0] for a in fakebin.argvs("claude-session")] == ["list", "--version"]
+
+
+def test_the_plugin_directory_is_checked_once_per_run_and_its_hash_is_pinned(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = rig(tmp_path, fakebin)
+    seen: list[int] = []
+    real = plugin_check.check_launch_dir
+
+    def counting(rr: Any) -> Path:
+        seen.append(1)
+        return real(rr)
+
+    monkeypatch.setattr(plugin_check, "check_launch_dir", counting)
+    code, body = rerank(capsys, cfg)
+    assert code == 0, body
+    assert len(seen) == 1  # the directory checked while preparing is the one the run uses
+
+
+def test_a_plugin_directory_changed_during_the_run_fails_it_launch_failed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin = plugin_copy(tmp_path)
+    cfg = rig(tmp_path, fakebin, plugin_dir=str(plugin))
+    fakebin.scenario("claude-session", agent={"order": "reverse"})
+    real = gateway.claude_session
+
+    def spy(args: Any, **kw: Any) -> Any:
+        done = real(args, **kw)
+        if args[0] == "start":  # the plugin changes between the check and the end of the run
+            skill = plugin / "skills/rank-tickets/SKILL.md"
+            skill.write_text(skill.read_text() + "\nChanged during the run.\n")
+        return done
+
+    monkeypatch.setattr(gateway, "claude_session", spy)
+    code, body = rerank(capsys, cfg)
+    assert code == 12 and zeta(body)["reason"] == "launch_failed"
+    assert rows("SELECT count(*) FROM rerank_results") == [(0,)]
+    assert_clean(fakebin)
+
+
+@pytest.mark.parametrize("sandbox_active", [None, "yes", 1, "true"])
+def test_a_required_sandbox_needs_sandbox_active_to_be_true(
+    sandbox_active: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
+) -> None:
+    cfg = rig(tmp_path, fakebin, sandbox="required")
+    fakebin.scenario("claude-session", agent=agent(), sandbox_active=sandbox_active)
+    code, body = rerank(capsys, cfg)
+    assert code == 12 and zeta(body)["reason"] == "sandbox_unavailable"
+    assert_clean(fakebin)
+
+
+def test_a_preferred_sandbox_accepts_a_missing_or_odd_sandbox_active(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
+) -> None:
+    cfg = rig(tmp_path, fakebin)
+    fakebin.scenario("claude-session", agent=agent(), sandbox_active="yes")
+    code, body = rerank(capsys, cfg)
+    assert code == 0 and zeta(body)["sandbox_active"] is None
+
+
+@pytest.mark.parametrize("directory", ["with space", "quo'te", "dollar$x", "semi;colon", "tab\t"])
+def test_a_claude_session_path_that_is_unsafe_in_a_prompt_is_refused(
+    directory: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = rig(tmp_path, fakebin)
+    odd = tmp_path / directory
+    odd.mkdir()
+    (odd / "claude-session").symlink_to(fakebin.path / "claude-session")
+    monkeypatch.setenv("PATH", f"{odd}{os.pathsep}{os.environ['PATH']}")
+    code, body = rerank(capsys, cfg)
+    assert code == 12 and zeta(body)["reason"] == "launch_failed"
+    assert not calls(fakebin, "start") and not calls(fakebin, "exec")
+    assert tmp_entries() == []
+
+
+def test_a_custom_command_failure_logs_the_real_dropped_count(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
+) -> None:
+    cfg = config(tmp_path, "import sys; sys.exit(3)", top_n=30)
+    seed_three()
+    for n in range(4, 34):
+        seed_ok(
+            f"AB-{n}",
+            title="t" * 190,
+            description="d" * 1000,
+            labels=[f"{x:02}" + "l" * 62 for x in range(20)],
+        )
+    code, body = rerank(capsys, cfg)
+    assert code == 12, body
+    res = zeta(body)
+    assert res["reason"] == "command_failed" and res["candidates_dropped"] > 0
+    assert rerank_logs()[0]["candidates_dropped"] == res["candidates_dropped"]
+
+
+# hostile claude-session answers: wrong JSON types nested in an object must fail the run cleanly
+
+WEIRD = [[], "text", 5, None, True, {"a": 1}, [1, [2]], 10**30, -1, 1.5]
+NOT_DICT = [w for w in WEIRD if not isinstance(w, dict)]
+BAD_RUN = [[], "text", None, True, {"a": 1}, [1, [2]], 10**30, -1, 1.5, 0, 2**53]
+BAD_NAMES = ["text", 5, None, True, {"a": 1}, [1, [2]], 1.5, [5], [["PATH"]], [None]]
+
+
+def hostile(command: str, stdout: Any, exit: int = 0) -> dict[str, Any]:
+    return response([command], stdout=stdout, exit=exit, unchecked=True)
+
+
+def start_ok(**over: Any) -> dict[str, Any]:
+    return {"csession_id": fake_sid(), "run": 1, "required_env_names": [], **over}
+
+
+@pytest.mark.parametrize("exit_code", [1, 12])
+@pytest.mark.parametrize("weird", WEIRD)
+def test_a_failed_start_with_a_hostile_error_envelope_is_launch_failed(
+    exit_code: int,
+    weird: Any,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+) -> None:
+    cfg = rig(tmp_path, fakebin)
+    errors = [{"error": weird}, {"error": {"csession_id": weird}}, {"error": {"end_reason": weird}}]
+    for n, shape in enumerate(errors):
+        fakebin.scenario(
+            "claude-session", agent=agent(), responses=[hostile("start", shape, exit_code)]
+        )
+        code, body = rerank(capsys, cfg)
+        assert code == 12 and zeta(body)["reason"] == "launch_failed", (n, shape, body)
+        assert tmp_entries() == []
+
+
+START_SHAPES = [
+    *({"csession_id": w, "run": 1, "required_env_names": []} for w in WEIRD),
+    *(start_ok(run=w) for w in BAD_RUN),
+    *(start_ok(required_env_names=w) for w in BAD_NAMES),
+]
+
+
+@pytest.mark.parametrize("shape", START_SHAPES, ids=lambda s: json.dumps(s)[:60])
+def test_a_hostile_start_answer_is_launch_failed(
+    shape: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
+) -> None:
+    cfg = rig(tmp_path, fakebin)
+    fakebin.scenario("claude-session", agent=agent(), responses=[hostile("start", shape)])
+    code, body = rerank(capsys, cfg)
+    assert code == 12 and zeta(body)["reason"] == "launch_failed"
+    assert not calls(fakebin, "exec") and tmp_entries() == []
+
+
+def status_shapes() -> list[dict[str, Any]]:
+    sid = fake_sid()
+    return [
+        *(
+            {"csession_id": sid, "csession_dir": "/x/state/sessions/" + sid, "run": w}
+            for w in NOT_DICT
+        ),
+        *({"csession_id": sid, "csession_dir": w, "run": {}} for w in WEIRD if w != "text"),
+        *({"csession_id": w, "csession_dir": "/x", "run": {}} for w in WEIRD),
+    ]
+
+
+@pytest.mark.parametrize("shape", status_shapes(), ids=lambda s: json.dumps(s)[:70])
+def test_a_hostile_status_answer_is_session_failed(
+    shape: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
+) -> None:
+    cfg = rig(tmp_path, fakebin)
+    fakebin.scenario("claude-session", agent=agent(), responses=[hostile("status", shape)])
+    code, body = rerank(capsys, cfg)
+    assert code == 12 and zeta(body)["reason"] == "session_failed"
+    assert_clean(fakebin)
+
+
+def report_status(**run: Any) -> dict[str, Any]:
+    sid = fake_sid()
+    root = "/x/state"
+    return {"csession_id": sid, "csession_dir": f"{root}/sessions/{sid}", "run": run}
+
+
+REPORT_SHAPES: list[tuple[dict[str, Any], str]] = [
+    *((report_status(report=w, outcome="done"), "unreported") for w in NOT_DICT),
+    (report_status(report={"a": 1}, outcome="done"), "session_failed"),
+    *(
+        (
+            report_status(
+                outcome="done",
+                report={"status": "done", "implicit": False, "artifact": w},
+            ),
+            "artifact_missing" if w is None else "artifact_invalid",
+        )
+        for w in WEIRD
+    ),
+    *(
+        (
+            report_status(
+                outcome="done",
+                report={
+                    "status": "done",
+                    "implicit": False,
+                    "artifact": {"name": "ranking.json", "path": w, "sha256": w, "size": w},
+                },
+            ),
+            "artifact_invalid",
+        )
+        for w in WEIRD
+    ),
+    (report_status(outcome=[], report={"status": [], "implicit": False}), "session_failed"),
+]
+
+
+@pytest.mark.parametrize("case", REPORT_SHAPES, ids=lambda c: json.dumps(c[0])[60:140])
+def test_a_hostile_report_in_the_status_is_a_clean_failure(
+    case: tuple[dict[str, Any], str],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+) -> None:
+    shape, reason = case
+    cfg = rig(tmp_path, fakebin)
+    fakebin.scenario("claude-session", agent=agent(), responses=[hostile("status", shape)])
+    code, body = rerank(capsys, cfg)
+    assert code == 12 and zeta(body)["reason"] == reason
+    assert_clean(fakebin)
+
+
+@pytest.mark.parametrize("weird", WEIRD)
+def test_a_hostile_exec_envelope_does_not_crash_the_run(
+    weird: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
+) -> None:
+    cfg = rig(tmp_path, fakebin)
+    shape = {"error": weird, "end_reason": weird}
+    fakebin.scenario("claude-session", agent=agent(), responses=[hostile("exec", shape, exit=12)])
+    code, body = rerank(capsys, cfg)
+    assert code == 12 and zeta(body)["reason"] == "launch_failed"
+
+
+LISTS = [
+    {"sessions": 5},
+    {"sessions": "x"},
+    {"sessions": None},
+    {"sessions": [5, None, "x", [], {"labels": 5}, {"csession_id": 7}, {"csession_id": [1]}]},
+    {"sessions": [{"csession_id": "cs-bbbbbbbb", "labels": [1, None], "live": "x"}]},
+    {"sessions": [{"csession_id": "cs-bbbbbbbb", "labels": "rerank=x", "live": []}]},
+    {"sessions": {"a": 1}},
+]
+
+
+@pytest.mark.parametrize("shape", LISTS, ids=lambda s: json.dumps(s)[:60])
+def test_a_hostile_session_list_does_not_stop_the_cleanup_of_the_own_session(
+    shape: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
+) -> None:
+    cfg = rig(tmp_path, fakebin)
+    fakebin.scenario(
+        "claude-session",
+        agent=agent(),
+        outcome="blocked",
+        responses=[hostile("list", shape)],
+    )
+    code, body = rerank(capsys, cfg)
+    assert code == 12 and zeta(body)["reason"] == "blocked"
+    assert_clean(fakebin)
+    assert [a[1] for a in calls(fakebin, "forget")] == [fake_sid()]

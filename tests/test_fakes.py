@@ -1266,7 +1266,7 @@ def test_the_modelled_agent_writes_and_reports_a_frozen_artifact_the_status_show
     pinned.validate(status, "claude-session/cli/status.json")
     artifact = status["run"]["report"]["artifact"]
     root = os.path.dirname(os.path.dirname(status["csession_dir"]))
-    assert artifact["path"] == f"{root}/private/{sid}/runs/1/artifact/ranking.json"
+    assert artifact["path"] == f"{root}/private/{sid}/runs/1/artifact/1/ranking.json"
     body = Path(artifact["path"]).read_bytes()
     assert artifact["size"] == len(body) and json.loads(body)["ranking"][0]["key"] == "AB-2"
     assert status["run"]["cost_usd"] == 0.5 and (os.stat(artifact["path"]).st_mode & 0o777) == 0o600

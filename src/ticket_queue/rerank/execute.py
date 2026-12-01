@@ -18,8 +18,9 @@ board's ``rerank`` lease (never with ``--dry-run``, which writes nothing, the le
 A failure never fails the command that triggered it: the deterministic order simply stays.
 
 The slot is the custom ``rerank.command`` (``runner``) or, with none, the bundled claude-session run
-(``bundled``). Each re-rank sweeps the leftovers of crashed runs first, after taking its lease
-(``rerank.sweep``: run directories whose lock is free, and the expired sessions).
+(``bundled``). Each re-rank sweeps the leftovers of crashed runs after taking its lease
+(``rerank.sweep``): the run directories whose lock is free first, the expired sessions just before
+the run is counted as started (a skipped run sweeps no sessions).
 """
 
 from __future__ import annotations
@@ -70,6 +71,7 @@ class BoardResult:
 class _Prepared:
     goals: str
     epics: list[str]
+    plugin_dir: Path | None  # the directory checked here; the run uses it, never another check
     plugin_hash: str | None
     marker: str | None
     input_hash: str
@@ -101,11 +103,13 @@ def _prepare(ctx: Context, name: str, keys: list[str]) -> _Prepared:
     rr = cfg.rerank
     goals = _goals(ctx, name)
     epics = list(cfg.boards[name].prioritized_epics)
+    plugin_dir: Path | None = None
     plugin_hash: str | None = None
     marker: str | None = None
     if rr.command is None:  # the bundled implementation: its plugin directory and marker
         try:
-            plugin_hash = plugin_check.plugin_dir_hash(plugin_check.check_launch_dir(rr))
+            plugin_dir = plugin_check.check_launch_dir(rr)
+            plugin_hash = plugin_check.plugin_dir_hash(plugin_dir)
             marker = plugin_check.effective_marker(rr)
         except plugin_check.LaunchFailed as err:
             raise _Unprepared("launch_failed", str(err)) from err
@@ -118,7 +122,7 @@ def _prepare(ctx: Context, name: str, keys: list[str]) -> _Prepared:
         )  # fmt: skip
     except DocumentError as err:
         raise _Unprepared(err.reason, str(err)) from err
-    return _Prepared(goals, epics, plugin_hash, marker, digest)
+    return _Prepared(goals, epics, plugin_dir, plugin_hash, marker, digest)
 
 
 def _result(board: str, outcome: str, reason: str | None, **more: Any) -> dict[str, Any]:
@@ -216,9 +220,6 @@ def _run(
         _, tmp_notes = rerank_sweep.sweep_tmp(store.directory)
         notes.extend(tmp_notes)
     now = clock()
-    if lease is not None:
-        _, session_notes = rerank_sweep.sweep_sessions(cfg, store.directory, now)
-        notes.extend(session_notes)
     with store.read() as conn:
         view = readview.load(conn, ctx, now, [board], rerank=False)
         stored = results.latest(conn, board)
@@ -296,6 +297,9 @@ def _run(
     assert lease is not None
     if failure is None:
         assert doc is not None and prepared is not None
+        # the expired sessions of dead runs go just before a run starts: not for a skipped run
+        _, session_notes = rerank_sweep.sweep_sessions(cfg, store.directory, now)
+        notes.extend(session_notes)
         with store.write() as tx:  # the run counts as started, whatever happens next
             lease.assert_held(tx)
             at = clock()
@@ -387,12 +391,9 @@ def _run_slot(
     """Run the slot: the custom command, or the bundled claude-session run."""
     rr = ctx.cfg.rerank
     if rr.command is not None:
-        return runner.run_command(rr, doc)
-    try:
-        plugin_dir = plugin_check.check_launch_dir(rr)
-    except plugin_check.LaunchFailed as err:
-        raise CommandFailure("launch_failed", str(err), run_id=doc["run_id"]) from err
+        return runner.run_command(rr, doc, dropped=dropped)
+    assert prepared.plugin_dir is not None  # the bundled slot always prepares its directory
     return bundled.run(
-        ctx.cfg, doc, state=state, plugin_dir=plugin_dir, marker=prepared.marker, now=now,
-        dropped=dropped,
+        ctx.cfg, doc, state=state, plugin_dir=prepared.plugin_dir, marker=prepared.marker,
+        now=now, plugin_hash=prepared.plugin_hash, dropped=dropped,
     )  # fmt: skip
