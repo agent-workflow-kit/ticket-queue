@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "ticket-queue/cli/claims.json",
   "title": "claims --json",
-  "description": "Live claims ordered by claimed_at (hidden entries included, in the same order), with their ticket state. count includes hidden entries.",
+  "description": "Live claims ordered by claimed_at (hidden entries included, in the same order), with their ticket state. count includes hidden entries. ref is site:KEY; a stored claim whose ticket row is missing is gone with a null title, status and url.",
   "type": "object",
   "properties": {
     "claims": {
@@ -20,6 +20,9 @@
               },
               "requested_keys": {
                 "$ref": "../defs.json#/$defs/requested_keys"
+              },
+              "ref": {
+                "$ref": "../defs.json#/$defs/ref"
               },
               "board": {
                 "oneOf": [
@@ -68,17 +71,38 @@
                 "type": "object",
                 "properties": {
                   "title": {
-                    "type": "string",
-                    "maxLength": 4096,
-                    "x-untrusted": true
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "maxLength": 4096,
+                        "x-untrusted": true
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "status": {
-                    "$ref": "../defs.json#/$defs/status"
+                    "oneOf": [
+                      {
+                        "$ref": "../defs.json#/$defs/status"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "url": {
-                    "type": "string",
-                    "format": "uri",
-                    "maxLength": 2048
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "format": "uri",
+                        "maxLength": 2048
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "additionalProperties": false,
@@ -94,6 +118,7 @@
               "site",
               "key",
               "requested_keys",
+              "ref",
               "board",
               "holder",
               "labels",

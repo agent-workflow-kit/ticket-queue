@@ -395,6 +395,7 @@ HANDLERS["why"] = _lazy("cmd_why", "why")
 HANDLERS["next"] = _lazy("cmd_next", "next_")
 HANDLERS["claim"] = _lazy("cmd_claim", "claim")
 HANDLERS["release"] = _lazy("cmd_release", "release")
+HANDLERS["claims"] = _lazy("cmd_claims", "claims")
 for _name in ("pin", "unpin", "move", "skip", "unskip"):
     HANDLERS[_name] = _lazy("manual", _name)
 
