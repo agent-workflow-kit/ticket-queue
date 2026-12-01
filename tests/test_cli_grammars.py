@@ -107,14 +107,19 @@ def test_label_flag(argv: list[str], bad: str, capsys: pytest.CaptureFixture[str
 
 
 @pytest.mark.parametrize("argv", [["claim", "A-1"], ["next", "--claim"]])
-def test_too_many_labels(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+def test_too_many_labels(
+    argv: list[str], capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     ok = [x for i in range(16) for x in ("--label", f"k{i}=v")]
-    assert main([*argv, *ok]) == 12  # parses; the command is not implemented yet
+    seen_context(monkeypatch, argv[0])
+    assert main([*argv, *ok]) == 0  # parses (the handler is replaced here)
     capsys.readouterr()
     body = _error([*argv, *ok, "--label", "k16=v"], capsys)
     assert body["reason"] == "too_many_labels"
-    big = [x for _ in range(9) for x in ("--label", "k=" + "v" * 254)]
+    big = [x for i in range(9) for x in ("--label", f"k{i}=" + "v" * 253)]
     assert _error([*argv, *big], capsys)["reason"] == "too_many_labels"
+    same = ["--label", "k=v"] * 17  # an identical pair is a no-op: the limits count distinct pairs
+    assert main([*argv, *same]) == 0
 
 
 def test_claims_filter_labels_are_only_grammar_checked(monkeypatch: pytest.MonkeyPatch) -> None:
