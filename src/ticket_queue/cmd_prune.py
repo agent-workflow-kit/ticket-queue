@@ -45,18 +45,24 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def _loop(store: Store, st: State, phase: Phase) -> None:
-    """Run ``phase`` in one bounded write transaction per call until it has nothing more."""
+def _loop(store: Store, st: State, phase: Phase, *, stall_guard: bool = False) -> None:
+    """Run ``phase`` in one bounded write transaction per call until it has nothing more.
+
+    ``stall_guard`` (for a phase with no cursor) also stops a pass that changed no row, so a
+    phase that keeps saying "more" over rows it cannot act on never loops forever.
+    """
     while True:
         now = store.now = _now()
         with store.write() as tx:
+            before = tx.conn.total_changes
             more = phase(tx, st, now, retention.BATCH)
-        if not more:
+            stalled = tx.conn.total_changes == before
+        if not more or (stall_guard and stalled):
             return
 
 
 def _run_real(store: Store, st: State) -> None:
-    _loop(store, st, retention.sweep_phase)
+    _loop(store, st, retention.sweep_phase, stall_guard=True)
     for phase in retention.PHASES:
         _loop(store, st, phase)
 

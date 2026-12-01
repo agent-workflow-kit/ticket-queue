@@ -1,13 +1,13 @@
 """The leftovers of crashed re-ranks (issue #32; docs/interface.md, Slot contract).
 
 Each re-rank run creates ``tmp/<run_id>.lock`` first, then ``tmp/<run_id>/``, and holds an
-exclusive ``flock`` on the lock file for its whole life. ``prune`` (and, TODO(#34), the start of
+exclusive ``flock`` on the lock file for its whole life. ``prune`` (and, TODO(#36), the start of
 each re-rank) sweeps by lock files: it takes ``tmp/<run>.lock`` with ``LOCK_NB`` and deletes
 ``tmp/<run>/`` only while holding that lock (no age test; descriptor-based, no symlink followed); a
 lock file with no directory is removed. A run between its lock and its directory holds its lock,
 so it is skipped. A directory with no lock file is not ours to judge and is left alone.
 
-TODO(#34): a run that creates the lock file must ``flock`` it and then check that the path still
+TODO(#36): a run that creates the lock file must ``flock`` it and then check that the path still
 names the same inode (this sweep checks it too), so a sweep between create and ``flock`` cannot
 remove a run's lock.
 

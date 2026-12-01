@@ -87,6 +87,8 @@ def test_prune_beside_claims_never_leaves_a_claim_without_its_ticket(
     for key in keys:
         seed_ok(key, board=None)
         age(key, 60)  # old, in no pool: prune's to delete unless a claim keeps it
+    for key in keys:  # held before prune starts: only the claim row keeps the old ticket
+        add_claim(key, holder="h", ttl=timedelta(hours=1))
     slow = [
         {
             "match": ["get", k],
@@ -104,6 +106,10 @@ def test_prune_beside_claims_never_leaves_a_claim_without_its_ticket(
     assert [c for c, _, _ in results] == [0] * 6, [(c, e[-300:]) for c, _, e in results]
     assert [r["key"] for r in claim_rows()] == keys
     assert ticket_keys() == keys  # a claimed ticket is never deleted from under its holder
+    assert all(r["holder"] == "h" for r in claim_rows())
+    # the end state alone cannot tell (a claim stores its own ticket again): prune must not
+    # have deleted a ticket a live claim kept
+    assert [json.loads(o)["removed"]["tickets"] for _, o, _ in results[4:]] == [0, 0]
     orphans = sql(
         "SELECT c.key FROM claims c WHERE NOT EXISTS (SELECT 1 FROM tickets t WHERE "
         "t.site = c.site AND t.key = c.key)"

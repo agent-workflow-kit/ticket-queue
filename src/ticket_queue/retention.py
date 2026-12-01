@@ -199,22 +199,22 @@ def orphans(tx: Tx, st: State, now: datetime, limit: int) -> bool:
     rows = ticketstore.orphan_members(conn, limit)
     ticketstore.delete_member_rows(tx, rows)
     st.counts.member_rows += sum(not rules.hides(key, ()) for _site, key, _board in rows)
-    conn.execute(
+    counters = conn.execute(
         "DELETE FROM ticket_state WHERE rowid IN (SELECT s.rowid FROM ticket_state s WHERE "
         "NOT EXISTS (SELECT 1 FROM tickets t WHERE t.site = s.site AND t.key = s.key) "
         "AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.site = s.site AND c.key = s.key) "
         "LIMIT ?)",
         (limit,),
-    )
+    ).rowcount
     ticketstore.prune_aliases(tx)
-    return len(rows) == limit
+    return len(rows) == limit or counters == limit
 
 
 def tickets(tx: Tx, st: State, now: datetime, limit: int) -> bool:
     """Tombstones nothing keeps, and tickets in no pool since ``retention.tickets``.
 
-    Kept by: a member row, a claim, a pin, a live skip or a failure count above zero (a tombstone
-    needs no age and no member row: its member rows go with it).
+    Kept by: a member row, a claim, a pin, a live skip or a failure count above zero on a visible
+    ticket (a tombstone needs no age and no member row, and its counter goes with it).
     """
     ctx, conn, cur = st.ctx, tx.conn, st.cursor("tickets")
     cutoff = _cutoff(now, ctx.cfg.retention.tickets, "retention.tickets")
@@ -227,7 +227,7 @@ def tickets(tx: Tx, st: State, now: datetime, limit: int) -> bool:
         "AND NOT EXISTS (SELECT 1 FROM skips s WHERE s.site = t.site AND s.key = t.key AND "
         '(s."until" IS NULL OR s."until" NOT GLOB ? OR s."until" > ?)) '
         "AND NOT EXISTS (SELECT 1 FROM ticket_state z WHERE z.site = t.site AND z.key = t.key "
-        "AND z.consecutive_failures > 0) ORDER BY t.site, t.key LIMIT ?",
+        "AND z.consecutive_failures > 0 AND t.hidden_at IS NULL) ORDER BY t.site, t.key LIMIT ?",
         (*cur.after, cutoff, _WELL_FORMED, format_ts(now), limit),
     ).fetchall()
     rules = st.rules()

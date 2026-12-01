@@ -15,7 +15,8 @@ event, not in ``SweepResult``), and its pin is never dropped as done or gone (th
 state for a tombstone). A pin of a ticket in no pool (dormant) is not touched for that reason.
 
 ``--dry-run`` runs the same code inside a transaction the caller rolls back and writes no record.
-Lapsed claims are bounded per call (``limit``); ``SweepResult.more`` says there may be more.
+Lapsed claims are bounded per call (``limit``); ``SweepResult.more`` says there may be more
+(``limit`` claims were ended and the scan did not reach its end).
 ``spare`` names the one key ``release`` ends itself, so that it can report the claim's site.
 """
 
@@ -104,24 +105,36 @@ def _lapsed_claims(
     conn = tx.conn
     spared = _spared(conn, spare)
     cutoff = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    rows = conn.execute(
-        "SELECT site, key FROM claims WHERE expires_at GLOB ? AND expires_at <= ? "
-        "ORDER BY expires_at, site, key LIMIT ?",
-        (_WELL_FORMED, cutoff, limit),
-    ).fetchall()
-    result.more = len(rows) == limit
-    for site, key in rows:
-        record = claims.get(conn, site, key)
-        if record is None or record.live(now):
-            continue
-        if ("", key) in spared or (site, key) in spared:
-            continue
-        hidden = hidden_ident(conn, rules, site, key)
-        if hidden or ctx.dry_run:
-            conn.execute("DELETE FROM claims WHERE site = ? AND key = ?", (site, key))
-        else:
-            claims.end_lapsed(tx, ctx, record, claims.owner_board(conn, ctx, site, key))
-        result.claims_lapsed += not hidden
+    after: tuple[str, str, str] = ("", "", "")
+    ended = 0
+    while True:
+        # A keyset scan over the GLOB-matching rows, so an unreadable-but-matching value that
+        # stays in the table is passed over and never hides a genuine lapsed claim behind it.
+        rows = conn.execute(
+            "SELECT expires_at, site, key FROM claims WHERE expires_at GLOB ? "
+            "AND expires_at <= ? AND (expires_at, site, key) > (?, ?, ?) "
+            "ORDER BY expires_at, site, key LIMIT ?",
+            (_WELL_FORMED, cutoff, *after, limit),
+        ).fetchall()
+        for expires_at, site, key in rows:
+            after = (expires_at, site, key)
+            record = claims.get(conn, site, key)
+            if record is None or record.live(now):
+                continue
+            if ("", key) in spared or (site, key) in spared:
+                continue
+            hidden = hidden_ident(conn, rules, site, key)
+            if hidden or ctx.dry_run:
+                conn.execute("DELETE FROM claims WHERE site = ? AND key = ?", (site, key))
+            else:
+                claims.end_lapsed(tx, ctx, record, claims.owner_board(conn, ctx, site, key))
+            result.claims_lapsed += not hidden
+            ended += 1
+            if ended == limit:
+                result.more = True  # a further page may remain
+                return
+        if len(rows) < limit:
+            return
 
 
 def _pin_reason(

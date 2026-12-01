@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,7 @@ from .prunehelpers import (
     dump,
     event_ids,
     events,
+    fails,
     log_file_bytes,
     log_records,
     make_done,
@@ -486,3 +488,70 @@ def test_an_interrupt_between_batches_leaves_whole_batches(
     assert sql("PRAGMA integrity_check") == [("ok",)]
     monkeypatch.setattr(ticketstore, "delete_tickets", real)
     assert prune(capsys, cfg)["removed"]["tickets"] == 3
+
+
+# --- review round 1 ---------------------------------------------------------------------------
+
+
+def test_unreadable_lapsed_claims_do_not_stall_the_scan(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = config_file(tmp_path)
+    monkeypatch.setattr(retention, "BATCH", 5)
+    seed_ok("AB-1")
+    add_claim("AB-1", ttl=timedelta(minutes=-1))
+    for n in range(12):  # sort before the real one, match the GLOB, can never be read as a time
+        key = f"BAD-{n}"
+        add_claim(key)
+        sql("UPDATE claims SET expires_at = ? WHERE key = ?", f"0000-01-{n + 1:02d}T00:00:00Z", key)
+    body = prune(capsys, cfg)
+    assert body["removed"]["claims_lapsed"] == 1
+    assert "AB-1" not in claim_keys() and len(claim_keys()) == 12
+
+
+def test_a_tombstone_with_a_failure_count_is_pruned(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = config_file(tmp_path)
+    seed_ok("AB-1", board=None)
+    seed_ok("AB-2", board=None)
+    age("AB-2", 90)
+    sql("UPDATE tickets SET hidden_at = ? WHERE key = 'AB-1'", stamp(days=1))
+    for key in ("AB-1", "AB-2"):
+        sql("INSERT INTO ticket_state(site, key, consecutive_failures) VALUES ('main',?,3)", key)
+    prune(capsys, cfg)
+    assert ticket_keys() == ["AB-2"]  # the visible ticket's counter keeps it, the tombstone goes
+    assert sql("SELECT key FROM ticket_state") == [("AB-2",)]
+
+
+def test_more_orphan_counters_than_a_batch_go_in_one_prune(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = config_file(tmp_path)
+    monkeypatch.setattr(retention, "BATCH", 3)
+    for n in range(8):
+        sql(
+            "INSERT INTO ticket_state(site, key, consecutive_failures) VALUES ('main',?,1)",
+            f"GONE-{n}",
+        )
+    prune(capsys, cfg)
+    assert sql("SELECT count(*) FROM ticket_state") == [(0,)]
+
+
+def test_a_locked_store_exits_12_unavailable(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    from ticket_queue import cmd_prune, statedir
+
+    cfg = config_file(tmp_path)
+    sql("SELECT 1")
+    monkeypatch.setattr(cmd_prune, "DEFAULT_BUSY_TIMEOUT_MS", 200)
+    db = sqlite3.connect(statedir.state_directory() / "state.db", isolation_level=None)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        fails(capsys, cfg, "prune", code=12, error="unavailable", reason="contended")
+    finally:
+        db.execute("ROLLBACK")
+        db.close()
