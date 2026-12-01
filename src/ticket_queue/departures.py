@@ -42,7 +42,7 @@ from .hiddenrules import HiddenRules
 from .model import StoredTicket
 from .ordering import Candidate, make_candidate, rank
 from .query.sort import ident_key
-from .rules import RuleInputs, StoreFacts, is_live
+from .rules import RuleInputs, StoreFacts, is_hidden, is_live
 from .scoring import ScoreSettings
 from .store import Tx, format_ts
 
@@ -150,11 +150,16 @@ def reread_keys(
         for key, until in conn.execute('SELECT key, "until" FROM skips WHERE site = ?', (site,))
         if is_live(until, now)
     }
-    chosen = {key for key in mine if key in claimed or key in pinned}
+    by_key = {t.key: t for t in fetched.tickets}
+    chosen = {key for key in mine if key in claimed}
+    for key in sorted(mine & pinned - claimed):
+        old = model.load_ticket(conn, site, key)
+        row = _overlay(old, by_key[key]) if key in by_key else old
+        if row is None or not is_hidden(row, hidden):  # a hidden pinned ticket is not re-read
+            chosen.add(key)
     if unowned_claims:
         chosen |= {key for key in claimed if key not in owners}
 
-    by_key = {t.key: t for t in fetched.tickets}
     account_id = accounts.account_id(conn, site)
     inputs = RuleInputs.for_board(boards[board], hidden, account_id)
     settings = ScoreSettings.from_board(boards[board])

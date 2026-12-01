@@ -1004,7 +1004,7 @@
         "board",
         "status"
       ],
-      "description": "status excluded is enabled: false; status disabled is a configuration error of the last refresh; rerank_disabled is never a board status. pool counts the board's member rows; eligible counts the candidates it owns. counts.departures_unchecked above 0 adds the warning departures_unchecked."
+      "description": "status excluded is enabled: false; status disabled is a configuration error of the last refresh; rerank_disabled is never a board status. pool counts the board's member rows that are not hidden (a hidden ticket is in no count); eligible counts the candidates it owns. counts.departures_unchecked above 0 adds the warning departures_unchecked."
     },
     "ticket_base": {
       "type": "object",

@@ -30,9 +30,9 @@ from typing import Any
 from . import accounts, model
 from .cli import Context
 from .exitcodes import TqError
-from .hiddenrules import HiddenRules
+from .hiddenrules import NO_HIDDEN, HiddenRules
 from .ordering import Ranked, make_candidate, rank
-from .rules import RuleInputs, StoreFacts, is_live
+from .rules import RuleInputs, StoreFacts, is_hidden, is_live
 from .scoring import ScoreSettings
 
 Ident = tuple[str, str]
@@ -154,8 +154,13 @@ def _owners(conn: sqlite3.Connection, order: Sequence[str]) -> dict[Ident, str]:
     return best
 
 
+def _hidden_pin(conn: sqlite3.Connection, site: str, key: str, hidden: HiddenRules) -> bool:
+    stored = model.load_ticket(conn, site, key)
+    return stored is not None and is_hidden(stored, hidden)
+
+
 def _live_rows(
-    conn: sqlite3.Connection, now: datetime
+    conn: sqlite3.Connection, now: datetime, hidden: HiddenRules = NO_HIDDEN
 ) -> tuple[dict[Ident, ClaimRow], dict[Ident, PinRow], dict[Ident, SkipRow], dict[Ident, int]]:
     claims: dict[Ident, ClaimRow] = {}
     for r in conn.execute(
@@ -170,9 +175,11 @@ def _live_rows(
         for r in conn.execute(
             "SELECT site, key, pin_position, created_at, expires_at FROM pins ORDER BY pin_position"
         )
-        if is_live(r[4], now)
+        if is_live(r[4], now) and not _hidden_pin(conn, r[0], r[1], hidden)
     ]
-    for rank_, r in enumerate(live, start=1):  # a lapsed, unswept pin leaves no gap
+    # a lapsed, unswept pin leaves no gap, and neither does the pin of a hidden ticket: a
+    # ``pin_position`` never tells how many hidden tickets are pinned (#95)
+    for rank_, r in enumerate(live, start=1):
         pins[(r[0], r[1])] = PinRow(rank_, r[3], r[4])
     skips: dict[Ident, SkipRow] = {}
     for r in conn.execute('SELECT site, key, source, reason, "until", created_at FROM skips'):
@@ -204,10 +211,10 @@ def load(
     chosen = set(scope)
     extra_keys = set(extra)
     wanted = {k for k, b in owners.items() if b in chosen} | extra_keys
-    claims, pins, skips, failures = _live_rows(conn, now)
+    hidden = HiddenRules(projects=cfg.hidden.projects, labels=cfg.hidden.labels)
+    claims, pins, skips, failures = _live_rows(conn, now, hidden)
     sites = {site for site, _ in wanted}
     account_of = accounts.account_ids(conn, sorted(sites))
-    hidden = HiddenRules(projects=cfg.hidden.projects, labels=cfg.hidden.labels)
     settings = {n: ScoreSettings.from_board(cfg.boards[n]) for n in order}
     default_settings = ScoreSettings.default()
     candidates = []

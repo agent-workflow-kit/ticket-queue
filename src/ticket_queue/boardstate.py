@@ -21,14 +21,18 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator
 from datetime import datetime
 from typing import Any
 
-from . import grammars
+from . import grammars, model
 from .config import Config
 from .failures import retry_remaining
 from .fetch import parse_ts
+from .hiddenrules import NO_HIDDEN, HiddenRules
+from .model import StoredTicket
 from .refresh import stored_state
+from .rules import is_hidden
 
 ESTIMATE_KEY = "fields.estimate"
 ZERO: dict[str, int] = {
@@ -55,19 +59,32 @@ def _stale(refreshed_at: str | None, stale_after: str, now: datetime) -> bool:
     return now - moment > grammars.parse_duration(stale_after)
 
 
-def estimate_ambiguous(conn: sqlite3.Connection, board: str) -> bool:
+def visible_members(
+    conn: sqlite3.Connection, board: str, hidden: HiddenRules
+) -> Iterator[StoredTicket | None]:
+    """The board's member rows that are not hidden (None: a member with no ticket row).
+
+    The same predicate as the read commands' (``rules.is_hidden``: a tombstone, or a stored row
+    the current ``hidden.*`` lists hide), so a hidden ticket is in no count or warning (#95).
+    """
+    for site, key in conn.execute(
+        "SELECT site, key FROM board_members WHERE board = ? ORDER BY site, key", (board,)
+    ).fetchall():
+        ticket = model.load_ticket(conn, site, key)
+        if ticket is None or not is_hidden(ticket, hidden):
+            yield ticket
+
+
+def estimate_ambiguous(
+    conn: sqlite3.Connection, board: str, hidden: HiddenRules = NO_HIDDEN
+) -> bool:
     """True when the board has live members and every one names ``estimate`` in ``incomplete``."""
     seen = 0
-    for (raw,) in conn.execute(
-        "SELECT t.ticket_json FROM board_members m JOIN tickets t "
-        "ON t.site = m.site AND t.key = m.key WHERE m.board = ? AND t.hidden_at IS NULL",
-        (board,),
-    ):
+    for ticket in visible_members(conn, board, hidden):
+        if ticket is None:
+            continue
         seen += 1
-        try:
-            incomplete = json.loads(raw).get("incomplete")
-        except (ValueError, AttributeError):
-            return False
+        incomplete = ticket.fields.get("incomplete") if isinstance(ticket.fields, dict) else None
         if not isinstance(incomplete, list) or "estimate" not in incomplete:
             return False
     return seen > 0
@@ -97,6 +114,7 @@ def board_state(
     ``counts`` (``ZERO``'s keys) is added for an enabled board when given.
     """
     board = cfg.boards[name]
+    hidden = HiddenRules(projects=cfg.hidden.projects, labels=cfg.hidden.labels)
     enabled = board.enabled
     row = stored_state(conn, name) if conn is not None else None
     refreshed = row.get("last_refresh_at") if row else None
@@ -112,9 +130,7 @@ def board_state(
     if row is not None:
         assert conn is not None
         state["last_full_at"] = row.get("last_full_at")
-        state["pool"] = conn.execute(
-            "SELECT COUNT(*) FROM board_members WHERE board = ?", (name,)
-        ).fetchone()[0]
+        state["pool"] = sum(1 for _ in visible_members(conn, name, hidden))
         state["retry_after"] = retry_remaining(row, now) if enabled else None
         error = _error(row) if enabled else None
         if error is not None:
@@ -134,7 +150,7 @@ def board_state(
             ).fetchone()
         ):
             warnings.append(_warning("me_unknown", name))
-        if estimate_ambiguous(conn, name):
+        if estimate_ambiguous(conn, name, hidden):
             warnings.append(
                 _warning(
                     "estimate_ambiguous",
