@@ -10,7 +10,8 @@ The ``--force`` human-only test runs in ``cli._run`` before this handler; here `
 only when the override was needed (the claim's holder differs from ``--holder``).
 
 TODO(#30): the ``post-release`` outbox event, then ``post-auto-skip`` (``caused_by`` the first), are
-enqueued in this transaction right after the ``release`` and ``auto_skip`` log records.
+enqueued in this transaction in ``_log``, right after the ``release`` and ``auto_skip`` log records
+(the last step before the commit, after every database write).
 """
 
 from __future__ import annotations
@@ -38,12 +39,12 @@ def _failures(conn: Any, site: str, key: str) -> int:
 
 
 def _unchanged(
-    conn: Any, ctx: Context, site: str | None, key: str, *, count: int = 0
+    conn: Any, ctx: Context, site: str | None, key: str, *, count: int = 0, named: bool = True
 ) -> dict[str, Any]:
     return {
         "key": key,
         "site": site,
-        "requested_keys": ticketstore.requested_keys(conn, site, key) if site else [],
+        "requested_keys": ticketstore.requested_keys(conn, site, key) if site and named else [],
         "released": False,
         "unchanged": True,
         "failed": False,
@@ -55,16 +56,34 @@ def _unchanged(
     }
 
 
+def _unclaimed(conn: Any, ctx: Context, site: str | None, key: str) -> dict[str, Any]:
+    """The result for an argument that names no claim.
+
+    The one visible stored ticket the argument names reports its stored failure count (and, with a
+    site given, its canonical key and aliases). A hidden, missing or ambiguous one is echoed as
+    given with no aliases and a count of 0, so the output is no oracle for what the config hides.
+    """
+    tickets = manual._find_ticket(conn, site, key)
+    if len(tickets) == 1 and not claims.is_hidden(conn, ctx, *tickets[0]):
+        t_site, t_key = tickets[0]
+        return _unchanged(
+            conn, ctx, site, t_key if site else key, count=_failures(conn, t_site, t_key)
+        )
+    return _unchanged(conn, ctx, site, key, named=False)
+
+
 def _locate(conn: Any, ctx: Context, site: str | None, key: str) -> tuple[str, str] | None:
     """The one ``(site, key)`` holding a claim row the argument names, None when there is none.
 
-    A hidden ticket's claim can still be released (nothing is described), but an ambiguity never
-    names a candidate the current config hides.
+    A hidden ticket's claim can still be released (nothing is described), but a hidden candidate
+    is never counted or named: with several candidates only the visible ones count, two or more
+    are ambiguous, one is released and none is a claim that is not there.
     """
     found = manual._find_row(conn, "claims", site, key)
     if len(found) > 1:
-        visible = [f for f in found if not claims.is_hidden(conn, ctx, *f)]
-        raise manual._ambiguous(key, visible)
+        found = [f for f in found if not claims.is_hidden(conn, ctx, *f)]
+        if len(found) > 1:
+            raise manual._ambiguous(key, found)
     return found[0] if found else None
 
 
@@ -77,8 +96,7 @@ def _transaction(tx: Tx, ctx: Context) -> dict[str, Any]:
     site, key = manual._split(args.key, ctx)
     found = _locate(conn, ctx, site, key)
     if found is None:
-        canonical = ticketstore.resolve_key(conn, site, key) if site else key
-        return _unchanged(conn, ctx, site, canonical)
+        return _unclaimed(conn, ctx, site, key)
     t_site, t_key = found
     record = claims.get(conn, t_site, t_key)
     assert record is not None
@@ -107,30 +125,12 @@ def _transaction(tx: Tx, ctx: Context) -> dict[str, Any]:
         )
     count = _failures(conn, t_site, t_key)
     forced = mismatch  # --force was given and was needed
-    if not ctx.dry_run:
-        claims.log_release(
-            tx,
-            ctx,
-            {
-                "site": t_site,
-                "key": t_key,
-                "holder": record.holder,
-                "labels": list(record.labels),
-                "reason": "forced" if forced else "released",
-                "actor": ctx.actor,
-                "actor_source": ctx.actor_source,
-                "decision_ids": list(ctx.decision_ids),
-                "failed": bool(args.failed),
-                "forced": forced,
-                "consecutive_failures": count,
-                "tty": identity.stdin_is_tty(),
-            },
-            board,
-        )
     auto_skip = None
     limit = ctx.cfg.claim.max_failures  # read now: a lowered limit applies at the next failure
     if args.failed and count >= limit:
-        auto_skip = _auto_skip(tx, ctx, t_site, t_key, stamp, count, limit)
+        auto_skip = _auto_skip(tx, t_site, t_key, ctx.actor, stamp, count, limit)
+    if not ctx.dry_run:  # the log is the last step before the commit: no orphan on an interrupt
+        _log(tx, ctx, record, board, forced, count, auto_skip is not None)
     return {
         "key": t_key,
         "site": t_site,
@@ -156,18 +156,53 @@ def _mismatch(key: str) -> TqError:
 
 
 def _auto_skip(
-    tx: Tx, ctx: Context, site: str, key: str, stamp: str, count: int, limit: int
+    tx: Tx, site: str, key: str, actor: str, stamp: str, count: int, limit: int
 ) -> dict[str, Any]:
-    """The auto skip, replacing any skip (a ticket has one); it never times out."""
+    """The auto skip row, replacing any skip (a ticket has one); it never times out."""
     reason = f"{count} consecutive failed releases (claim.max_failures {limit})"
     tx.conn.execute(
         'INSERT INTO skips(site, key, source, reason, "until", created_at, actor) '
         "VALUES (?, ?, 'auto', ?, NULL, ?, ?) ON CONFLICT(site, key) DO UPDATE SET "
         'source = excluded.source, reason = excluded.reason, "until" = excluded."until", '
         "created_at = excluded.created_at, actor = excluded.actor",
-        (site, key, reason, stamp, ctx.actor),
+        (site, key, reason, stamp, actor),
     )
-    if not ctx.dry_run:
+    return manual._skip_object(tx.conn, site, key, ("auto", reason, None, stamp))
+
+
+def _log(
+    tx: Tx,
+    ctx: Context,
+    record: claims.ClaimRecord,
+    board: str | None,
+    forced: bool,
+    count: int,
+    skipped: bool,
+) -> None:
+    """The ``release`` record, then the ``auto_skip`` one, back to back (the transaction's last
+    step: every database write is done, so an interrupt before the commit leaves no record of it).
+    """
+    site, key = record.site, record.key
+    claims.log_release(
+        tx,
+        ctx,
+        {
+            "site": site,
+            "key": key,
+            "holder": record.holder,
+            "labels": list(record.labels),
+            "reason": "forced" if forced else "released",
+            "actor": ctx.actor,
+            "actor_source": ctx.actor_source,
+            "decision_ids": list(ctx.decision_ids),
+            "failed": bool(ctx.args.failed),
+            "forced": forced,
+            "consecutive_failures": count,
+            "tty": identity.stdin_is_tty(),
+        },
+        board,
+    )
+    if skipped:
         tx.append_log(  # the schema's auto_skip record carries no ``tty``
             logs.LogFile.from_config(ctx.cfg),
             {
@@ -181,7 +216,6 @@ def _auto_skip(
                 "failures": count,
             },
         )
-    return manual._skip_object(tx.conn, site, key, ("auto", reason, None, stamp))
 
 
 def release(ctx: Context) -> Outcome:

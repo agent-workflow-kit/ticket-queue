@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import signal
+import subprocess
 import time
 from pathlib import Path
 
+import pytest
+
+from ticket_queue import statedir
+from ticket_queue.exitcodes import TqError
 from ticket_queue.store import Store
 
 from .claimhelpers import FakeBins, good, live
@@ -21,7 +28,6 @@ from .releasehelpers import (
     seed,
     set_failures,
     skip_rows,
-    sql,
 )
 from .test_cmd_claim_process import finish, start
 
@@ -68,9 +74,12 @@ def test_a_holder_and_a_non_holder_racing_end_with_the_claim_released(tmp_path: 
     assert claim_keys() == [] and failures() == 0 and skip_rows() == []
 
 
-def test_release_racing_a_renewal_has_one_consistent_winner(
+def test_a_release_racing_a_slow_renewal_leaves_one_consistent_state(
     tmp_path: Path, fakebin: FakeBins
 ) -> None:
+    # The renewal reads live for a second and the release does not, so the release commits first
+    # in practice (the renewed-first branch below is kept as a guard; forcing it would need a
+    # production hook, which is deliberately absent).
     cfg = config_file(tmp_path)
     seed_ok("AB-1")
     hold("AB-1")
@@ -96,25 +105,69 @@ def test_release_racing_a_renewal_has_one_consistent_winner(
     assert failures() == 0
 
 
-def test_sigint_while_waiting_for_the_lock_leaves_no_partial_change(tmp_path: Path) -> None:
+def log_lock_held() -> int:
+    """An exclusive flock on ``log.lock`` held by the test (close the returned fd to release it)."""
+    fd = os.open(statedir.state_directory() / "log.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def wait_in_transaction(proc: subprocess.Popen[str]) -> None:
+    """Poll until ``proc`` holds the store's write lock (it is then past its reads)."""
+    probe = Store.open(busy_timeout_ms=50)
+    try:
+        for _ in range(160):  # at most about 8 seconds, inside the log lock's 10 second wait
+            assert proc.poll() is None, "the release ended before it reached the log append"
+            try:
+                with probe.write():
+                    pass
+            except TqError:
+                time.sleep(0.5)  # in the transaction; let it reach the blocked log append
+                return
+            time.sleep(0.05)
+    finally:
+        probe.close()
+    raise AssertionError("the release never took the write lock")
+
+
+@pytest.mark.parametrize(
+    ("sig", "code"), [(signal.SIGINT, 130), (signal.SIGTERM, 143)], ids=["sigint", "sigterm"]
+)
+@pytest.mark.parametrize("phase", ["store-lock", "log-lock"])
+def test_a_signal_before_the_commit_leaves_no_partial_change_and_no_orphan_record(
+    tmp_path: Path, phase: str, sig: signal.Signals, code: int
+) -> None:
     cfg = config_file(tmp_path)
     seed("AB-1")
     hold("AB-1")
-    set_failures(2)
+    set_failures(2)  # the third failure: a claim delete, a counter, a skip and two records
     before = dump()
     holder = Store.open()
+    log_fd = None
     proc = None
     try:
-        with holder.write():
+        if phase == "store-lock":
+            with holder.write():
+                proc = start(release_args(cfg, "--failed"))
+                time.sleep(2.0)
+                assert proc.poll() is None  # waiting for the write lock
+                proc.send_signal(sig)
+                got = proc.wait(timeout=60)
+        else:
+            log_fd = log_lock_held()
             proc = start(release_args(cfg, "--failed"))
-            time.sleep(2.0)
-            assert proc.poll() is None  # waiting for the lock
-            proc.send_signal(signal.SIGINT)
-            code = proc.wait(timeout=60)
+            wait_in_transaction(proc)  # every write is done; the log append is blocked
+            proc.send_signal(sig)
+            got = proc.wait(timeout=60)
     finally:
         holder.close()
+        if log_fd is not None:
+            os.close(log_fd)
         if proc is not None:
             finish([proc])
-    assert code == 130
-    assert dump() == before
-    assert sql("SELECT count(*) FROM skips") == [(0,)] and events("release") == []
+    assert got == code
+    assert dump() == before  # the claim, counter and skip are as they were
+    # The log appends are the last step before the commit, so no record exists for the change. (An
+    # interrupt between the two appends could leave a release record without its auto_skip; the
+    # blocked append here is the first.)
+    assert events("release", "auto_skip") == []

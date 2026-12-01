@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from ticket_queue import cmd_release, identity
-from ticket_queue.store import Store
+from ticket_queue.store import Store, Tx
 
 from .cmdhelpers import run, run_json
 from .golden import assert_golden
@@ -117,8 +117,50 @@ def test_releasing_an_unclaimed_ticket_is_unchanged_and_counts_nothing(
     before = dump()
     body = release(capsys, cfg, "AB-1", "--failed", "--holder", "h")
     assert (body["released"], body["unchanged"], body["failed"]) == (False, True, False)
-    assert body["site"] is None and body["consecutive_failures"] == 0
+    assert body["site"] is None and body["consecutive_failures"] == 2  # the stored count, unchanged
     assert dump() == before and events("release") == []
+
+
+def test_an_unclaimed_auto_skipped_ticket_reports_its_stored_count(
+    capsys: pytest.CaptureFixture[str], cfg: Path
+) -> None:
+    seed("AB-1")
+    set_failures(2)
+    hold("AB-1")
+    release(capsys, cfg, "AB-1", "--failed", "--holder", "h")  # the third failure: auto skip
+    assert failures() == 3 and len(skip_rows()) == 1
+    before = dump()
+    for arg in ("AB-1", "main:AB-1"):
+        body = release(capsys, cfg, arg, "--holder", "h")
+        assert body["unchanged"] is True and body["consecutive_failures"] == 3
+    assert dump() == before
+
+
+def test_an_unclaimed_ticket_on_two_sites_reports_no_count(
+    capsys: pytest.CaptureFixture[str], cfg: Path
+) -> None:
+    seed("AB-1", site="main")
+    seed("AB-1", site="main2")
+    set_failures(2, site="main")
+    body = release(capsys, cfg, "AB-1")
+    assert body["unchanged"] is True and body["consecutive_failures"] == 0
+    assert release(capsys, cfg, "main:AB-1")["consecutive_failures"] == 2
+
+
+def test_an_unclaimed_hidden_ticket_is_echoed_as_given_with_no_oracle(
+    capsys: pytest.CaptureFixture[str], cfg: Path
+) -> None:
+    seed("AB-9")
+    sql("INSERT INTO aliases(site, alias_key, key) VALUES ('main', 'OLD-9', 'AB-9')")
+    set_failures(2, key="AB-9")
+    sql("UPDATE tickets SET hidden_at = '2026-01-01T00:00:00Z' WHERE key = 'AB-9'")
+    for arg, site in (("main:OLD-9", "main"), ("OLD-9", None), ("AB-9", None)):
+        body = release(capsys, cfg, arg)
+        want = arg.split(":")[-1]
+        assert (body["key"], body["site"]) == (want, site)
+        assert body["requested_keys"] == [] and body["consecutive_failures"] == 0
+        assert body["unchanged"] is True
+    assert release(capsys, cfg, "main:ZZ-9")["key"] == "ZZ-9"  # a missing key looks the same
 
 
 def test_releasing_an_unknown_key_is_unchanged_with_a_null_site(
@@ -249,14 +291,70 @@ def test_a_success_resets_the_count_and_unskip_clears_an_auto_skip_count(
     assert failures() == 0 and skip_rows() == []
 
 
-def test_lapse_and_a_failed_release_by_a_non_holder_leave_the_count(
-    capsys: pytest.CaptureFixture[str], cfg: Path
-) -> None:
+def test_a_lapsed_release_leaves_the_count(capsys: pytest.CaptureFixture[str], cfg: Path) -> None:
     seed("AB-1")
     set_failures(2)
     hold("AB-1", lapsed=True)
     release(capsys, cfg, "AB-1", "--holder", "h")
     assert failures() == 2
+
+
+def test_a_normal_release_keeps_last_failure_at_and_creates_no_state_row(
+    capsys: pytest.CaptureFixture[str], cfg: Path
+) -> None:
+    seed("AB-1")
+    seed("AB-2")
+    sql(
+        "INSERT INTO ticket_state(site, key, consecutive_failures, last_failure_at) "
+        "VALUES ('main', 'AB-1', 2, '2026-01-02T03:04:05Z')"
+    )
+    hold("AB-1")
+    hold("AB-2")
+    release(capsys, cfg, "AB-1", "--holder", "h")
+    release(capsys, cfg, "AB-2", "--holder", "h")
+    assert sql("SELECT key, consecutive_failures, last_failure_at FROM ticket_state") == [
+        ("AB-1", 0, "2026-01-02T03:04:05Z")
+    ]
+
+
+@pytest.mark.parametrize("tty", [True, False])
+def test_the_release_record_carries_tty_and_the_auto_skip_record_does_not(
+    capsys: pytest.CaptureFixture[str], cfg: Path, monkeypatch: pytest.MonkeyPatch, tty: bool
+) -> None:
+    monkeypatch.setattr(identity, "stdin_is_tty", lambda: tty)
+    seed("AB-1")
+    set_failures(2)
+    hold("AB-1")
+    release(capsys, cfg, "AB-1", "--failed", "--holder", "h")
+    assert events("release")[0]["tty"] is tty
+    assert "tty" not in events("auto_skip")[0]
+
+
+def test_every_database_write_precedes_the_log_appends(
+    capsys: pytest.CaptureFixture[str], cfg: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The log records are the last step before the commit (an interrupt leaves no orphan)."""
+    seed("AB-1")
+    set_failures(2)
+    hold("AB-1")
+    seen: list[tuple[str, int, int, int]] = []
+    real = Tx.append_log
+
+    def spy(self: Tx, log: object, fields: dict) -> dict:
+        conn = self.conn
+        seen.append(
+            (
+                fields["event"],
+                conn.execute("SELECT count(*) FROM claims").fetchone()[0],
+                conn.execute("SELECT consecutive_failures FROM ticket_state").fetchone()[0],
+                conn.execute("SELECT count(*) FROM skips").fetchone()[0],
+            )
+        )
+        return real(self, log, fields)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Tx, "append_log", spy)
+    release(capsys, cfg, "AB-1", "--failed", "--holder", "h")
+    assert seen == [("release", 0, 3, 1), ("auto_skip", 0, 3, 1)]
 
 
 # --- --force -------------------------------------------------------------------------------------
@@ -350,16 +448,37 @@ def test_a_key_claimed_on_two_sites_is_ambiguous_until_named(
     assert claim_keys() == []
 
 
-def test_ambiguity_never_names_a_hidden_candidate(
+def test_ambiguity_needs_two_visible_candidates(
     capsys: pytest.CaptureFixture[str], cfg: Path
 ) -> None:
     seed("AB-1", site="main")
     seed("AB-1", site="main2")
-    sql("UPDATE tickets SET hidden_at = '2026-01-01T00:00:00Z' WHERE site = 'main2'")
+    seed("AB-1", site="main3")
+    sql("UPDATE tickets SET hidden_at = '2026-01-01T00:00:00Z' WHERE site = 'main3'")
+    for site in ("main", "main2", "main3"):
+        hold("AB-1", site=site)
+    # two visible: ambiguous, and the hidden candidate is never named
+    body = fails(capsys, cfg, "release", "AB-1", "--holder", "h", code=21, error="ambiguous_key")
+    assert [c["site"] for c in body["error"]["details"]["candidates"]] == ["main", "main2"]
+    assert release(capsys, cfg, "main2:AB-1", "--holder", "h")["site"] == "main2"
+    # one visible: it is released, the hidden claim is untouched and unnamed
+    body = release(capsys, cfg, "AB-1", "--holder", "h")
+    assert (body["released"], body["site"]) == (True, "main")
+    assert claim_keys() == [("main3", "AB-1")]
+
+
+def test_two_hidden_candidates_look_like_no_claim(
+    capsys: pytest.CaptureFixture[str], cfg: Path
+) -> None:
+    seed("AB-1", site="main")
+    seed("AB-1", site="main2")
+    sql("UPDATE tickets SET hidden_at = '2026-01-01T00:00:00Z'")
     hold("AB-1", site="main")
     hold("AB-1", site="main2")
-    body = fails(capsys, cfg, "release", "AB-1", "--holder", "h", code=21, error="ambiguous_key")
-    assert [c["site"] for c in body["error"]["details"]["candidates"]] == ["main"]
+    before = dump()
+    body = release(capsys, cfg, "AB-1", "--holder", "h")
+    assert (body["unchanged"], body["site"]) == (True, None)
+    assert dump() == before
 
 
 @pytest.mark.parametrize(
