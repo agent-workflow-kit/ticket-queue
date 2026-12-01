@@ -355,15 +355,6 @@ def test_claim_options_without_claim_exit_2(
     )
 
 
-def test_next_claim_is_still_owned_by_issue_27(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    seed_ok("AB-1")
-    body = fails(capsys, config_file(tmp_path), "next", "--claim", code=12, error="not_implemented")
-    assert body["error"]["details"]["issue"] == 27
-    assert sql("SELECT COUNT(*) FROM claims") == [(0,)]
-
-
 def test_board_and_site_select_the_pool(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     seed_ok("AB-1", **prio("Highest", 1))
     seed_ok("AB-2", board="mid")

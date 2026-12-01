@@ -2,8 +2,8 @@
 
 docs/interface.md, Claims. The ``claims`` table is owned here (``ticketstore`` only moves or ends a
 row when a moved key merges two tickets); every function runs inside the caller's write
-transaction. ``claim KEY`` (``cmd_claim``) is the first caller; ``next --claim`` (#27) reuses the
-same functions with the full rule set.
+transaction. ``claim KEY`` (``cmd_claim``) and ``next --claim`` (``nextclaim``) share them;
+``record`` writes the claim row and its log record for both.
 
 ``release`` and the failure counter (``ticket_state``) are in ``cmd_release``; it ends a live claim
 and logs it through ``log_release`` too.
@@ -161,6 +161,13 @@ def skip_live(conn: sqlite3.Connection, site: str, key: str, now: datetime) -> b
     return row is not None and is_live(row[0], now)
 
 
+def pin_live(conn: sqlite3.Connection, site: str, key: str, now: datetime) -> bool:
+    row = conn.execute(
+        "SELECT expires_at FROM pins WHERE site = ? AND key = ?", (site, key)
+    ).fetchone()
+    return row is not None and is_live(row[0], now)
+
+
 def evaluate_named(
     conn: sqlite3.Connection,
     ctx: Context,
@@ -169,10 +176,14 @@ def evaluate_named(
     *,
     claimed: bool,
     board: str | None,
+    named_claim: bool = True,
+    pinned: bool = False,
 ) -> Eligibility:
     """The rules on ``ticket`` as ``claim KEY`` sees them: its owner board's, else the defaults.
 
-    ``named_claim`` is set: naming a ticket overrides the soft rules as a pin does.
+    ``named_claim`` is set: naming a ticket overrides the soft rules as a pin does. ``next
+    --claim`` passes ``named_claim=False`` (every rule applies) and ``pinned`` (a live pin of a
+    ticket an enabled board owns overrides the soft rules, as it does in the ranking).
     """
     hidden = HiddenRules(projects=ctx.cfg.hidden.projects, labels=ctx.cfg.hidden.labels)
     account = accounts.account_ids(conn, [ticket.site]).get(ticket.site)
@@ -184,7 +195,8 @@ def evaluate_named(
     facts = StoreFacts(
         claimed=claimed,
         skipped=skip_live(conn, ticket.site, ticket.key, now),
-        named_claim=True,
+        pinned=pinned,
+        named_claim=named_claim,
     )
     return evaluate(ticket, inputs, facts)
 
@@ -280,4 +292,53 @@ def write(
     )
     row = get(tx.conn, site, key)
     assert row is not None
+    return row
+
+
+def record(
+    tx: Tx,
+    ctx: Context,
+    *,
+    site: str,
+    key: str,
+    board: str | None,
+    holder: str | None,
+    labels: Sequence[str],
+    now: datetime,
+    ttl_s: int,
+    existing: ClaimRecord | None,
+    previous: ClaimRecord | None,
+) -> ClaimRecord:
+    """Write the claim row of ``claim`` and ``next --claim`` and log it (a new claim or a renewal).
+
+    ``existing`` is the row found for the ticket, live or lapsed; a lapsed one that a new claim
+    replaces ends first (``release``, reason ``lapsed``). ``previous`` is the live claim of the
+    same holder being renewed, else None.
+    TODO(#30): the ``post-claim`` outbox event is enqueued here, next to the ``claim`` record.
+    """
+    renewal = previous is not None
+    if not renewal and existing is not None and not ctx.dry_run:
+        end_lapsed(tx, ctx, existing, board)  # a lapsed claim ends, then a new one starts
+    row = write(
+        tx, site=site, key=key, holder=holder, labels=labels, now=now, ttl_s=ttl_s,
+        previous=previous,
+    )  # fmt: skip
+    if not ctx.dry_run:
+        tx.append_log(
+            logs.LogFile.from_config(ctx.cfg),
+            {
+                "event": "claim",
+                "actor": ctx.actor,
+                "actor_source": ctx.actor_source,
+                "decision_ids": list(ctx.decision_ids),
+                "key": key,
+                "site": site,
+                "requested_keys": ticketstore.requested_keys(tx.conn, site, key),
+                "labels": list(row.labels),
+                "board": board,
+                "holder": holder,
+                "renewed": renewal,
+                "expires_at": row.expires_at,
+            },
+        )
     return row

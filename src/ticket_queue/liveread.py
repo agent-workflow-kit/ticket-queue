@@ -3,13 +3,15 @@
 ``skip`` of a key the store does not hold reads it live, then stores it through the single writer
 (``ticketstore.write_ticket``) in its own transaction; this module makes the call only, never
 inside a write transaction. The fields are those of refresh step 1 plus ``description``.
+``get_batch`` reads several keys of one site with one call (``next --claim``).
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
-from . import gateway
+from . import departures, gateway
 from .config import Config
 from .exitcodes import TqError
 
@@ -51,3 +53,30 @@ def get_ticket(cfg: Config, site: str, key: str) -> dict[str, Any]:
         f"ticketctl get failed for {key} on site {site}",
         details={"lower_error": result.lower_error(), "key": key},
     )
+
+
+def get_batch(
+    cfg: Config, site: str, keys: Sequence[str]
+) -> dict[str, tuple[str, tuple[dict[str, Any], str | None] | None]]:
+    """One ``ticketctl get`` of ``keys`` (distinct, at most 50) of ``site``, each key's outcome.
+
+    The outcome is ``(departures.TICKET, (raw ticket, requested key or None))``,
+    ``(departures.GONE, None)`` (not found) or ``(departures.UNCHECKED, None)`` (a per-key error,
+    a stub, or a ticket that conflicts with another answer: nothing was verified). A call that
+    settles no key at all (ticketctl unavailable, failed or unreadable output) is
+    ``lower_failed`` with the lower error.
+    """
+    result = gateway.ticketctl(
+        ["--site", site, "get", *keys, f"--fields={FIELDS}"],
+        pass_env=cfg.ticketctl.pass_env,
+        config=cfg.ticketctl.config,
+        timeout=DEADLINE_S,
+    )
+    outcomes = departures.batch_outcomes(site, list(keys), result)
+    if not outcomes:
+        raise TqError(
+            "lower_failed",
+            f"ticketctl get failed for {len(keys)} ticket(s) on site {site}",
+            details={"lower_error": result.lower_error()},
+        )
+    return outcomes  # type: ignore[no-any-return]

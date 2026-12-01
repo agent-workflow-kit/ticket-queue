@@ -300,7 +300,6 @@ class CommandSpec:
     summary: str
     add_args: Callable[[argparse.ArgumentParser], None]
     owner: int  # the issue that implements it (the not-implemented seam)
-    claim_owner: int | None = None  # the owner when --claim is given (``next --claim``)
 
 
 # The command surface of docs/interface.md (Commands). A test compares these keys with that table.
@@ -309,9 +308,7 @@ SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("list", "print candidates in order", _args_list, 23),
     CommandSpec("show", "print one stored ticket", _key, 23),
     CommandSpec("why", "explain a ticket's score and verdicts", _key, 24),
-    CommandSpec(
-        "next", "print the top eligible ticket, optionally claiming it", _args_next, 24, 27
-    ),
+    CommandSpec("next", "print the top eligible ticket, optionally claiming it", _args_next, 24),
     CommandSpec("claim", "reserve a ticket or renew a claim", _args_claim, 25),
     CommandSpec("release", "end a claim", _args_release, 26),
     CommandSpec("claims", "list live claims", _args_claims, 29),
@@ -354,13 +351,10 @@ DRY_RUN_COMMANDS = frozenset(
 def _not_implemented(spec: CommandSpec) -> Handler:
     def handler(ctx: Context) -> Outcome:
         # The owner issue replaces this handler in HANDLERS with the real command.
-        owner = spec.owner
-        if spec.claim_owner is not None and getattr(ctx.args, "claim", False):
-            owner = spec.claim_owner
         raise TqError(
             "not_implemented",
-            f"{PROG} {spec.key} is not implemented yet (tracked by issue #{owner})",
-            details={"command": spec.key, "issue": owner},
+            f"{PROG} {spec.key} is not implemented yet (tracked by issue #{spec.owner})",
+            details={"command": spec.key, "issue": spec.owner},
         )
 
     return handler
@@ -532,6 +526,51 @@ class _Signalled(BaseException):
         self.name = name
 
 
+_held: dict[str, Any] = {"on": False, "pending": None}
+
+
+def hold_signals() -> None:
+    """From now on a SIGINT or SIGTERM is remembered, not raised, until the output is written.
+
+    A claim command calls this once its claim transaction is about to commit: the signal then
+    exits 130 or 143 only after the result was printed (docs/interface.md, signals). Without the
+    ``_signal_exits`` handlers installed (a thread) it does nothing.
+    """
+    _held["on"] = True
+
+
+def release_signals() -> None:
+    """Turn the hold off after a claim transaction failed; a signal held meanwhile is raised now.
+
+    Without this a failed transaction would leave the hold on and a later signal (a contended
+    retry's reads) could not interrupt the command.
+    """
+    _held["on"] = False
+    pending = _held["pending"]
+    if pending is not None:
+        _held["pending"] = None
+        _raise_signalled(pending[0], pending[1])
+
+
+def _raise_signalled(code: int, name: str) -> None:
+    """Ignore both signals from now on (the exit path is not interruptible), then raise."""
+    for other in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(other, signal.SIG_IGN)
+        except ValueError:  # pragma: no cover - handlers only run on the main thread
+            pass
+    raise _Signalled(code, name)
+
+
+def _deferred_exit(code: int) -> int:
+    """The exit code of a command whose output is written: a signal held meanwhile wins."""
+    pending = _held["pending"]
+    if pending is None:
+        return code
+    _write(sys.stderr, f"{PROG}: terminated by {pending[1]}\n")
+    return int(pending[0])
+
+
 @contextmanager
 def _signal_exits() -> Iterator[None]:
     """Turn SIGINT and SIGTERM into ``_Signalled`` (exit 130 and 143) for the main thread.
@@ -542,16 +581,16 @@ def _signal_exits() -> Iterator[None]:
 
     def raiser(code: int, name: str) -> Callable[[int, Any], None]:
         def handle(signum: int, frame: Any) -> None:
-            for other in (signal.SIGINT, signal.SIGTERM):
-                try:
-                    signal.signal(other, signal.SIG_IGN)
-                except ValueError:  # pragma: no cover - handlers only run on the main thread
-                    pass
-            raise _Signalled(code, name)
+            if _held["on"]:
+                if _held["pending"] is None:
+                    _held["pending"] = (code, name)
+                return
+            _raise_signalled(code, name)
 
         return handle
 
     previous: dict[int, Any] = {}
+    _held.update(on=False, pending=None)
     try:
         for signum, code, name in (
             (signal.SIGINT, EXIT_SIGINT, "SIGINT"),
@@ -567,6 +606,7 @@ def _signal_exits() -> Iterator[None]:
     finally:
         for signum, old in previous.items():
             signal.signal(signum, old)
+        _held.update(on=False, pending=None)
 
 
 def _before_double_dash(argv: Sequence[str]) -> Iterator[str]:
@@ -755,8 +795,8 @@ def _run(argv: Sequence[str]) -> int:
             _close_stream(stream)
             raise
         if stream is not None:
-            return _write_stream(stream) or code
-        return code
+            return _deferred_exit(_write_stream(stream) or code)
+        return _deferred_exit(code)
     except KeyboardInterrupt:  # only when the SIGINT handler could not be installed (a thread)
         _write(sys.stderr, f"{PROG}: interrupted\n")
         return EXIT_SIGINT

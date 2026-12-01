@@ -409,8 +409,16 @@ def apply(tx: Tx, result: DepartureResult, *, hidden: HiddenRules) -> Applied:
     return Applied(checked, unchecked, tuple(ended))
 
 
+# the classification of one ``get`` answer, shared with ``liveread.get_batch`` (``next --claim``)
+batch_outcomes = _batch_outcomes
+TICKET, GONE, UNCHECKED = _TICKET, _GONE, _UNCHECKED
+
 __all__ = [
     "BATCH_SIZE",
+    "GONE",
+    "TICKET",
+    "UNCHECKED",
+    "batch_outcomes",
     "TOP_CANDIDATES",
     "Applied",
     "DepartureResult",

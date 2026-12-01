@@ -941,11 +941,6 @@ def test_valid_actor_is_accepted(actor: str, monkeypatch: pytest.MonkeyPatch) ->
     assert seen[0].actor == actor
 
 
-def test_next_claim_not_implemented_names_its_owner(capsys: pytest.CaptureFixture[str]) -> None:
-    _, out, err = run_main(["next", "--claim", "--json"], capsys)
-    assert json.loads(out)["error"]["details"]["issue"] == 27 and "#27" in err
-
-
 def test_move_anchor_same_ticket_rules(capsys: pytest.CaptureFixture[str]) -> None:
     assert run_main(["move", "A-1", "--before", "A-1"], capsys)[0] == 2
     assert run_main(["move", "s1:A-1", "--after", "s1:a-1"], capsys)[0] == 2
