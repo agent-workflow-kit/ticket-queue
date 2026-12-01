@@ -15,7 +15,12 @@ After the boards ran, ``refreshnotify.notify`` decides ``post-refresh`` (a statu
 change, the ``hooks.refresh_repeat`` reminder, a claimed ticket's state change) and enqueues its
 event in one transaction. Under ``--quiet`` a board failure is printed to stderr
 (``Outcome.alerts``) only when it fires that hook; the exit-12 object still prints.
-TODO(#34): ``--rerank`` and the automatic re-rank step (the ``rerank`` member of the output).
+After the boards committed, the re-rank step runs (``cmd_rerank.step``) for every selected board
+with ``--rerank`` (a manual run, which also runs a board whose own ``rerank.enabled`` is false when
+``--board`` names it) or, with ``rerank.enabled`` and ``rerank.auto``, as an automatic run (only
+when the input hash changed, within the interval and daily limit). The ``rerank`` member of the
+output lists the per-board results; a failed re-rank never changes the exit code. ``next --refresh``
+runs no re-rank (``no_rerank``).
 Board rows and member rows of removed, renamed or excluded boards are not deleted here; ``prune``
 does it. The housekeeping sweep runs first in its own transaction (never with ``--dry-run``).
 """
@@ -33,6 +38,7 @@ from . import (
     accounts,
     boardrun,
     boardstate,
+    cmd_rerank,
     failures,
     leases,
     logs,
@@ -206,6 +212,25 @@ def _plain_line(e: dict[str, Any]) -> str:
     return " ".join(cells)
 
 
+def _rerank_step(
+    ctx: Context, selected: list[str], open_store: Callable[[], Store], log: logs.LogFile
+) -> list[Any] | None:
+    """The re-rank step after the boards ran, or None when this refresh has none.
+
+    ``--rerank`` is a manual run (it reports ``rerank_disabled`` per board when the global switch
+    is off); ``rerank.auto`` on an enabled re-rank is an automatic one; ``next --refresh`` has none.
+    """
+    if getattr(ctx.args, "no_rerank", False):
+        return None
+    manual_run = bool(ctx.args.rerank)
+    if not manual_run and not (ctx.cfg.rerank.enabled and ctx.cfg.rerank.auto):
+        return None
+    return cmd_rerank.step(
+        ctx, selected, manual_run=manual_run, named=ctx.args.board is not None,
+        open_store=open_store, log=log, clock=_now,
+    )  # fmt: skip
+
+
 def refresh(ctx: Context) -> Outcome:
     return run_boards(ctx, _select(ctx))
 
@@ -219,8 +244,6 @@ def run_boards(ctx: Context, selected: list[str]) -> Outcome:
     cfg = ctx.cfg
     log = logs.LogFile.from_config(cfg)
     notes: list[str] = []
-    if ctx.args.rerank:
-        notes.append("--rerank is not implemented yet (issue #34); the refresh ran without it")
     firsts: dict[str | None, str] = {}
     for name in selected:
         firsts.setdefault(cfg.boards[name].site, name)
@@ -253,6 +276,7 @@ def run_boards(ctx: Context, selected: list[str]) -> Outcome:
             with open_store() as store:
                 ran_names = [r.board for r in ran if not r.already_running]
                 fired = set(refreshnotify.notify(store, cfg, ran_names, before, now).boards)
+        reranked = _rerank_step(ctx, selected, open_store, log)
         with open_store() as store, store.read() as conn:
             enabled = [n for n, b in cfg.boards.items() if b.enabled]
             counts = readview.load(conn, ctx, now, enabled).counts()
@@ -324,6 +348,9 @@ def run_boards(ctx: Context, selected: list[str]) -> Outcome:
         "boards": entries,
         "dry_run": ctx.dry_run,
     }
+    if reranked is not None:
+        data["rerank"] = [r.result for r in reranked]
+        notes.extend(n for r in reranked for n in r.notes)
     text = "".join(f"{render.sanitize_line(_line(e, ctx.dry_run))}\n" for e in entries)
     return Outcome(
         exit_code=exit_code, data=data, text=text, notes=notes, alerts=alerts if ctx.quiet else []

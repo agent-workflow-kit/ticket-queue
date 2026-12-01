@@ -32,6 +32,7 @@ from .fetch import parse_ts
 from .hiddenrules import NO_HIDDEN, HiddenRules
 from .model import StoredTicket
 from .refresh import stored_state
+from .rerank import results as rerank_results
 from .rules import is_hidden
 
 ESTIMATE_KEY = "fields.estimate"
@@ -114,6 +115,18 @@ def _error(row: dict[str, Any]) -> dict[str, Any] | None:
     return body if isinstance(body, dict) else None
 
 
+def _rerank_status(conn: sqlite3.Connection | None, cfg: Config, name: str, now: datetime) -> str:
+    """off, none, ok (a valid result applies), expired, or failed (the last run failed)."""
+    if not cfg.rerank_enabled(name):
+        return "off"
+    if conn is None:
+        return "none"
+    stored = rerank_results.latest(conn, name)
+    if stored is not None:
+        return "expired" if stored.expired(now) else "ok"
+    return "failed" if rerank_results.get_state(conn, name).last_outcome == "failed" else "none"
+
+
 def board_state(
     conn: sqlite3.Connection | None,
     cfg: Config,
@@ -154,7 +167,7 @@ def board_state(
     if enabled and conn is not None and counts is not None:
         state.update(counts)
     state["source"] = board.source.model_dump(exclude_none=True)
-    state["rerank"] = "off" if not cfg.rerank_enabled(name) else "none"
+    state["rerank"] = _rerank_status(conn, cfg, name, now)
     if enabled and conn is not None:
         if (
             board.site is not None

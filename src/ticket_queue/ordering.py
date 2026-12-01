@@ -7,7 +7,7 @@
    enabled board owns and that are eligible (a pin overrides the soft rules, so ``Eligibility``
    already says whether the hard rules pass), in pin order;
 2. every other eligible ticket by **effective score** descending, then ``rerank_index`` ascending
-   (a re-rank result's order, uncovered tickets last; always None before the re-rank issues land),
+   (a re-rank result's order, uncovered tickets last),
    then ``created`` ascending (older first; null or unreadable last), then (site, key);
 3. the rest (ineligible, ``pinned_blocked``, in no pool), by the **deterministic score**
    descending, then ``created``, then (site, key). They get no position. This tail is what
@@ -54,7 +54,7 @@ class Candidate:
     eligibility: Eligibility
     score: Score  # the deterministic score under the owner board's weights
     pin_index: int | None = None  # place in the pin list (0 first) of a live pin, else None
-    # TODO(#34): the effective score of an applied re-rank result and its result index.
+    # Set from an applied re-rank result (``rerank.apply``): its slot score and its result index.
     effective_score: Decimal | None = None  # None: the deterministic score is the effective one
     rerank_index: int | None = None
 
@@ -89,6 +89,14 @@ def _created(ticket: StoredTicket) -> tuple[int, str]:
 def _tail(c: Candidate) -> tuple[object, ...]:
     t = c.ticket
     return (_created(t), ident_key((t.site, t.key)), c.board or "", t.read_at, t.first_seen)
+
+
+def deterministic_key(c: Candidate) -> tuple[object, ...]:
+    """The deterministic order of tickets: score descending, then the Ordering tie-breaks.
+
+    The re-rank selects its candidates and its slots by this key (never by the effective score).
+    """
+    return (-c.score.total, _tail(c))
 
 
 def _sort_key(c: Candidate) -> tuple[object, ...]:

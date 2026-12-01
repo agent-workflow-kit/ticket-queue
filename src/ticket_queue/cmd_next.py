@@ -54,7 +54,9 @@ def _refresh(ctx: Context, names: list[str]) -> tuple[list[dict[str, Any]], Outc
     stale = _stale_boards(ctx, names)
     if not stale:
         return [], None
-    args = argparse.Namespace(**{**vars(ctx.args), "full": False, "rerank": False, "board": None})
+    args = argparse.Namespace(
+        **{**vars(ctx.args), "full": False, "rerank": False, "no_rerank": True, "board": None}
+    )
     outcome = cmd_refresh.run_boards(replace(ctx, args=args), stale)
     assert outcome.data is not None
     return list(outcome.data["boards"]), outcome

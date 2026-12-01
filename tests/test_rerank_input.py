@@ -372,6 +372,7 @@ def h(**over: Any) -> str:
         "goals": "g",
         "prioritized_epics": ["EP-1"],
         "plugin_hash": PH,
+        "marker": "mark.1",
     }
     args.update(over)
     return input_hash(args.pop("rerank"), **args)
@@ -391,6 +392,8 @@ def test_the_hash_is_a_sha256_and_ignores_key_order() -> None:
         {"prioritized_epics": ["EP-2"]},
         {"prioritized_epics": []},
         {"plugin_hash": "b" * 64},
+        {"marker": "mark.2"},
+        {"marker": None},
         {"rerank": Rerank(skill="x:y")},
         {"rerank": Rerank(model="opus")},
         {"rerank": Rerank(top_n=5)},
@@ -399,6 +402,10 @@ def test_the_hash_is_a_sha256_and_ignores_key_order() -> None:
 )
 def test_every_documented_input_changes_the_hash(over: dict[str, Any]) -> None:
     assert h(**over) != h()
+
+
+def test_a_marker_that_is_a_string_never_equals_no_marker() -> None:
+    assert h(marker=None) != h(marker="null")
 
 
 def test_the_epic_order_matters() -> None:
@@ -430,7 +437,7 @@ def test_plugin_hash_and_command_are_exclusive() -> None:
 
 def test_the_hash_is_pinned() -> None:
     """A change here changes every stored result's freshness; make it deliberate."""
-    assert h() == "1ef6974064b2c5fc125eb4c3e134f2761cfe7d908e3c17bab84b51d8ae556620"
+    assert h() == "8c6f59b04033e42f4a2a891998d7d58c5fbe880d07c571e33135500b74bf5e98"
 
 
 def test_duplicate_or_malformed_keys_are_refused_by_the_hash() -> None:
@@ -444,7 +451,7 @@ def test_ticket_text_and_scores_are_not_part_of_the_hash_signature() -> None:
     import inspect
 
     params = set(inspect.signature(input_hash).parameters)
-    assert params == {"rerank", "keys", "goals", "prioritized_epics", "plugin_hash"}
+    assert params == {"rerank", "keys", "goals", "prioritized_epics", "plugin_hash", "marker"}
 
 
 # -- candidates.md ------------------------------------------------------------------------------

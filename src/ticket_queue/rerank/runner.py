@@ -25,10 +25,9 @@ not after a plain successful run: the command must not leave background processe
 stdio. A process that calls ``setsid`` escapes any group kill. Cleaning those up is the command
 author's job (the gateway behaves the same way for hooks).
 
-TODO(#34): the caller (results, reuse, triggers) writes the ``rerank`` record, keeps the
-deterministic order on failure and fires ``post-rerank``; this module only classifies. It must also
-build the log record for a ``DocumentError`` itself (``run_id`` from ``render_stdin``, its own
-clock), since only ``CommandResult`` and ``CommandFailure`` carry ``log_fields()``.
+The caller (``rerank.execute``) writes the ``rerank`` record, keeps the deterministic order on
+failure and fires ``post-rerank``; this module only classifies. A ``DocumentError`` has no
+``log_fields()``, so the caller builds that record itself.
 """
 
 from __future__ import annotations

@@ -18,7 +18,8 @@ docs/interface.md, ``next`` and Claims. ``cmd_next`` hands over the candidate li
 ``--dry-run`` runs the same code and rolls every transaction back.
 
 The ``post-claim`` outbox event is enqueued by ``claims.record``.
-TODO(#34): a stored re-rank result changes the candidate order in ``readview``, not here.
+A stored re-rank result changes the candidate order in ``readview`` (never here): the scan takes
+the list as given.
 """
 
 from __future__ import annotations

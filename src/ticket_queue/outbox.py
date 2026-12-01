@@ -258,7 +258,7 @@ def enqueue_board(
     )  # fmt: skip
 
 
-# TODO(#34): the failed re-rank run calls ``enqueue_rerank_failed`` in its record transaction.
+# ``rerank.execute`` calls ``enqueue_rerank_failed`` in the transaction that records the failure.
 def enqueue_rerank_failed(
     tx: Tx, hooks: Hooks, event_id: str, *, board: str, reason: str, run_id: str | None
 ) -> bool:
