@@ -5,7 +5,8 @@ row when a moved key merges two tickets); every function runs inside the caller'
 transaction. ``claim KEY`` (``cmd_claim``) is the first caller; ``next --claim`` (#27) reuses the
 same functions with the full rule set.
 
-TODO(#26): ``release`` and the failure counter (``ticket_state``) live next to these functions.
+``release`` and the failure counter (``ticket_state``) are in ``cmd_release``; it ends a live claim
+and logs it through ``log_release`` too.
 TODO(#32): the housekeeping sweep ends every lapsed claim; here only the row of the ticket being
 claimed is ended (``end_lapsed``), which is the one the transaction needs.
 """
@@ -200,19 +201,27 @@ def first_hard_failure(eligibility: Eligibility, rules: Sequence[str] = tuple(HA
 
 
 def log_release(tx: Tx, ctx: Context, ended: dict[str, Any], board: str | None) -> None:
-    """The ``release`` record of a claim this tool ended itself (``lapsed`` or ``merged``)."""
+    """The ``release`` record of a claim that ended.
+
+    By default the tool ended it itself (``lapsed`` or ``merged``: system actor). ``release`` passes
+    the caller's own ``actor``, ``actor_source``, ``decision_ids``, ``failed``, ``forced``,
+    ``consecutive_failures`` and ``tty`` in ``ended``.
+    """
     rec: dict[str, Any] = {
         "event": "release",
-        "actor": SYSTEM_ACTOR,
-        "actor_source": "system",
-        "decision_ids": [],
+        "actor": ended.get("actor", SYSTEM_ACTOR),
+        "actor_source": ended.get("actor_source", "system"),
+        "decision_ids": ended.get("decision_ids", []),
         "key": ended["key"],
         "site": ended["site"],
         "requested_keys": _requested(tx.conn, ended["site"], ended["key"]),
-        "failed": False,
+        "failed": ended.get("failed", False),
         "reason": ended["reason"],
         "board": board,
     }
+    for extra in ("forced", "consecutive_failures", "tty"):
+        if extra in ended:
+            rec[extra] = ended[extra]
     if ended.get("holder") is not None:
         rec["holder"] = ended["holder"]
     if ended.get("labels"):

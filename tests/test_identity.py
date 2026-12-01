@@ -165,8 +165,8 @@ def test_force_with_a_pty_and_human_actor_reaches_the_command(tmp_path: Path) ->
             os.waitpid(pid, 0)
         os.close(fd)
     assert status is not None, output
-    assert os.waitstatus_to_exitcode(status) == 12, output
-    assert b"not_implemented" in output
+    assert os.waitstatus_to_exitcode(status) == 0, output  # past the guard: nothing is claimed
+    assert b'"unchanged": true' in output
 
 
 def test_force_with_a_pty_and_auto_actor_is_refused(tmp_path: Path) -> None:

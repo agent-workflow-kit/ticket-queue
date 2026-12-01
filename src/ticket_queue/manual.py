@@ -100,8 +100,8 @@ def _find_ticket(conn: sqlite3.Connection, site: str | None, key: str) -> list[t
 def _find_row(
     conn: sqlite3.Connection, table: str, site: str | None, key: str
 ) -> list[tuple[str, str]]:
-    """The ``(site, canonical key)`` of every row of ``pins`` or ``skips`` the argument names."""
-    assert table in ("pins", "skips")
+    """The ``(site, canonical key)`` of every row of ``pins``, ``skips`` or ``claims`` named."""
+    assert table in ("pins", "skips", "claims")
     if site is not None:
         sites = [site]
     else:
