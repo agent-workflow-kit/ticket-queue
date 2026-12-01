@@ -185,6 +185,11 @@ def _live_rows(
     return claims, pins, skips, failures
 
 
+def live_claims(conn: sqlite3.Connection, now: datetime) -> dict[Ident, ClaimRow]:
+    """The claims live at ``now`` (a lapsed row is simply not live; nothing is written)."""
+    return _live_rows(conn, now)[0]
+
+
 def load(
     conn: sqlite3.Connection,
     ctx: Context,
