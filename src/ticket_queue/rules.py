@@ -221,6 +221,11 @@ def _hidden(t: StoredTicket, v: _View, ri: RuleInputs) -> Verdict:
     return _fail("hidden") if ri.hidden.hides(t.key, labels) else _PASS
 
 
+def is_hidden(ticket: StoredTicket, hidden: HiddenRules) -> bool:
+    """Whether the ``hidden`` rule fails for ``ticket`` (a tombstone, or the config hides it)."""
+    return _hidden(ticket, _View(ticket), RuleInputs.default(hidden, None)).result != "pass"
+
+
 def _status(v: _View, ri: RuleInputs) -> Verdict:
     allowed = ri.rules.status_category
     if allowed is False:

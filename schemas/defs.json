@@ -677,7 +677,8 @@
         },
         "pin_position": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "description": "Index in the pin list counting visible pins only: the pin of a hidden ticket takes no slot."
         },
         "expires_at": {
           "oneOf": [
@@ -903,6 +904,7 @@
         },
         "counts": {
           "type": "object",
+          "description": "fetched, upserted, members_removed, departures_checked and departures_unchecked leave out hidden tickets (a tombstone, or a row the current config hides).",
           "properties": {
             "fetched": {
               "type": "integer",
@@ -1004,7 +1006,7 @@
         "board",
         "status"
       ],
-      "description": "status excluded is enabled: false; status disabled is a configuration error of the last refresh; rerank_disabled is never a board status. pool counts the board's member rows; eligible counts the candidates it owns. counts.departures_unchecked above 0 adds the warning departures_unchecked."
+      "description": "status excluded is enabled: false; status disabled is a configuration error of the last refresh; rerank_disabled is never a board status. pool counts the board's member rows that are not hidden (a hidden ticket is in no count); eligible counts the candidates it owns. counts.departures_unchecked above 0 adds the warning departures_unchecked."
     },
     "ticket_base": {
       "type": "object",

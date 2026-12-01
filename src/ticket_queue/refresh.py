@@ -29,12 +29,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import departures as departures_mod
-from . import leases, logs, ticketstore
+from . import leases, logs, model, ticketstore
 from .failures import Failure
 from .fetch import FetchResult, parse_ts
 from .hiddenrules import HiddenRules
 from .leases import Lease
 from .logs import LogFile
+from .rules import is_hidden
 from .store import Store, Tx, format_ts
 
 # Departure re-reads (step 3): the fetch phase's ``DepartureResult`` is applied in ``_commit``
@@ -140,8 +141,11 @@ def _delete_rerank_naming(tx: Tx, keys: set[str]) -> int:
     return len(doomed)
 
 
-def _remove_unseen(tx: Tx, board: str, seen: set[tuple[str, str]]) -> int:
-    """Step 4: delete the board's member rows the fetch did not return (every site)."""
+def _remove_unseen(tx: Tx, board: str, seen: set[tuple[str, str]], hidden: HiddenRules) -> int:
+    """Step 4: delete the board's member rows the fetch did not return (every site).
+
+    The count leaves out the rows of hidden tickets (#95): it never tells that one was a member.
+    """
     stored = tx.conn.execute(
         "SELECT site, key FROM board_members WHERE board = ? ORDER BY site, key", (board,)
     ).fetchall()
@@ -149,7 +153,14 @@ def _remove_unseen(tx: Tx, board: str, seen: set[tuple[str, str]]) -> int:
     for site, key in stored:
         if (site, key) not in seen:
             gone.setdefault(site, []).append(key)
-    return sum(ticketstore.delete_members(tx, board, site=s, keys=ks) for s, ks in gone.items())
+    shown = 0
+    for site, keys in gone.items():
+        for key in keys:
+            ticket = model.load_ticket(tx.conn, site, key)
+            removed = ticketstore.delete_members(tx, board, site=site, keys=[key])
+            if ticket is None or not is_hidden(ticket, hidden):
+                shown += removed
+    return shown
 
 
 def _update_board(tx: Tx, fetched: FetchResult, now: str) -> dict[str, str | None]:
@@ -279,6 +290,7 @@ def _commit(
     rerank_deleted = _delete_rerank_naming(tx, {key for _site, key in tombstoned})
 
     upserted = 0
+    fetched_visible = 0  # a hidden ticket is in no count (#95)
     seen: set[tuple[str, str]] = set()
     ended: list[dict[str, Any]] = []
     for item in sorted(fetched.tickets, key=lambda t: t.key):
@@ -286,7 +298,8 @@ def _commit(
             tx, item.raw, read_at=item.read_at, hidden=hidden, board=fetched.board
         )
         seen.add((res.site, res.key))
-        upserted += res.applied
+        fetched_visible += not res.tombstoned
+        upserted += res.applied and not res.tombstoned
         ended.extend(res.ended_claims)
 
     # Step 3: the re-reads made in the fetch phase. A failed re-read only counts as unchecked.
@@ -295,15 +308,15 @@ def _commit(
     )
     ended.extend(applied.ended_claims)
 
-    removed = _remove_unseen(tx, fetched.board, seen) if fetched.completes_full_rebuild else 0
+    removed = (
+        _remove_unseen(tx, fetched.board, seen, hidden) if fetched.completes_full_rebuild else 0
+    )
     if fetched.source_changed:
         cur = tx.conn.execute("DELETE FROM rerank_results WHERE board = ?", (fetched.board,))
         rerank_deleted += cur.rowcount
     stored = _update_board(tx, fetched, now)
 
-    counts = CommitCounts(
-        len(fetched.tickets), upserted, removed, applied.checked, applied.unchecked
-    )
+    counts = CommitCounts(fetched_visible, upserted, removed, applied.checked, applied.unchecked)
     status = "ok" if fetched.outcome == "complete" else "truncated"
     result = CommitResult(
         board=fetched.board,

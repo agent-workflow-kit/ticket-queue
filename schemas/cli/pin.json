@@ -40,7 +40,8 @@
           },
           "pin_position": {
             "type": "integer",
-            "minimum": 1
+            "minimum": 1,
+            "description": "Counts visible pins only: the pin of a hidden ticket takes no slot."
           }
         },
         "additionalProperties": false,

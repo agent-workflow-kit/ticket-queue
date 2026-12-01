@@ -30,6 +30,7 @@ from typing import Any
 from . import accounts, model
 from .cli import Context
 from .exitcodes import TqError
+from .hiddenrows import hidden_among
 from .hiddenrules import HiddenRules
 from .ordering import Ranked, make_candidate, rank
 from .rules import RuleInputs, StoreFacts, is_live
@@ -154,9 +155,26 @@ def _owners(conn: sqlite3.Connection, order: Sequence[str]) -> dict[Ident, str]:
     return best
 
 
-def _live_rows(
-    conn: sqlite3.Connection, now: datetime
-) -> tuple[dict[Ident, ClaimRow], dict[Ident, PinRow], dict[Ident, SkipRow], dict[Ident, int]]:
+def live_pins(conn: sqlite3.Connection, now: datetime, hidden: HiddenRules) -> dict[Ident, PinRow]:
+    """The live pins of tickets that are not hidden, ranked 1..n by stored ``pin_position``.
+
+    A lapsed, unswept pin leaves no gap, and neither does the pin of a hidden ticket: a
+    ``pin_position`` never tells how many hidden tickets are pinned (#95).
+    """
+    rows = [
+        r
+        for r in conn.execute(
+            "SELECT site, key, pin_position, created_at, expires_at FROM pins ORDER BY pin_position"
+        )
+        if is_live(r[4], now)
+    ]
+    gone = hidden_among(conn, hidden, [(r[0], r[1]) for r in rows])
+    live = [r for r in rows if (r[0], r[1]) not in gone]
+    return {(r[0], r[1]): PinRow(rank_, r[3], r[4]) for rank_, r in enumerate(live, start=1)}
+
+
+def live_claims(conn: sqlite3.Connection, now: datetime) -> dict[Ident, ClaimRow]:
+    """The claims live at ``now`` (a lapsed row is simply not live; nothing is written)."""
     claims: dict[Ident, ClaimRow] = {}
     for r in conn.execute(
         "SELECT site, key, claimed_key, holder, labels_json, claimed_at, renewed_at, expires_at, "
@@ -164,16 +182,12 @@ def _live_rows(
     ):
         if is_live(r[7], now):
             claims[(r[0], r[1])] = ClaimRow(r[2], r[3], _labels(r[4]), r[5], r[6], r[7], r[8])
-    pins: dict[Ident, PinRow] = {}
-    live = [
-        r
-        for r in conn.execute(
-            "SELECT site, key, pin_position, created_at, expires_at FROM pins ORDER BY pin_position"
-        )
-        if is_live(r[4], now)
-    ]
-    for rank_, r in enumerate(live, start=1):  # a lapsed, unswept pin leaves no gap
-        pins[(r[0], r[1])] = PinRow(rank_, r[3], r[4])
+    return claims
+
+
+def _skips_and_failures(
+    conn: sqlite3.Connection, now: datetime
+) -> tuple[dict[Ident, SkipRow], dict[Ident, int]]:
     skips: dict[Ident, SkipRow] = {}
     for r in conn.execute('SELECT site, key, source, reason, "until", created_at FROM skips'):
         if is_live(r[4], now):
@@ -182,12 +196,7 @@ def _live_rows(
         (r[0], r[1]): int(r[2])
         for r in conn.execute("SELECT site, key, consecutive_failures FROM ticket_state")
     }
-    return claims, pins, skips, failures
-
-
-def live_claims(conn: sqlite3.Connection, now: datetime) -> dict[Ident, ClaimRow]:
-    """The claims live at ``now`` (a lapsed row is simply not live; nothing is written)."""
-    return _live_rows(conn, now)[0]
+    return skips, failures
 
 
 def load(
@@ -204,10 +213,12 @@ def load(
     chosen = set(scope)
     extra_keys = set(extra)
     wanted = {k for k, b in owners.items() if b in chosen} | extra_keys
-    claims, pins, skips, failures = _live_rows(conn, now)
+    hidden = HiddenRules(projects=cfg.hidden.projects, labels=cfg.hidden.labels)
+    claims = live_claims(conn, now)
+    pins = live_pins(conn, now, hidden)
+    skips, failures = _skips_and_failures(conn, now)
     sites = {site for site, _ in wanted}
     account_of = accounts.account_ids(conn, sorted(sites))
-    hidden = HiddenRules(projects=cfg.hidden.projects, labels=cfg.hidden.labels)
     settings = {n: ScoreSettings.from_board(cfg.boards[n]) for n in order}
     default_settings = ScoreSettings.default()
     candidates = []
