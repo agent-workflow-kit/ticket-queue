@@ -50,6 +50,7 @@ BUDGET_S = 5.0  # the delivery phase of a writing command
 REFRESH_BUDGET_S = 30.0  # the delivery phase of ``refresh``
 MIN_START_S = 1.0  # a synchronous delivery starts only while this much of the budget remains
 LEASE_SLACK_S = 5
+_RELEASE_BUSY_MS = 2000  # a short bounded wait to release a lease after an interrupt
 BACKOFF_FIRST_S = 60
 BACKOFF_MAX_S = 6 * 3600
 HOOK_OUTPUT_CAP = 1024 * 1024  # stdout and stderr together, bytes
@@ -517,7 +518,7 @@ def _record(
 def _release_lease(store: Store, claim: _Claimed) -> None:
     """After an interrupt: the attempt did not finish, so the row is due again at once."""
     try:
-        store.set_busy_timeout(_busy_ms(0.0))
+        store.set_busy_timeout(_RELEASE_BUSY_MS)
         with store.write() as tx:
             tx.conn.execute(
                 "UPDATE events SET lease_until = NULL "

@@ -450,6 +450,29 @@ def test_an_interrupt_while_recording_releases_the_lease(monkeypatch: pytest.Mon
     assert row["delivered_at"] is None and row["lease_until"] is None and row["attempts"] == 1
 
 
+def test_releasing_a_lease_waits_up_to_two_seconds_for_a_writer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[int] = []
+    real = Store.set_busy_timeout
+
+    def spy(self: Store, ms: int) -> None:
+        seen.append(ms)
+        real(self, ms)
+
+    monkeypatch.setattr(Store, "set_busy_timeout", spy)
+    cfg = hooks_cfg(post_claim=[{"cmd": "true"}])
+    enqueue_claim(cfg)
+
+    def interrupted(*a: object, **k: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(outbox, "_record", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        outbox.deliver(cfg)
+    assert seen[-1] >= 2000
+
+
 def test_a_corrupt_payload_is_a_failed_attempt_with_a_backoff_and_a_record() -> None:
     cfg = hooks_cfg(post_claim=[{"cmd": "true"}])
     enqueue_claim(cfg)
