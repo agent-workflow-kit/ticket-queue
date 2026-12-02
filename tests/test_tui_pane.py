@@ -28,22 +28,11 @@ BAD = {"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"}
 
 async def open_pane(app: BrowseApp, pilot: Pilot[Any]) -> None:
     await pilot.press("enter")
-    await wait_until(
-        app, pilot, lambda: has_pane(app) and app.detail is not None and app.detail.data is not None,
-        "the pane's data",
-    )  # fmt: skip
 
+    def ready() -> bool:
+        return has_pane(app) and app.detail is not None and app.detail.data is not None
 
-async def only_section(pilot: Pilot[Any], number: int) -> None:
-    """Collapse every section but ``number`` (the small test terminals show few lines)."""
-    for n in range(1, 7):
-        if n != number:
-            await pilot.press(str(n))
-
-
-async def show_all(app: BrowseApp, pilot: Pilot[Any]) -> None:
-    await pilot.press("a")
-    await wait_until(app, pilot, lambda: app.request.show_all, "all tickets")
+    await wait_until(app, pilot, ready, "the pane's data")
 
 
 async def only_section(pilot: Pilot[Any], number: int) -> None:
@@ -144,8 +133,8 @@ def test_comments_are_read_when_the_section_opens_and_not_before(
         await wait_until(
             app,
             pilot,
-            lambda: app.detail.comments is not None,
-            "the comments",  # type: ignore[union-attr]
+            lambda: app.detail is not None and app.detail.comments is not None,
+            "the comments",
         )
         assert "first comment" in pane_text(app)
         assert len(comment_calls(fakebin)) == 1
