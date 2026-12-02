@@ -18,6 +18,8 @@ command and not used here).
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import dataclasses
 from collections.abc import Callable
 from pathlib import Path
@@ -26,7 +28,7 @@ from textual.app import App
 from textual.binding import Binding
 from textual.timer import Timer
 
-from .. import render
+from .. import cli, render
 from ..cli import Context
 from ..exitcodes import TqError
 from . import bindings, dropin, history, snapshot, view
@@ -101,6 +103,13 @@ class BrowseApp(App[int]):
     # -- life ---------------------------------------------------------------------------------
 
     def on_mount(self) -> None:
+        loop = asyncio.get_running_loop()
+
+        def wake() -> None:  # runs in the signal handler: only hand the exit to the loop
+            with contextlib.suppress(RuntimeError):  # the loop is already closed
+                loop.call_soon_threadsafe(self.exit, 0)
+
+        cli.notify_on_signal(wake)
         self.push_screen(ListScreen())
         dropin.clean_stale(self.ctx.cfg.dropin_dir)
         self.history = history.load()
@@ -109,6 +118,7 @@ class BrowseApp(App[int]):
             self._timer = self.set_interval(self.interval, self.reload)
 
     def on_unmount(self) -> None:
+        cli.notify_on_signal(None)
         if self._timer is not None:
             self._timer.stop()
             self._timer = None
@@ -303,6 +313,10 @@ class BrowseApp(App[int]):
 def run(ctx: Context, *, board: str | None, focus: str | None, interval: float | None) -> None:
     """Run the interface until the user quits. The terminal is restored on every way out."""
     app = BrowseApp(ctx, board=board, focus=focus, interval=interval)
-    app.run()
+    cli.hold_signals()  # SIGINT and SIGTERM are remembered; ``on_mount`` wakes the loop for them
+    try:
+        app.run()
+    finally:
+        cli.release_signals()  # raises the remembered signal: exit 130 or 143, terminal restored
     if app.crash is not None:
         raise app.crash

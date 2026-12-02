@@ -7,8 +7,10 @@ store and never writes it (the actions are issue #41, the refresh keys issue #40
 calls ticketctl.
 
 The terminal is restored on every way out: a normal quit, an exception (Textual restores it before
-the error reaches ``cli``) and SIGINT or SIGTERM (``cli`` turns both into an exception raised in
-the main thread, which unwinds through Textual's own cleanup).
+the error reaches ``cli``) and SIGINT or SIGTERM. While the app runs ``cli`` holds both signals (it
+does not raise from the handler: asyncio would store the exception on a task or drop it, and the
+app would hang); the handler wakes the event loop, which exits the app through Textual's normal
+shutdown, and once ``app.run`` returns the held signal is raised: exit 130 or 143.
 """
 
 from __future__ import annotations
