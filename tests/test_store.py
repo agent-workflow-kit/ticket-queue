@@ -257,6 +257,113 @@ def test_a_symlinked_sidecar_is_refused(tmp_path: Path, suffix: str) -> None:
     assert target.read_text() == "keep"
 
 
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_a_hard_linked_sidecar_is_refused(tmp_path: Path, suffix: str) -> None:
+    d = state(tmp_path)
+    with Store.open(d, now=NOW):
+        pass
+    victim = tmp_path / "victim"
+    victim.write_text("keep")
+    os.chmod(victim, 0o600)
+    os.link(victim, d / f"state.db{suffix}")
+    with pytest.raises(TqError) as e:
+        Store.open(d, now=NOW)
+    assert e.value.reason == "unsafe_path" and "hard link" in e.value.message
+    assert victim.read_text() == "keep"
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_a_sidecar_unlinked_by_a_closing_process_during_the_check_is_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    # Issue #106: the last connection to close deletes -wal and -shm. A stat by name that loses
+    # the race with that unlink returns the inode with st_nlink == 0 (observed on ext4, 4
+    # processes opening and closing one store). Such a file has no name any more: not a hard
+    # link, and nothing to check. The stat result is forged here because the window between the
+    # name lookup and the attribute read cannot be hit deterministically with real files.
+    d = state(tmp_path)
+    with Store.open(d, now=NOW):
+        pass
+    side = d / f"state.db{suffix}"
+    side.write_bytes(b"")
+    os.chmod(side, 0o600)
+    real = os.stat
+    forged: list[str] = []
+
+    def racing(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        result = real(path, *args, **kwargs)
+        if path == f"state.db{suffix}":
+            forged.append(path)
+            fields = list(result)
+            fields[3] = 0  # st_nlink
+            return os.stat_result(fields)
+        return result
+
+    monkeypatch.setattr(os, "stat", racing)
+    with Store.open(d, now=NOW):
+        pass
+    assert forged  # the forgery fired, so the nlink 0 branch was really exercised
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_a_file_created_in_place_of_the_unlinked_sidecar_is_checked_by_the_closing_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    # Issue #106: the first check skips the sidecar (nlink 0); a hard-linked file that appears in
+    # its place before the closing pass must still be refused.
+    d = state(tmp_path)
+    with Store.open(d, now=NOW):
+        pass
+    side = d / f"state.db{suffix}"
+    side.write_bytes(b"")
+    os.chmod(side, 0o600)
+    victim = tmp_path / "victim"
+    real = os.stat
+    calls: list[str] = []
+
+    def racing(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if path == f"state.db{suffix}" and not calls:
+            calls.append(path)
+            result = real(path, *args, **kwargs)
+            os.link(side, victim)  # the "new" file now has a second name
+            fields = list(result)
+            fields[3] = 0
+            return os.stat_result(fields)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", racing)
+    with pytest.raises(TqError) as e:
+        Store.open(d, now=NOW)
+    assert calls  # the first check was skipped by the forgery
+    assert e.value.reason == "unsafe_path" and "more than one hard link" in e.value.message
+
+
+def test_a_database_with_no_link_count_left_is_still_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # state.db is never deleted by SQLite: a link count of 0 on it is not a benign race
+    d = state(tmp_path)
+    with Store.open(d, now=NOW):
+        pass
+    real = os.stat
+    forged: list[str] = []
+
+    def racing(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        result = real(path, *args, **kwargs)
+        if path == "state.db":
+            forged.append(path)
+            fields = list(result)
+            fields[3] = 0
+            return os.stat_result(fields)
+        return result
+
+    monkeypatch.setattr(os, "stat", racing)
+    with pytest.raises(TqError) as e:
+        Store.open(d, now=NOW)
+    assert forged
+    assert e.value.reason == "unsafe_path"
+
+
 @pytest.mark.parametrize("bad", [0o644, 0o700, 0o400])
 @pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
 def test_a_sidecar_that_is_not_exactly_0600_is_refused(
