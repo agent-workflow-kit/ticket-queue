@@ -81,6 +81,8 @@ def fresh_tui_imports() -> Iterator[None]:
         for name in [n for n in sys.modules if n.startswith("ticket_queue.tui.")]:
             if name not in _KEPT:
                 del sys.modules[name]
+                if name not in saved:  # imported during the test and not restored
+                    vars(pkg).pop(name.rsplit(".", 1)[1], None)
         sys.modules.update(saved)
         for name, module in saved.items():
             setattr(pkg, name.rsplit(".", 1)[1], module)
@@ -223,3 +225,11 @@ def test_a_refused_result_file_exits_2_and_starts_nothing(
     error = json.loads(out)["error"]
     assert code == 2 and error["reason"] == "result_file_exists" and terminal == []
     assert target.exists()
+
+
+def test_no_tui_module_object_outlives_its_sys_modules_entry() -> None:
+    """After the ``fresh_tui_imports`` tests: package attributes match sys.modules."""
+    pkg = sys.modules["ticket_queue.tui"]
+    for attr, value in vars(pkg).items():
+        if getattr(value, "__name__", "") == f"ticket_queue.tui.{attr}":
+            assert sys.modules.get(value.__name__) is value

@@ -113,8 +113,10 @@ def remove(dir_fd: int, name: str) -> None:
         os.unlink(name, dir_fd=dir_fd)
     except FileNotFoundError:
         pass
-    except (IsADirectoryError, PermissionError):  # Linux: EISDIR; macOS and others: EPERM
+    except (IsADirectoryError, PermissionError) as first:  # Linux: EISDIR; macOS: EPERM
         try:
             os.rmdir(name, dir_fd=dir_fd)
         except FileNotFoundError:
             pass
+        except NotADirectoryError:
+            raise first from None  # a regular file the OS refused to unlink: say why

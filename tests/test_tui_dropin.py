@@ -104,7 +104,7 @@ def test_stale_temporary_files_are_deleted_at_start(tmp_path: Path) -> None:
     dropin.clean_stale(d)
     assert not (d / ".90-browse-query.tmp").is_symlink() and outside.read_text() == "keep"
     dropin.clean_stale(tmp_path / "absent")  # nothing to clean is fine
-    assert os.listdir(d) == []
+    assert os.listdir(d) == [dropin.LOCK]  # the lock is taken (and so created) before removing
 
 
 def _locked(d: Path) -> int:
@@ -143,11 +143,16 @@ def test_clean_stale_leaves_the_temp_file_of_an_instance_that_is_writing(tmp_pat
     assert not (d / dropin.TMP).exists()
 
 
-def test_clean_stale_creates_no_lock_file(tmp_path: Path) -> None:
+def test_clean_stale_removes_a_stale_temp_file_when_the_lock_file_is_absent(
+    tmp_path: Path,
+) -> None:
     d = make(tmp_path).parent / "config.d"
     d.mkdir(mode=0o700)
+    (d / dropin.TMP).write_text("stale", encoding="utf-8")
+    assert not (d / dropin.LOCK).exists()
     dropin.clean_stale(d)
-    assert os.listdir(d) == []
+    assert not (d / dropin.TMP).exists()
+    assert (d / dropin.LOCK).exists()
 
 
 def test_an_empty_directory_at_the_temp_name_is_removed_and_the_write_succeeds(

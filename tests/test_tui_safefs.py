@@ -43,3 +43,23 @@ def test_remove_deletes_an_empty_directory_and_reports_a_full_one(tmp_path: Path
         assert caught.value.filename == "f"
     finally:
         os.close(fd)
+
+
+def test_remove_reports_the_original_permission_error_for_a_regular_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "f").write_text("x", encoding="utf-8")
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    real = os.unlink
+
+    def refuse(name: str, *, dir_fd: int | None = None) -> None:
+        raise PermissionError(1, "Operation not permitted", name)
+
+    monkeypatch.setattr(safefs.os, "unlink", refuse)
+    try:
+        with pytest.raises(PermissionError) as caught:
+            safefs.remove(fd, "f")
+        assert caught.value.filename == "f"
+    finally:
+        monkeypatch.setattr(safefs.os, "unlink", real)
+        os.close(fd)

@@ -7,7 +7,8 @@ rename, by a safe YAML dumper. The directory must be owned by the user and not w
 or others; the query must parse and fit the config limit (an empty query writes ``null``, which
 clears the default). A write holds a non-blocking lock on ``config.d/.90-browse-query.lock``
 (another instance writing makes ``D`` fail with a message); ``clean_stale`` deletes a leftover temp
-file at start only when no instance holds that lock (an absent lock file means nobody writes). A
+file at start only while holding that lock itself (it creates the lock file when absent; when it
+cannot lock, it does nothing). A
 directory at the temp name is removed when empty; when it is not, the error names the temp path.
 """
 
@@ -45,20 +46,13 @@ def clean_stale(directory: Path | None) -> None:
         return
     lock = -1
     try:
-        try:
-            lock = os.open(LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
-        except FileNotFoundError:
-            pass  # nobody ever wrote here: nobody is writing now
-        except OSError:
-            return
-        if lock >= 0:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                return  # another instance is writing
+        lock = os.open(
+            LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd
+        )
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         safefs.remove(dir_fd, TMP)
     except OSError:
-        pass
+        pass  # cannot lock (another instance is writing) or cannot remove: leave it alone
     finally:
         if lock >= 0:
             os.close(lock)

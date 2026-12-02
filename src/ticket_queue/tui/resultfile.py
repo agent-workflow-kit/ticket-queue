@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 
 from .. import inputfile, render
@@ -23,6 +24,11 @@ from ..exitcodes import TqError
 
 CAP = 4096
 _INTENTS = ("start", "open", "back")
+# Patterns of schemas/defs.json (key, site_name, board_name), matched whole like JSON Schema.
+_KEY = re.compile(r"[A-Z][A-Z0-9_]*-[0-9]+")
+_SITE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+_BOARD = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+_KEY_MAX = 128
 
 
 def _shown(path: str) -> str:
@@ -37,12 +43,8 @@ def _refused(path: str, why: str) -> TqError:
     )
 
 
-def _is_text(value: object, limit: int = 200) -> bool:
-    return isinstance(value, str) and 0 < len(value) <= limit
-
-
 def valid_document(data: object) -> bool:
-    """True when ``data`` has the shape of ``schemas/cli/browse-result.json`` (ids only)."""
+    """True when ``data`` satisfies ``schemas/cli/browse-result.json`` (same patterns, limits)."""
     if not isinstance(data, dict) or set(data) != {"intent", "selected"}:
         return False
     intent, selected = data["intent"], data["selected"]
@@ -53,14 +55,18 @@ def valid_document(data: object) -> bool:
     for item in selected:
         if not isinstance(item, dict) or set(item) != {"key", "site", "board"}:
             return False
-        if not (_is_text(item["key"]) and _is_text(item["site"])):
+        key, site, board = item["key"], item["site"], item["board"]
+        if not (isinstance(key, str) and len(key) <= _KEY_MAX and _KEY.fullmatch(key)):
             return False
-        if item["board"] is not None and not _is_text(item["board"]):
+        if not (isinstance(site, str) and _SITE.fullmatch(site)):
+            return False
+        if board is not None and not (isinstance(board, str) and _BOARD.fullmatch(board)):
             return False
     return True
 
 
-def _check_existing(path: str) -> None:
+def _check_existing(path: str) -> tuple[int, int]:
+    """Judge the file by its descriptor; its ``(st_dev, st_ino)``."""
     try:
         fd = os.open(path, inputfile.OPEN_FLAGS)
     except OSError as exc:
@@ -78,14 +84,42 @@ def _check_existing(path: str) -> None:
         os.close(fd)
     if len(data) > CAP:
         raise _refused(path, f"exists and is larger than {CAP} bytes")
+    identity = (info.st_dev, info.st_ino)
     if not data:
-        return
+        return identity
     try:
         document = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         raise _refused(path, "exists and is not a browse result document") from None
     if not valid_document(document):
         raise _refused(path, "exists and is not a browse result document")
+    return identity
+
+
+def _before_remove() -> None:
+    """Test seam: runs between the check and the removal."""
+
+
+def _remove_checked(path: str, identity: tuple[int, int]) -> None:
+    """Unlink ``path`` only while it is still the file that was judged (same device and inode)."""
+    parent, name = os.path.split(os.path.abspath(path))
+    try:
+        dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        raise _refused(path, "exists and cannot be removed") from None
+    try:
+        _before_remove()
+        try:
+            now = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return
+        if (now.st_dev, now.st_ino) != identity or not stat.S_ISREG(now.st_mode):
+            raise _refused(path, "changed while it was being checked")
+        os.unlink(name, dir_fd=dir_fd)
+    except OSError:
+        raise _refused(path, "exists and cannot be removed") from None
+    finally:
+        os.close(dir_fd)
 
 
 def prepare(path: str) -> None:
@@ -101,11 +135,7 @@ def prepare(path: str) -> None:
     else:
         exists = True
     if exists:
-        _check_existing(path)
-        try:
-            os.unlink(path)
-        except OSError:
-            raise _refused(path, "exists and cannot be removed") from None
+        _remove_checked(path, _check_existing(path))
     parent = os.path.dirname(os.path.abspath(path))
     if not (os.path.isdir(parent) and os.access(parent, os.W_OK | os.X_OK)):
         raise TqError(
