@@ -3,8 +3,8 @@
 Registered in ``cli.HANDLERS`` by name. This module imports no Textual: it checks the options that
 need no terminal, then imports ``tui.app`` (which needs the ``tui`` extra) and runs it. Without the
 extra the command exits 12 ``tui_missing`` and names the install command. The interface reads the
-store and never writes it (the actions are issue #41, the refresh keys issue #40) and never
-calls ticketctl.
+store itself; its actions run the commands' own code (``tui/actions``, issue #41) and write
+``--result-file`` when the app ends normally (``tui.app.run``).
 
 The terminal is restored on every way out: a normal quit, an exception (Textual restores it before
 the error reaches ``cli``) and SIGINT or SIGTERM. While the app runs ``cli`` holds both signals (it
@@ -62,8 +62,11 @@ def browse(ctx: Context) -> Outcome:
     _require_terminal()
     if args.result_file is not None:
         resultfile.prepare(args.result_file)
-    # TODO(#41): write the result file on exit (temp file and rename; validation at start is here).
     app.run(
-        ctx, board=args.board if args.board in names else None, focus=args.focus, interval=interval
+        ctx,
+        board=args.board if args.board in names else None,
+        focus=args.focus,
+        interval=interval,
+        result_file=args.result_file,
     )
     return Outcome()

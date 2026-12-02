@@ -37,6 +37,11 @@ class Row:
     reasons: tuple[str, ...] = ()
     updated: object = None  # the stored ``updated`` value, for the ``[changed]`` marker
     stale_code: str | None = None  # the board's failure code while its last refresh failed
+    # What the user saw, for the actions (a key acts on this, never on a re-guess of the store).
+    pinned: bool = False
+    skipped: bool = False
+    claimed: bool = False
+    holder: str | None = None  # the live claim's holder (None: no claim, or a holderless one)
     ident: tuple[str, str, int, str] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -90,6 +95,7 @@ def make_row(view: View, r: Ranked, stale_codes: dict[str, str]) -> Row:
         reasons = tuple(
             str(v[rule].reason) for rule in RULES if v[rule].result != "pass" and rule not in over
         )
+    joined = view.of(r)
     raw = t.fields.get("updated") if isinstance(t.fields, dict) else None
     board = r.candidate.board
     return Row(
@@ -103,6 +109,10 @@ def make_row(view: View, r: Ranked, stale_codes: dict[str, str]) -> Row:
         reasons=reasons,
         updated=raw,
         stale_code=None if board is None else stale_codes.get(board),
+        pinned=r.candidate.pin_index is not None,
+        skipped=joined.skip is not None,
+        claimed=joined.claim is not None,
+        holder=None if joined.claim is None else joined.claim.holder,
     )
 
 

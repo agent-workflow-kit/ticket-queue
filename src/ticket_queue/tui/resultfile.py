@@ -8,8 +8,12 @@ another user, an oversized or invalid one) exits 2 ``invalid_argument`` with the
 The file is opened once (``O_NOFOLLOW``, ``O_NONBLOCK``) and judged by its descriptor, so a FIFO
 never blocks and a swap of the path changes nothing. Messages carry the sanitized path only.
 
-TODO(#41): writing the result (temp file, rename, cancel hygiene) and schema-validating what is
-written belong to the actions issue; this module only judges what is already there.
+``build`` and ``write`` are the other half (issue #41): the document is validated against the
+schema's rules (``valid_document``) before anything touches the disk, written to an exclusive
+temp file (``O_EXCL|O_NOFOLLOW``, mode 0600) in the target's directory by a directory descriptor
+and renamed over the target; a symlink or non-regular target is refused, and a rename never
+follows a symlink, so a swap between the check and the rename cannot write elsewhere. ``discard``
+removes what ``write`` made when a signal arrived meanwhile (a signal exit leaves no file).
 """
 
 from __future__ import annotations
@@ -17,7 +21,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import stat
+from collections.abc import Mapping, Sequence
 
 from .. import inputfile, render
 from ..exitcodes import TqError
@@ -142,3 +148,77 @@ def prepare(path: str) -> None:
             "invalid_argument",
             f"--result-file: the directory of {_shown(path)} is missing or not writable",
         )
+
+
+def build(intent: str, selected: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    """The document of ``intent`` and ``selected`` (ids only); ``ValueError`` when it is invalid."""
+    document: dict[str, object] = {
+        "intent": intent,
+        "selected": [
+            {"key": s.get("key"), "site": s.get("site"), "board": s.get("board")} for s in selected
+        ],
+    }
+    if not valid_document(document):
+        raise ValueError("not a valid browse result document")
+    return document
+
+
+def _before_rename() -> None:
+    """Test seam: runs between the target check and the rename."""
+
+
+def _unwritable(path: str, why: str) -> TqError:
+    return TqError("unavailable", f"--result-file: {_shown(path)} was not written: {why}")
+
+
+def write(path: str, document: dict[str, object]) -> tuple[int, int]:
+    """Write ``document`` to ``path``; the file's ``(st_dev, st_ino)``. ``TqError`` on failure."""
+    if not valid_document(document):
+        raise _unwritable(path, "the document is not valid")
+    data = (json.dumps(document, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
+    parent, name = os.path.split(os.path.abspath(path))
+    try:
+        dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        raise _unwritable(path, "the directory cannot be opened") from None
+    temp = f".{name[:100]}.{secrets.token_hex(8)}.tmp"
+    made = False
+    try:
+        try:
+            now = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(now.st_mode) or now.st_uid != os.geteuid():
+                raise _unwritable(path, "the target is a link, not a regular file or not yours")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        fd = os.open(temp, flags, 0o600, dir_fd=dir_fd)
+        made = True
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, data)
+            os.fsync(fd)
+            info = os.fstat(fd)
+        finally:
+            os.close(fd)
+        _before_rename()
+        os.rename(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        made = False
+        return (info.st_dev, info.st_ino)
+    except OSError as exc:
+        raise _unwritable(path, exc.strerror or "an I/O error") from None
+    finally:
+        if made:
+            try:
+                os.unlink(temp, dir_fd=dir_fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
+
+
+def discard(path: str, written: tuple[int, int]) -> None:
+    """Remove ``path`` when it is still the file ``write`` made (a signal exit leaves no file)."""
+    try:
+        _remove_checked(path, written)
+    except TqError:
+        pass

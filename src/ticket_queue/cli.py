@@ -532,7 +532,7 @@ class _Signalled(BaseException):
         self.name = name
 
 
-_held: dict[str, Any] = {"on": False, "pending": None, "notify": None}
+_held: dict[str, Any] = {"on": False, "pending": None, "notify": None, "sticky": False}
 
 
 def notify_on_signal(notify: Callable[[], None] | None) -> None:
@@ -547,24 +547,38 @@ def notify_on_signal(notify: Callable[[], None] | None) -> None:
         notify()
 
 
-def hold_signals() -> None:
+def hold_signals(*, sticky: bool = False) -> None:
     """From now on a SIGINT or SIGTERM is remembered, not raised, until the output is written.
 
     A claim command calls this once its claim transaction is about to commit: the signal then
     exits 130 or 143 only after the result was printed (docs/interface.md, signals). Without the
     ``_signal_exits`` handlers installed (a thread) it does nothing.
+
+    ``sticky`` (``browse`` only) makes the hold survive ``release_signals()`` calls of the commands
+    it runs in process, until ``release_signals(final=True)``.
     """
     _held["on"] = True
+    if sticky:
+        _held["sticky"] = True
 
 
-def release_signals() -> None:
+def signal_pending() -> bool:
+    """True when a SIGINT or SIGTERM arrived while signals were held (the exit will be 130/143)."""
+    return _held["pending"] is not None
+
+
+def release_signals(*, final: bool = False) -> None:
     """Turn the hold off after a claim transaction failed; a signal held meanwhile is raised now.
+
+    A sticky hold (``browse``) ignores this call, so a failing claim run by a TUI action neither
+    drops the TUI's hold and wake-up nor raises in its worker thread; ``final`` ends it.
 
     Without this a failed transaction would leave the hold on and a later signal (a contended
     retry's reads) could not interrupt the command.
     """
-    _held["on"] = False
-    _held["notify"] = None
+    if _held["sticky"] and not final:
+        return
+    _held.update(on=False, notify=None, sticky=False)
     pending = _held["pending"]
     if pending is not None:
         _held["pending"] = None
@@ -613,7 +627,7 @@ def _signal_exits() -> Iterator[None]:
         return handle
 
     previous: dict[int, Any] = {}
-    _held.update(on=False, pending=None, notify=None)
+    _held.update(on=False, pending=None, notify=None, sticky=False)
     try:
         for signum, code, name in (
             (signal.SIGINT, EXIT_SIGINT, "SIGINT"),
@@ -629,7 +643,7 @@ def _signal_exits() -> Iterator[None]:
     finally:
         for signum, old in previous.items():
             signal.signal(signum, old)
-        _held.update(on=False, pending=None, notify=None)
+        _held.update(on=False, pending=None, notify=None, sticky=False)
 
 
 def _before_double_dash(argv: Sequence[str]) -> Iterator[str]:

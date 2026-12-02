@@ -141,7 +141,16 @@ def test_the_options_reach_the_app(
         capsys, cfg, "browse", "--board", "mid", "--focus", "ab-2", "--interval", "30s"
     )
     assert code == 0
-    assert terminal == [{"board": "mid", "focus": "AB-2", "interval": 30.0}]
+    assert terminal == [{"board": "mid", "focus": "AB-2", "interval": 30.0, "result_file": None}]
+
+
+def test_the_result_file_reaches_the_app_after_its_start_checks(
+    terminal: list[dict[str, object]], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "result.json"
+    out.write_text("")  # an empty file of the user's: removed by the start check, written at exit
+    code, _, _ = run(capsys, config_file(tmp_path), "browse", "--result-file", str(out))
+    assert code == 0 and terminal[0]["result_file"] == str(out) and not out.exists()
 
 
 def test_the_configured_interval_applies_and_zero_turns_it_off(

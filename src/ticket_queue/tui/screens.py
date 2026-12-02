@@ -130,6 +130,9 @@ class ListScreen(Screen[None]):
     def action_refresh(self) -> None:
         self.app.start_refresh()  # type: ignore[attr-defined]
 
+    def action_act(self, name: str) -> None:
+        self.app.act(name)  # type: ignore[attr-defined]
+
     def action_next_board(self) -> None:
         self.app.switch_board(1)  # type: ignore[attr-defined]
 
@@ -195,6 +198,9 @@ class DetailScreen(Screen[None]):
     def action_refresh(self) -> None:
         self.app.start_refresh()  # type: ignore[attr-defined]
 
+    def action_act(self, name: str) -> None:
+        self.app.act(name)  # type: ignore[attr-defined]
+
 
 class FilterScreen(ModalScreen[str | None]):
     """``/``: one line of text; enter applies it (empty clears), escape cancels."""
@@ -235,6 +241,28 @@ class HelpScreen(ModalScreen[None]):
 
     def action_scroll(self, delta: int) -> None:
         self.query_one("#help", LinesView).scroll_lines(delta)
+
+
+class ConfirmScreen(ModalScreen[bool]):
+    """``U``: the claim about to be force-released.
+
+    ``y`` confirms; ``n`` and escape keep it; any other key does nothing.
+    """
+
+    BINDINGS = _binds(bindings.CONFIRM)
+
+    def __init__(self, lines: list[str]) -> None:
+        super().__init__()
+        self.shown_lines = lines
+
+    def compose(self) -> ComposeResult:
+        yield LinesView(self.shown_lines, id="confirm")
+
+    def action_confirm(self) -> None:
+        self.dismiss(True)
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
 
 
 @dataclass(frozen=True)

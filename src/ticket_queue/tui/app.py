@@ -19,8 +19,16 @@ refresh in a worker; each worker binds the app's cancel event to the gateway, so
 between two ticketctl calls and the refresh lease is released by its own ``finally``. Answers of
 the new workers reach the UI thread through ``call_soon_threadsafe`` (never a blocking call), so a
 worker that finishes after the loop stopped cannot hang the exit.
-TODO(#41): the actions, ``o`` and ``S`` and the result file (``--result-file`` is accepted by the
-command and not used here).
+
+Actions (issue #41, ``tui/actions``): ``p K J x c u U o S`` and ``ctrl+r`` act on the ticket the
+key was pressed on (the list's highlighted row, or the open pane's ticket, which follows a moved
+key), in a worker thread that runs the command's own handler; one action runs at a time (a second
+key says so), a re-rank runs beside them. The answer is a sanitized one-line note, the snapshot is
+re-read as a whole, and an answer for a ticket that became hidden or vanished closes its pane with
+the note ``<ref> is no longer listed``. ``U`` asks first (``ConfirmScreen``). ``S`` ends the app at
+once with the ``start`` result; ``o`` opens the URL through ``opener`` and keeps the app open.
+``result()`` is the document ``run`` writes to ``--result-file`` when the app ends by a normal
+quit or by ``S``, never after a signal or a crash.
 """
 
 from __future__ import annotations
@@ -40,9 +48,28 @@ from textual.timer import Timer
 from .. import cli, gateway, render
 from ..cli import Context
 from ..exitcodes import TqError
-from . import bindings, detail, dropin, history, refreshrun, snapshot, view
+from . import (
+    actions,
+    bindings,
+    detail,
+    dropin,
+    history,
+    opener,
+    refreshrun,
+    resultfile,
+    snapshot,
+    view,
+)
 from .detailstate import DetailState
-from .screens import DetailScreen, FilterScreen, HelpScreen, ListScreen, PanelResult, QueryPanel
+from .screens import (
+    ConfirmScreen,
+    DetailScreen,
+    FilterScreen,
+    HelpScreen,
+    ListScreen,
+    PanelResult,
+    QueryPanel,
+)
 from .snapshot import Request, Snapshot
 from .state import ListState
 
@@ -63,9 +90,11 @@ class BrowseApp(App[int]):
         board: str | None = None,
         focus: str | None = None,
         interval: float | None = None,
+        has_result_file: bool = False,
     ) -> None:
         super().__init__(ansi_color=True)
         self.ctx = ctx
+        self.has_result_file = has_result_file  # ``S`` needs one (it ends the app with a result)
         self.boards = snapshot.board_names(ctx)
         default = ctx.cfg.browse.query or ""
         self.default_query = default
@@ -91,6 +120,14 @@ class BrowseApp(App[int]):
         self._notice = ""  # the last refresh or re-read message (shown until a key clears it)
         self._notice_from_refresh = False
         self._pop_detail_when_free = False
+        self._acting = False  # an action is running (a second key says so)
+        self._reranking = False
+        self._opened: dict[str, object] | None = (
+            None  # the ids of the last ticket opened with ``o``
+        )
+        self._started: dict[str, object] | None = None  # the ids ``S`` selected
+        self.actions_done = 0  # finished actions (tests wait for it)
+        self.reranks = 0
         self._cancel = threading.Event()  # set on every way out: stops the workers' ticketctl calls
         self._loop: asyncio.AbstractEventLoop | None = None
         self.refreshes = 0  # finished refreshes, re-reads and detail answers (tests wait for them)
@@ -324,8 +361,15 @@ class BrowseApp(App[int]):
         loop = self._loop
         if loop is None:
             return
+
+        def post() -> None:
+            # In the app's own message context (a screen pushed from a bare loop callback never
+            # finishes mounting), and still without blocking.
+            with contextlib.suppress(RuntimeError):
+                self.call_later(self._guarded, callback, *args)
+
         with contextlib.suppress(RuntimeError):
-            loop.call_soon_threadsafe(self._guarded, callback, *args)
+            loop.call_soon_threadsafe(post)
 
     def _run_thread(self, work: Callable[[], None], group: str, *, exclusive: bool) -> None:
         def bound() -> None:
@@ -438,6 +482,235 @@ class BrowseApp(App[int]):
         if d is not None:
             self.load_detail()
         self.redraw()
+
+    # -- actions (p K J x c u U o S ctrl+r) --------------------------------------------------
+
+    def _target(self) -> actions.Target | None:
+        """The ticket a key acts on: the open pane's (it follows a moved key), else the cursor's."""
+        d = self.detail
+        if d is None:
+            if self.state.header_cursor is not None:
+                self._set_notice("leave the header cursor first (escape)")
+                self.redraw()
+                return None
+            row = self.state.current
+            return None if row is None else actions.Target.from_row(row)
+        site, _, key = d.ref.partition(":")
+        found = self.state.index_of(d.ref)
+        row = self.state.rows[found] if found is not None else d.row
+        if row is None:
+            return actions.Target(site, key, None)
+        return dataclasses.replace(actions.Target.from_row(row), site=site, key=key)
+
+    def act(self, name: str) -> None:
+        """One of the action keys (``bindings.BINDINGS``, ``act('<name>')``)."""
+        if name == "rerank":
+            self.start_rerank()
+            return
+        t = self._target()
+        if t is None:
+            return
+        ctx = self.ctx
+        match name:
+            case "pin":
+                self._start(lambda: (actions.toggle_pin(ctx, t), None))
+            case "up" | "down":
+                step = -1 if name == "up" else 1
+                self._start(lambda: (actions.move_pin(ctx, t, step), None))
+            case "skip":
+                self._start(lambda: (actions.toggle_skip(ctx, t), None))
+            case "claim":
+                self._start(lambda: (actions.claim(ctx, t), None))
+            case "release":
+                self._start(lambda: (actions.release_own(ctx, t), None))
+            case "force":
+                self._start_force(t)
+            case "open":
+                self._start(lambda: self._open_work(t), self._opened_done)
+            case "select":
+                self._start(lambda: self._select_work(t), self._selected_done)
+
+    def _start(
+        self,
+        work: Callable[[], tuple[actions.Result, object]],
+        on_done: Callable[[actions.Result, object], None] | None = None,
+        *,
+        keep_busy: bool = False,
+    ) -> None:
+        """Run one action in a worker; ``_acted`` shows its note and re-reads the store."""
+        if self._acting and not keep_busy:
+            self._set_notice("an action is already running")
+            self.redraw()
+            return
+        self._acting = True
+
+        def run() -> None:
+            delivered = False
+            try:
+                try:
+                    result, payload = work()
+                except gateway.Cancelled:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - a failed action never ends the UI
+                    result, payload = (
+                        actions.Result(
+                            f"action failed: internal error ({type(exc).__name__})", ok=False
+                        ),
+                        None,
+                    )
+                self._deliver(self._acted, result, payload, on_done)
+                delivered = True
+            finally:
+                if not delivered:  # a BaseException ended the worker: never stay busy
+                    self._acting = False
+
+        self._run_thread(run, "action", exclusive=False)
+
+    def _acted(
+        self,
+        result: actions.Result,
+        payload: object,
+        on_done: Callable[[actions.Result, object], None] | None,
+    ) -> None:
+        self._acting = False
+        self.actions_done += 1
+        if on_done is not None:
+            on_done(result, payload)
+        if self._cancel.is_set():
+            return  # ``S`` or a quit ended the app: nothing to show or re-read
+        self._comment_epoch += 1
+        self.comment_cache.clear()
+        if result.gone and self.detail is not None and result.target == self.detail.ref:
+            self.close_detail(result.message)
+        else:
+            self._set_notice(result.message)
+        self.reload()
+        if self.detail is not None:
+            self.load_detail()
+        self.redraw()
+
+    def _open_work(self, t: actions.Target) -> tuple[actions.Result, object]:
+        got = actions.open_target(self.ctx, t)
+        if not got.result.ok:
+            return got.result, None
+        try:
+            opener.open_url(got.url, t.key)
+        except opener.OpenerRefused as exc:
+            return actions.Result(
+                render.sanitize_line(f"{t.ref}: {exc}", max_chars=300), ok=False
+            ), None
+        return actions.Result(f"opened {t.ref}"), got.selected
+
+    def _opened_done(self, result: actions.Result, payload: object) -> None:
+        if result.ok and isinstance(payload, dict):
+            self._opened = payload
+
+    def _select_work(self, t: actions.Target) -> tuple[actions.Result, object]:
+        if not self.has_result_file:  # before anything is released: S would write nothing
+            return actions.Result("S needs --result-file", ok=False), None
+        try:  # the ids must satisfy the result schema before anything is released
+            resultfile.build("start", [{"key": t.key, "site": t.site, "board": t.board}])
+        except ValueError:
+            return actions.Result(
+                f"{t.ref} cannot be selected: its ids are not valid", ok=False
+            ), None
+        picked = actions.select(self.ctx, t)
+        if picked.selected is not None:
+            try:
+                resultfile.build("start", [picked.selected])
+            except ValueError:
+                return actions.Result(
+                    f"{t.ref} cannot be selected: its ids are not valid", ok=False
+                ), None
+        return picked.result, picked.selected
+
+    def _selected_done(self, result: actions.Result, payload: object) -> None:
+        if result.ok and isinstance(payload, dict):
+            self._started = payload
+            self.exit(0)
+
+    def _start_force(self, t: actions.Target) -> None:
+        """``U``: read the claim, ask, then force-release exactly the claim that was shown."""
+        ctx = self.ctx
+
+        def look() -> tuple[actions.Result, object]:
+            try:
+                info = actions.claim_info(ctx, t)
+            except actions.NotListed:
+                gone = actions.Result(
+                    actions.gone_message(t.ref), ok=False, gone=True, target=t.ref
+                )
+                return gone, None
+            if info is None:
+                return actions.Result(f"{t.ref} is not claimed"), None
+            return actions.Result(f"force-release {t.ref}?"), info
+
+        def asked(result: actions.Result, payload: object) -> None:
+            if not isinstance(payload, actions.ClaimInfo) or not result.ok:
+                return
+            self._acting = True  # the dialog keeps every other action out until it answers
+            self._confirm_force(t, payload)
+
+        self._start(look, asked)
+
+    def _confirm_force(self, t: actions.Target, info: actions.ClaimInfo) -> None:
+        labels = ", ".join(info.labels) if info.labels else "(none)"
+        lines = [
+            f"Force-release the claim on {t.ref}?",
+            "",
+            f"holder: {info.holder if info.holder else '(no holder)'}",
+            f"labels: {labels}",
+            "",
+            "y  release it (the holder is not asked)",
+            "n or escape  keep it",
+        ]
+
+        def answered(yes: bool | None) -> None:
+            if not yes:
+                self._acting = False
+                self._set_notice("kept the claim")
+                self.redraw()
+                return
+            ctx = self.ctx
+            self._start(lambda: (actions.force_release(ctx, t, info), None), keep_busy=True)
+
+        self.push_screen(ConfirmScreen(lines), answered)
+
+    def start_rerank(self) -> None:
+        if self._reranking:
+            self._set_notice("a re-rank is already running")
+            self.redraw()
+            return
+        self._reranking = True
+        self._set_notice("re-ranking...")
+
+        def work() -> None:
+            result = actions.rerank(self.ctx, self._cancel)
+            self._deliver(self._reranked, result)
+
+        self._run_thread(work, "rerank", exclusive=False)
+        self.redraw()
+
+    def _reranked(self, result: actions.Result) -> None:
+        self._reranking = False
+        self.reranks += 1
+        if result.cancelled:
+            return
+        self._comment_epoch += 1
+        self.comment_cache.clear()
+        self._set_notice(result.message)
+        self.reload()
+        if self.detail is not None:
+            self.load_detail()
+        self.redraw()
+
+    def result(self) -> dict[str, object]:
+        """The ``--result-file`` document of a normal end: start (``S``), open or back."""
+        if self._started is not None:
+            return resultfile.build("start", [self._started])
+        if self._opened is not None:
+            return resultfile.build("open", [self._opened])
+        return resultfile.build("back", [])
 
     # -- the detail pane (enter) --------------------------------------------------------------
 
@@ -621,13 +894,35 @@ class BrowseApp(App[int]):
         self.redraw()
 
 
-def run(ctx: Context, *, board: str | None, focus: str | None, interval: float | None) -> None:
-    """Run the interface until the user quits. The terminal is restored on every way out."""
-    app = BrowseApp(ctx, board=board, focus=focus, interval=interval)
-    cli.hold_signals()  # SIGINT and SIGTERM are remembered; ``on_mount`` wakes the loop for them
+def run(
+    ctx: Context,
+    *,
+    board: str | None,
+    focus: str | None,
+    interval: float | None,
+    result_file: str | None = None,
+) -> None:
+    """Run the interface until the user quits. The terminal is restored on every way out.
+
+    With ``result_file`` the document is written after a normal end only: a crash or a signal
+    leaves no file (the signals stay held while it is written; one that arrives meanwhile removes
+    the file again before the exit 130 or 143).
+    """
+    app = BrowseApp(
+        ctx, board=board, focus=focus, interval=interval, has_result_file=result_file is not None
+    )
+    cli.hold_signals(
+        sticky=True
+    )  # SIGINT and SIGTERM are remembered; ``on_mount`` wakes the loop for them
     try:
         app.run()
+        if result_file is not None and app.crash is None and not cli.signal_pending():
+            written = resultfile.write(result_file, app.result())
+            if cli.signal_pending():
+                resultfile.discard(result_file, written)
     finally:
-        cli.release_signals()  # raises the remembered signal: exit 130 or 143, terminal restored
+        cli.release_signals(
+            final=True
+        )  # raises the remembered signal: exit 130 or 143, terminal restored
     if app.crash is not None:
         raise app.crash

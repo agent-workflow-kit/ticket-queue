@@ -99,3 +99,16 @@ def has_pane(app: BrowseApp) -> bool:
     from ticket_queue.tui.screens import DetailScreen
 
     return any(isinstance(s, DetailScreen) for s in app.screen_stack)
+
+
+async def poll_until(condition: Callable[[], bool], what: str = "the condition") -> None:
+    """Wait for ``condition`` on the event loop alone (bounded; no pilot, no worker flush).
+
+    ``wait_until`` waits for every worker, which a test that holds one on purpose cannot allow,
+    and the pilot's own flush times out when a screen is pushed by a worker's answer meanwhile.
+    """
+    end = time.monotonic() + DEADLINE_S
+    while not condition():
+        if time.monotonic() > end:
+            raise AssertionError(f"timed out waiting for {what}")
+        await asyncio.sleep(0.01)
