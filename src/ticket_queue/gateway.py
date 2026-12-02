@@ -195,6 +195,29 @@ def _check_argv(argv: Sequence[str]) -> list[str]:
     return checked
 
 
+# --- cancelling (the browse UI's worker threads) -------------------------------------------
+
+
+class Cancelled(BaseException):
+    """A call was stopped because the event bound to its thread was set.
+
+    A ``BaseException`` on purpose: the refresh path turns every ``Exception`` into a recorded
+    board failure, and a quit must record nothing (the lease is released by its ``finally``).
+    """
+
+
+_cancel_local = threading.local()
+
+
+def bind_cancel(event: threading.Event | None) -> None:
+    """From now on every call of the *calling thread* stops when ``event`` is set (None: unbind)."""
+    _cancel_local.event = event
+
+
+def _cancel_event() -> threading.Event | None:
+    return getattr(_cancel_local, "event", None)
+
+
 # --- the process runner --------------------------------------------------------------------
 
 _live: dict[int, subprocess.Popen[bytes]] = {}
@@ -309,6 +332,9 @@ def run(
     Raises ``ToolNotFound``, ``SpawnFailed``, ``DeadlineExceeded`` or ``OutputTooLarge``.
     """
     args = _check_argv(argv)
+    cancel = _cancel_event()
+    if cancel is not None and cancel.is_set():
+        raise Cancelled
     child_env = _check_env(base_env() if env is None else env)
     timeout = DEFAULT_TIMEOUT if timeout is None else timeout
     max_output = MAX_OUTPUT if max_output is None else max_output
@@ -331,7 +357,10 @@ def run(
     out = bytearray()
     err = bytearray()
     try:
-        outcome = _communicate(proc, payload, timeout, max_output, out, err)
+        outcome = _communicate(proc, payload, timeout, max_output, out, err, cancel=cancel)
+        if outcome == "cancelled":
+            _kill_group(proc, 0.0)
+            raise Cancelled
         if outcome is not None:
             _kill_group(proc, term_grace if outcome == "deadline" else 0.0)
             cls = DeadlineExceeded if outcome == "deadline" else OutputTooLarge
@@ -413,8 +442,10 @@ def _communicate(
     max_output: int,
     out: bytearray,
     err: bytearray,
+    *,
+    cancel: threading.Event | None = None,
 ) -> str | None:
-    """Pump the pipes. Returns ``"deadline"``, ``"output_too_large"`` or ``None`` when done."""
+    """Pump the pipes: ``"deadline"``, ``"output_too_large"``, ``"cancelled"`` or ``None``."""
     deadline = time.monotonic() + timeout
     sel = selectors.DefaultSelector()
     assert proc.stdout is not None and proc.stderr is not None
@@ -433,6 +464,8 @@ def _communicate(
     try:
         while sel.get_map():
             now = time.monotonic()
+            if cancel is not None and cancel.is_set():
+                return "cancelled"
             if now >= deadline:
                 return "deadline"
             if drain_until is None and _leader_exited(proc):

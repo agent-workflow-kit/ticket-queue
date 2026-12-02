@@ -17,7 +17,7 @@ from textual.widgets import Button, Checkbox, Input
 from ..exitcodes import TqError
 from . import bindings, queryform
 from .snapshot import Snapshot
-from .widgets import BOLD, DIM, LinesView, TextBar, TicketTable
+from .widgets import BOLD, DIM, DetailView, LinesView, TextBar, TicketTable
 
 FORM_NOTE = "The form cannot show this query: edit it in the line."
 PREVIEW_DELAY = 0.25  # seconds the panel waits after a keystroke before it counts matches
@@ -114,7 +114,21 @@ class ListScreen(Screen[None]):
         if column is not None:
             st.sort_on(column)
             self.redraw()
-        # TODO(#40): outside the header cursor, enter opens the detail pane.
+        else:
+            self.app.open_detail()  # type: ignore[attr-defined]
+
+    def action_sort_header(self) -> None:
+        st = self.app.state  # type: ignore[attr-defined]
+        column = st.header_column
+        if column is not None:
+            st.sort_on(column)
+            self.redraw()
+
+    def action_reread(self) -> None:
+        self.app.reread()  # type: ignore[attr-defined]
+
+    def action_refresh(self) -> None:
+        self.app.start_refresh()  # type: ignore[attr-defined]
 
     def action_next_board(self) -> None:
         self.app.switch_board(1)  # type: ignore[attr-defined]
@@ -130,6 +144,56 @@ class ListScreen(Screen[None]):
 
     def action_query_panel(self) -> None:
         self.app.open_panel()  # type: ignore[attr-defined]
+
+
+class DetailScreen(Screen[None]):
+    """``enter``: the detail pane of the highlighted ticket (sections 1 to 6) and a status line."""
+
+    BINDINGS = _binds(bindings.DETAIL)
+    DEFAULT_CSS = """
+    DetailScreen { overflow: hidden hidden; }
+    """
+
+    def compose(self) -> ComposeResult:
+        yield DetailView(id="pane")
+        yield TextBar(id="dstatus", style=BOLD)
+
+    @property
+    def pane(self) -> DetailView:
+        return self.query_one("#pane", DetailView)
+
+    def on_resize(self) -> None:
+        self.redraw()
+
+    def redraw(self) -> None:
+        state = self.app.detail  # type: ignore[attr-defined]
+        pane = self.pane
+        if state is not None:
+            state.scroll(0, height=pane.size.height, width=pane.size.width)  # keep it in range
+        self.query_one("#dstatus", TextBar).set_text(self.app.detail_status_text())  # type: ignore[attr-defined]
+        pane.refresh()
+
+    def action_close(self) -> None:
+        self.app.close_detail()  # type: ignore[attr-defined]
+
+    def action_section(self, number: int) -> None:
+        self.app.toggle_section(number)  # type: ignore[attr-defined]
+
+    def action_scroll(self, delta: int) -> None:
+        state = self.app.detail  # type: ignore[attr-defined]
+        if state is not None:
+            pane = self.pane
+            state.scroll(delta, height=pane.size.height, width=pane.size.width)
+            self.redraw()
+
+    def action_page(self, direction: int) -> None:
+        self.action_scroll(direction * max(1, self.pane.size.height - 1))
+
+    def action_reread(self) -> None:
+        self.app.reread()  # type: ignore[attr-defined]
+
+    def action_refresh(self) -> None:
+        self.app.start_refresh()  # type: ignore[attr-defined]
 
 
 class FilterScreen(ModalScreen[str | None]):

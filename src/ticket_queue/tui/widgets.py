@@ -139,3 +139,23 @@ class TicketTable(Widget, can_focus=False):
     def refresh_table(self) -> None:
         self.state.fit_view(self.data_height)
         self.refresh()
+
+
+class DetailView(Widget, can_focus=False):
+    """The laid-out lines of the app's ``DetailState`` from its scroll position (needs Textual)."""
+
+    DEFAULT_CSS = """
+    DetailView { height: 1fr; width: 1fr; }
+    """
+
+    def render_line(self, y: int) -> Strip:
+        state = self.app.detail  # type: ignore[attr-defined]
+        width = self.size.width
+        if state is None:
+            return line_strip("", width)
+        lines = state.lines(width)
+        i = state.top + y
+        if not 0 <= i < len(lines):
+            return line_strip("", width)
+        text, header = lines[i]
+        return line_strip(text, width, HEADER if header else PLAIN)

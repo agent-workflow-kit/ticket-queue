@@ -56,10 +56,15 @@ def board_freshness(snapshot: Snapshot, current: str | None) -> str:
 
 
 def status_line(
-    snapshot: Snapshot | None, state: ListState, current: str | None, message: str
+    snapshot: Snapshot | None,
+    state: ListState,
+    current: str | None,
+    message: str,
+    *,
+    refreshing: bool = False,
 ) -> str:
     if message:
-        return message
+        return f"{message}  [refreshing]" if refreshing else message
     if snapshot is None:
         return "loading..."
     unknown = f", {snapshot.unknown} unknown" if snapshot.unknown else ""
@@ -71,5 +76,7 @@ def status_line(
     row = state.current
     if row is not None and row.reasons:
         parts.append("excluded: " + ", ".join(row.reasons))
+    if refreshing:
+        parts.append("[refreshing]")
     parts.append("? help")
     return "  ".join(parts)

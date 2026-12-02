@@ -10,8 +10,15 @@ previous snapshot stays; the UI never dies of a failed read.
 The timer of the automatic refresh and the workers stop on every way out (Textual stops them when
 the app exits, and ``on_unmount`` stops the timer first).
 
-TODO(#40): the detail pane, ``r`` / ``R`` and the ``[refreshing]`` marker; the interval timer here
-re-reads the store only (it never runs a refresh).
+The detail pane (``enter``) is a ``DetailState`` the app owns: the stored row shows at once, the
+data comes from a worker (``detail.load``, one read transaction, the same builders as ``show`` and
+``why``) and a generation number drops an answer a newer request has replaced; comments are read by
+another worker only while their section is open and cached by ``(site, key, updated)``. ``r``
+re-reads one ticket live and ``R`` (and the interval timer, after it reads the store) runs the real
+refresh in a worker; each worker binds the app's cancel event to the gateway, so a quit stops it
+between two ticketctl calls and the refresh lease is released by its own ``finally``. Answers of
+the new workers reach the UI thread through ``call_soon_threadsafe`` (never a blocking call), so a
+worker that finishes after the loop stopped cannot hang the exit.
 TODO(#41): the actions, ``o`` and ``S`` and the result file (``--result-file`` is accepted by the
 command and not used here).
 """
@@ -21,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import threading
 from collections.abc import Callable
 from pathlib import Path
 
@@ -28,11 +36,12 @@ from textual.app import App
 from textual.binding import Binding
 from textual.timer import Timer
 
-from .. import cli, render
+from .. import cli, gateway, render
 from ..cli import Context
 from ..exitcodes import TqError
-from . import bindings, dropin, history, snapshot, view
-from .screens import FilterScreen, HelpScreen, ListScreen, PanelResult, QueryPanel
+from . import bindings, detail, dropin, history, refreshrun, snapshot, view
+from .detailstate import DetailState
+from .screens import DetailScreen, FilterScreen, HelpScreen, ListScreen, PanelResult, QueryPanel
 from .snapshot import Request, Snapshot
 from .state import ListState
 
@@ -71,6 +80,21 @@ class BrowseApp(App[int]):
         self._focus_tried_all = False
         self._generation = 0
         self._timer: Timer | None = None
+        self.detail: DetailState | None = None  # the open detail pane
+        self.comment_cache = detail.CommentCache()
+        self._detail_gen = 0
+        self._comment_gen = 0
+        self._comment_epoch = 0  # a refresh bumps it: older comment answers are not cached
+        self._refreshing = False
+        self._rereading = False
+        self._notice = ""  # the last refresh or re-read message (shown until a key clears it)
+        self._notice_from_refresh = False
+        self._pop_detail_when_free = False
+        self._cancel = threading.Event()  # set on every way out: stops the workers' ticketctl calls
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self.refreshes = 0  # finished refreshes, re-reads and detail answers (tests wait for them)
+        self.rereads = 0
+        self.detail_loads = 0
         self.loads = 0  # answers applied (tests wait for it)
         self.crash: Exception | None = None  # an unhandled error: ``run`` raises it after the exit
         if default:
@@ -100,10 +124,16 @@ class BrowseApp(App[int]):
             self.crash = error
         self.exit(return_code=1)
 
+    def exit(self, result: int | None = None, return_code: int = 0, message: object = None) -> None:
+        """Every way out stops the workers' ticketctl calls first (``on_unmount`` is too late)."""
+        self._cancel.set()
+        super().exit(result, return_code, message)  # type: ignore[arg-type]
+
     # -- life ---------------------------------------------------------------------------------
 
     def on_mount(self) -> None:
         loop = asyncio.get_running_loop()
+        self._loop = loop
 
         def wake() -> None:  # runs in the signal handler: only hand the exit to the loop
             with contextlib.suppress(RuntimeError):  # the loop is already closed
@@ -115,9 +145,10 @@ class BrowseApp(App[int]):
         self.history = history.load()
         self.reload()
         if self.interval is not None:
-            self._timer = self.set_interval(self.interval, self.reload)
+            self._timer = self.set_interval(self.interval, self.tick)
 
     def on_unmount(self) -> None:
+        self._cancel.set()
         cli.notify_on_signal(None)
         if self._timer is not None:
             self._timer.stop()
@@ -189,7 +220,7 @@ class BrowseApp(App[int]):
         else:
             self.request = request
             self.snapshot = snap
-            self.message = self._startup_warning
+            self.message = self._notice or self._startup_warning
             self.state.replace(snap)
             self._apply_focus(snap)
         self.redraw()
@@ -209,12 +240,18 @@ class BrowseApp(App[int]):
 
     def clear_message(self) -> None:
         """Drop the last message; the startup warning stays until the user applies a query."""
+        self._notice = ""
         self.message = self._startup_warning
 
+    def _set_notice(self, text: str, *, refresh: bool = False) -> None:
+        self._notice = _safe(text)
+        self._notice_from_refresh = refresh
+        self.message = self._notice or self._startup_warning
+
     def redraw(self) -> None:
-        main = self.main
-        if main is not None:
-            main.redraw()
+        for screen in self.screen_stack:
+            if isinstance(screen, ListScreen | DetailScreen):
+                screen.redraw()
 
     # -- text of the bars ---------------------------------------------------------------------
 
@@ -225,7 +262,9 @@ class BrowseApp(App[int]):
         return view.query_line(self.request, self.state)
 
     def status_text(self) -> str:
-        return view.status_line(self.snapshot, self.state, self.request.board, self.message)
+        return view.status_line(
+            self.snapshot, self.state, self.request.board, self.message, refreshing=self._refreshing
+        )
 
     def empty_text(self) -> str:
         return "loading..." if self.snapshot is None else view.empty_text(self.snapshot)
@@ -264,10 +303,278 @@ class BrowseApp(App[int]):
 
     def action_help(self) -> None:
         if not isinstance(self.screen, HelpScreen):
-            self.push_screen(HelpScreen())
+            self.push_screen(HelpScreen(), lambda _: self._after_modal())
+
+    def _after_modal(self) -> None:
+        if self._pop_detail_when_free and isinstance(self.screen, DetailScreen):
+            self._pop_detail_when_free = False
+            self.pop_screen()
 
     async def action_quit(self) -> None:
         self.exit(0)
+
+    # -- workers' answers ---------------------------------------------------------------------
+
+    def _deliver(self, callback: Callable[..., None], *args: object) -> None:
+        """Hand a worker's answer to the UI thread without blocking (the loop may be gone)."""
+        loop = self._loop
+        if loop is None:
+            return
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(self._guarded, callback, *args)
+
+    def _run_thread(self, work: Callable[[], None], group: str, *, exclusive: bool) -> None:
+        def bound() -> None:
+            gateway.bind_cancel(self._cancel)
+            try:
+                work()
+            except gateway.Cancelled:
+                pass  # a quit: nothing to show, the lease was released on the way out
+            finally:
+                gateway.bind_cancel(None)
+
+        self.run_worker(
+            bound, thread=True, exclusive=exclusive, group=group, name=group, exit_on_error=False
+        )
+
+    # -- refresh (R, the timer) ---------------------------------------------------------------
+
+    def tick(self) -> None:
+        """The interval timer: read the store first, then refresh (the same lease as cron)."""
+        self.reload()
+        self.start_refresh(automatic=True)
+
+    def start_refresh(self, *, automatic: bool = False) -> None:
+        if self._refreshing:
+            if not automatic:
+                self._set_notice("a refresh is already running", refresh=True)
+                self.redraw()
+            return
+        if not self.boards:
+            if not automatic:
+                self._set_notice("no board to refresh", refresh=True)
+                self.redraw()
+            return
+        self._refreshing = True
+        self.state.set_refreshing(True)
+        boards = list(self.boards)
+
+        def work() -> None:
+            result = refreshrun.run(self.ctx, boards, self._cancel)
+            self._deliver(self._refreshed, result, automatic)
+
+        self._run_thread(work, "refresh", exclusive=False)
+        self.redraw()
+
+    def _refreshed(self, result: refreshrun.RefreshResult, automatic: bool) -> None:
+        self._refreshing = False
+        self.state.set_refreshing(False)
+        self.refreshes += 1
+        if result.cancelled:
+            return
+        self._comment_epoch += 1
+        self.comment_cache.clear()  # a refresh clears the comments cache
+        if result.failed or not automatic:
+            self._set_notice(result.message, refresh=True)
+        elif self._notice_from_refresh:
+            self._set_notice("")  # an automatic success ends the note of an earlier failure
+        self.reload()
+        if self.detail is not None:
+            self.load_detail()  # closes the pane when the ticket became hidden
+        self.redraw()
+
+    # -- re-read of one ticket (r) ------------------------------------------------------------
+
+    def reread(self) -> None:
+        d = self.detail
+        if d is not None:
+            site, _, key = d.ref.partition(":")
+        else:
+            row = self.state.current
+            if row is None:
+                return
+            site, key = row.site, row.key
+        ref = f"{site}:{key}"
+        if self._rereading:
+            self._set_notice("a re-read is already running")
+            self.redraw()
+            return
+        self._rereading = True
+        self._set_notice(f"re-reading {ref}...")
+
+        def work() -> None:
+            stored: tuple[str, str] | None = None
+            error = ""
+            try:
+                stored = detail.reread(self.ctx, site, key)
+            except TqError as exc:
+                error = _safe(exc.message)
+            except gateway.Cancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001 - a failed re-read never ends the UI
+                error = f"internal error ({type(exc).__name__})"
+            self._deliver(self._reread_done, ref, stored, error)
+
+        self._run_thread(work, "reread", exclusive=False)
+        self.redraw()
+
+    def _reread_done(self, ref: str, stored: tuple[str, str] | None, error: str) -> None:
+        self._rereading = False
+        self.rereads += 1
+        if error:
+            self._set_notice(f"re-read of {ref} failed: {error}")
+        else:
+            self._set_notice(f"{ref} re-read")
+        site, _, key = ref.partition(":")
+        self.comment_cache.drop_ticket(site, key)
+        d = self.detail
+        if d is not None and stored is not None and d.ref == ref:
+            d.ref = f"{stored[0]}:{stored[1]}"  # a moved key: the pane follows it
+        self.reload()
+        if d is not None:
+            self.load_detail()
+        self.redraw()
+
+    # -- the detail pane (enter) --------------------------------------------------------------
+
+    def open_detail(self) -> None:
+        row = self.state.current
+        if row is None or self.detail is not None:
+            return
+        collapsed: set[str] = set(self.ctx.cfg.browse.detail_collapsed)
+        self.detail = DetailState(row.ref, row, collapsed)
+        self.push_screen(DetailScreen())
+        self.load_detail()
+
+    def close_detail(self, notice: str = "") -> None:
+        self.detail = None
+        self._detail_gen += 1  # answers in flight are dropped
+        self._comment_gen += 1
+        if notice:
+            self._set_notice(notice)
+        if isinstance(self.screen, DetailScreen):
+            self.pop_screen()
+        elif any(isinstance(s, DetailScreen) for s in self.screen_stack):
+            self._pop_detail_when_free = True  # the help is on top: pop when it closes
+        self.redraw()
+
+    def load_detail(self) -> None:
+        d = self.detail
+        if d is None:
+            return
+        self._detail_gen += 1
+        generation = self._detail_gen
+        ref = d.ref
+
+        def work() -> None:
+            data: detail.Detail | None = None
+            error = ""
+            try:
+                data = detail.load(self.ctx, ref)
+            except TqError as exc:
+                error = _safe(exc.message)
+            except Exception as exc:  # noqa: BLE001 - a failed read never ends the UI
+                error = f"internal error ({type(exc).__name__})"
+            self._deliver(self._detail_loaded, generation, ref, data, error)
+
+        self.run_worker(
+            work, thread=True, exclusive=True, group="detail", name="detail", exit_on_error=False
+        )
+
+    def _detail_loaded(
+        self, generation: int, ref: str, data: detail.Detail | None, error: str
+    ) -> None:
+        d = self.detail
+        if generation != self._detail_gen or d is None or d.ref != ref:
+            return  # a newer request is on its way, or the pane closed
+        self.detail_loads += 1
+        if error:
+            d.set_error(error)
+        elif data is None:
+            self.close_detail(f"{ref} is no longer listed")
+            return
+        else:
+            if d.data is not None and d.data.updated != data.updated:
+                d.set_comments()  # the shown comments belong to an older version
+            d.set_data(data)
+            self.ensure_comments()
+        self.redraw()
+
+    def toggle_section(self, number: int) -> None:
+        d = self.detail
+        if d is None:
+            return
+        name = d.toggle(number)
+        if name == "comments":
+            self.ensure_comments()
+        self.redraw()
+
+    def ensure_comments(self) -> None:
+        """Read the comments of the open pane, only while their section is open."""
+        d = self.detail
+        if d is None or d.data is None or not d.comments_open:
+            return
+        site, key = d.data.site, d.data.key
+        ckey = (site, key, d.data.updated)
+        cached = self.comment_cache.get(ckey)
+        if cached is not None:
+            d.comments_key = ckey
+            d.set_comments(cached)
+            return
+        if d.comments_loading and d.comments_key == ckey:
+            return
+        keep = d.comments if d.comments_key == ckey else None
+        d.comments_key = ckey
+        d.set_comments(keep, loading=True)
+        self._comment_gen += 1
+        generation, epoch = self._comment_gen, self._comment_epoch
+
+        def work() -> None:
+            got: detail.Comments | None = None
+            error = ""
+            try:
+                got = detail.load_comments(self.ctx.cfg, site, key)
+            except TqError as exc:
+                error = _safe(f"comments unavailable: {exc.message}")
+            except gateway.Cancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001 - a failed read never ends the UI
+                error = f"comments unavailable: internal error ({type(exc).__name__})"
+            self._deliver(self._comments_loaded, generation, epoch, ckey, got, error)
+
+        self._run_thread(work, "comments", exclusive=True)
+
+    def _comments_loaded(
+        self,
+        generation: int,
+        epoch: int,
+        ckey: tuple[str, str, str],
+        got: detail.Comments | None,
+        error: str,
+    ) -> None:
+        if generation != self._comment_gen:
+            return
+        d = self.detail
+        if epoch != self._comment_epoch:  # a refresh cleared the cache while this read ran
+            if d is not None:
+                d.comments_key = None
+                d.set_comments()
+                self.ensure_comments()
+            return
+        if got is not None:
+            self.comment_cache.put(ckey, got)
+        if d is None or d.comments_key != ckey:
+            return
+        d.set_comments(got, error=error)
+        self.redraw()
+
+    def detail_status_text(self) -> str:
+        d = self.detail
+        if self.message:
+            text = self.message
+        else:
+            text = f"{d.ref if d else ''}  esc back  1-6 sections  r re-read  ? help"
+        return f"{text}  [refreshing]" if self._refreshing else text
 
     # -- the panel's helpers (the panel calls these; the work runs off the UI thread) ---------
 

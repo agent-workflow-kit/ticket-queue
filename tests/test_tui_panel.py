@@ -351,13 +351,13 @@ def test_every_binding_has_a_help_row_and_the_help_prints_them(tmp_path: Path) -
         await wait_until(app, pilot, lambda: isinstance(app.screen, HelpScreen), "the help")
         shown = [
             "".join(s.text for s in app.screen.query_one("#help").render_line(y))  # type: ignore[attr-defined]
-            for y in range(40)
+            for y in range(80)
         ]
         await pilot.press("escape")
         await wait_until(app, pilot, lambda: not isinstance(app.screen, HelpScreen), "closed")
         return shown
 
-    shown = "\n".join(drive(make_ctx(tmp_path), scenario, size=(100, 60)))
+    shown = "\n".join(drive(make_ctx(tmp_path), scenario, size=(100, 90)))
     for b in bindings.BINDINGS:
         assert b.shown in shown and b.help in shown
 
@@ -369,9 +369,10 @@ def declared(cls: Any) -> set[tuple[str, str]]:
 def test_the_screens_declare_exactly_the_keys_of_the_table() -> None:
     expected = {
         ctx: {(k, a) for k, a in bindings.keys_for(ctx)}
-        for ctx in (bindings.LIST, bindings.PANEL, bindings.ANY, bindings.HELP)
+        for ctx in (bindings.LIST, bindings.DETAIL, bindings.PANEL, bindings.ANY, bindings.HELP)
     }
     assert declared(screens.ListScreen) == expected[bindings.LIST]
+    assert declared(screens.DetailScreen) == expected[bindings.DETAIL]
     assert declared(screens.QueryPanel) == expected[bindings.PANEL]
     assert declared(screens.HelpScreen) == expected[bindings.HELP]
     assert declared(BrowseApp) == expected[bindings.ANY]
@@ -380,6 +381,7 @@ def test_the_screens_declare_exactly_the_keys_of_the_table() -> None:
 def test_every_action_of_the_table_exists_on_its_screen() -> None:
     owners = {
         bindings.LIST: screens.ListScreen,
+        bindings.DETAIL: screens.DetailScreen,
         bindings.PANEL: screens.QueryPanel,
         bindings.ANY: BrowseApp,
         bindings.HELP: screens.HelpScreen,
