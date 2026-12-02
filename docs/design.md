@@ -186,7 +186,7 @@ Every ticketctl and claude-session failure is mapped once, in `gateway.py` and t
 |---|---|
 | `pyyaml` | YAML config (the stdlib cannot read it; design guide §3) |
 | `pydantic` | config validation (design guide §3) |
-| `textual` (extra `tui`) | the browse interface (design guide §3) |
+| `textual` (extra `tui`; also in the `dev` group, floor 8.2, so the pilot suite and pyright run where `uv sync` installs no extras) | the browse interface (design guide §3) |
 | `jsonschema` (dev only) | validating every `--json` output against its schema in tests |
 
 Everything else is the standard library: `argparse`, `sqlite3`, `subprocess` (inside the gateway), `json`, `hashlib`. The query engine is hand-written (a small bounded recursive-descent parser) so that no query text reaches an evaluator that could run code.

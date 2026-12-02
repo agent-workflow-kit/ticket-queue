@@ -1,0 +1,82 @@
+"""The cell cutter of the list (issue #39): hostile text, widths, code-point and mark limits."""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from ticket_queue import render
+from ticket_queue.tui import cells
+
+HOSTILE = [
+    "\x1b[2J\x1b]0;owned\x07title",
+    "evil‮txt.exe",  # a right-to-left override
+    "a‍b⁦c⁩",  # zero-width joiner, isolates
+    "nul\x00byte\x7f\x9b",
+    "line\nbreak\r\ttab",
+    "﻿bom \ud800 lone",
+    "z" + "́" * 40,  # zalgo
+    "中文" * 30,  # wide
+    "\U0001f469‍\U0001f4bb" * 10,
+]
+
+
+@pytest.mark.parametrize("text", HOSTILE)
+@pytest.mark.parametrize("width", [1, 2, 4, 10, 30, 200])
+def test_a_cell_never_carries_a_control_or_format_character_and_fits(text: str, width: int) -> None:
+    out = cells.fit(text, width)
+    assert render.display_width(out) <= width
+    assert out == render.sanitize_line(out)  # nothing left to mark
+    assert len(out) <= width * cells.CODE_POINTS_PER_CELL
+
+
+def test_short_safe_text_is_unchanged() -> None:
+    assert cells.fit("Fix the login", 20) == "Fix the login"
+
+
+def test_an_overlong_cell_ends_with_an_ellipsis_in_exactly_the_width() -> None:
+    out = cells.fit("abcdefghij", 6)
+    assert out == "abcde…" and render.display_width(out) == 6
+
+
+def test_the_key_is_cut_from_the_left() -> None:
+    assert cells.fit("PROJECT-1234", 7, from_left=True) == "…T-1234"
+
+
+def test_a_wide_character_is_never_split() -> None:
+    out = cells.fit("中" * 5, 4)
+    assert out == "中…" and render.display_width(out) == 3
+
+
+def test_a_run_of_combining_marks_over_three_is_one_marker() -> None:
+    out = cells.fit("e" + "́" * 4 + "x", 20)
+    assert out == "e<marks>x"
+    assert cells.fit("e" + "́" * 3 + "x", 20) == "e" + "́" * 3 + "x"
+
+
+def test_a_marker_is_never_cut_in_half() -> None:
+    out = cells.fit(
+        "ab\x1bcd", 6
+    )  # "ab<U+001B>cd" is 12 cells: the marker moves whole or not at all
+    assert "<U+" not in out or "<U+001B>" in out
+
+
+def test_zero_or_negative_width_is_empty() -> None:
+    assert cells.fit("abc", 0) == "" and cells.fit("abc", -3) == ""
+
+
+def test_width_one_is_an_ellipsis_for_longer_text_and_the_text_when_it_fits() -> None:
+    assert cells.fit("abc", 1) == "…" and cells.fit("a", 1) == "a"
+
+
+def test_a_megabyte_title_costs_the_same_as_a_short_one() -> None:
+    start = time.monotonic()
+    out = cells.fit("x\x1b" * 500_000, 20)
+    assert time.monotonic() - start < 1.0
+    assert render.display_width(out) <= 20
+
+
+def test_pad_reaches_the_width_in_cells() -> None:
+    assert cells.pad("中", 4) == "中  "
+    assert cells.pad("ab", 5, right=True) == "   ab"

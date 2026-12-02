@@ -17,7 +17,7 @@ from . import inputfile, render
 from .cli import Context
 from .exitcodes import TqError
 from .ordering import Ranked, sort_ranked
-from .query import OrderKey, Query, matches, order_by_allowed, parse
+from .query import OrderKey, Query, evaluate, order_by_allowed, parse
 from .query import join as join_queries
 from .query.lexer import tokenize
 from .readview import View
@@ -118,12 +118,13 @@ def accessor(view: View, r: Ranked) -> StoredTicketFields:
     )
 
 
-def apply(view: View, items: Iterable[Ranked], compiled: Compiled) -> list[Ranked]:
-    """The items the query keeps, in the order it asks for."""
+def partition(view: View, items: Iterable[Ranked], compiled: Compiled) -> tuple[list[Ranked], int]:
+    """The items the query is true for (in the given order) and how many it leaves unknown."""
     kept: list[Ranked] = []
+    unknown = 0
     for r in items:
         try:
-            keep = matches(compiled.query, accessor(view, r))
+            verdict = evaluate(compiled.query, accessor(view, r))
         except TqError as exc:
             if exc.reason != "too_expensive":
                 raise
@@ -131,6 +132,14 @@ def apply(view: View, items: Iterable[Ranked], compiled: Compiled) -> list[Ranke
             raise TqError(
                 exc.code, f"{exc.message} (ticket {key})", reason=exc.reason, details=exc.details
             ) from None
-        if keep:
+        if verdict is True:
             kept.append(r)
+        elif verdict is None:
+            unknown += 1
+    return kept, unknown
+
+
+def apply(view: View, items: Iterable[Ranked], compiled: Compiled) -> list[Ranked]:
+    """The items the query keeps, in the order it asks for."""
+    kept, _ = partition(view, items, compiled)
     return sort_ranked(kept, compiled.query, fields=lambda r: accessor(view, r))

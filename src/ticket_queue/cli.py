@@ -287,7 +287,7 @@ def _args_export(p: argparse.ArgumentParser) -> None:
 def _args_browse(p: argparse.ArgumentParser) -> None:
     p.add_argument("--focus", metavar="KEY", type=_TICKET, help="focus a ticket")
     _add_board(p)
-    # TODO(#39): the bounds of browse.refresh_interval are checked together with the config.
+    # The grammar is checked here; ``tui.options`` owns the bounds (0, or 5s to 1d).
     p.add_argument("--interval", metavar="D", type=_BROWSE_INTERVAL, help="refresh interval")
     p.add_argument("--result-file", metavar="PATH", help="write the result here")
 
@@ -400,6 +400,7 @@ HANDLERS["release"] = _lazy("cmd_release", "release")
 HANDLERS["claims"] = _lazy("cmd_claims", "claims")
 HANDLERS["prune"] = _lazy("cmd_prune", "prune")
 HANDLERS["rerank"] = _lazy("cmd_rerank", "rerank")
+HANDLERS["browse"] = _lazy("cmd_browse", "browse")
 for _name in ("pin", "unpin", "move", "skip", "unskip"):
     HANDLERS[_name] = _lazy("manual", _name)
 

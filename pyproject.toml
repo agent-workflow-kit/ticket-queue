@@ -11,7 +11,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-tui = ["textual>=0.80"]
+tui = ["textual>=8.2"]
 
 [project.scripts]
 ticket-queue = "ticket_queue.cli:main"
@@ -30,6 +30,9 @@ packages = ["src/ticket_queue"]
 [dependency-groups]
 dev = [
     "pytest>=8",
+    # The TUI pilot tests and pyright over src/ticket_queue/tui need the extra in CI, where
+    # ``uv sync`` installs no extras.
+    "textual>=8.2",
     "ruff>=0.6",
     "pyright>=1.1.380",
     "pymarkdownlnt>=0.9.41",
