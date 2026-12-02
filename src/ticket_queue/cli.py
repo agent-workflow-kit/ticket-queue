@@ -557,6 +557,11 @@ def hold_signals() -> None:
     _held["on"] = True
 
 
+def signal_pending() -> bool:
+    """True when a SIGINT or SIGTERM arrived while signals were held (the exit will be 130/143)."""
+    return _held["pending"] is not None
+
+
 def release_signals() -> None:
     """Turn the hold off after a claim transaction failed; a signal held meanwhile is raised now.
 

@@ -440,6 +440,62 @@ def spawn_detached(
     return proc.pid
 
 
+OPENER_ENV_NAMES = (
+    "PATH",
+    "HOME",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_CURRENT_DESKTOP",
+    "BROWSER",
+)
+
+
+def opener_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The opener's environment: the names of ``OPENER_ENV_NAMES`` that are set, no more."""
+    source = os.environ if environ is None else environ
+    return {name: source[name] for name in OPENER_ENV_NAMES if name in source}
+
+
+@dataclass(frozen=True)
+class Detached:
+    pid: int
+    reaper: threading.Thread  # waits for the child so it never stays a zombie (daemon thread)
+
+
+def spawn_null(argv: Sequence[str], *, env: Mapping[str, str], cwd: str | None = "/") -> Detached:
+    """Start ``argv`` (no shell, own session, all three streams on /dev/null) and let it go.
+
+    For the browser opener of the TUI: it must outlive a quit and never hold the terminal. A
+    daemon thread waits for the child, so no zombie is left; nothing is ever signalled. Raises like
+    ``spawn_detached`` for a program that cannot start.
+    """
+    args = _check_argv(argv)
+    child_env = _check_env(env)
+    try:
+        proc = subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=child_env,
+            cwd=cwd,
+            shell=False,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        if _resolves(args[0], child_env, cwd):
+            raise SpawnFailed(f"{args[0]}: {exc.strerror}", argv0=args[0]) from exc
+        raise ToolNotFound(f"{args[0]}: {exc.strerror}", argv0=args[0]) from exc
+    except OSError as exc:
+        raise SpawnFailed(f"{args[0]}: {exc.strerror}", argv0=args[0]) from exc
+    reaper = threading.Thread(target=proc.wait, name="opener-reaper", daemon=True)
+    reaper.start()
+    return Detached(proc.pid, reaper)
+
+
 def _communicate(
     proc: subprocess.Popen[bytes],
     payload: bytes | None,

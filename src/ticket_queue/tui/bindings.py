@@ -5,9 +5,8 @@ app builds its Textual bindings from it (``keys_for``) and the help screen print
 (``help_lines``), so a key cannot exist without a help row (a test also compares the app's
 bindings with this table).
 
-The bindings of docs/interface.md that other issues own are not here yet; each owner adds its rows
-to this table with its action:
-TODO(#41): ``p``, ``K``, ``J``, ``x``, ``c``, ``u``, ``U``, ``ctrl+r``, ``o`` and ``S``.
+The action keys (``p``, ``K``, ``J``, ``x``, ``c``, ``u``, ``U``, ``ctrl+r``, ``o``, ``S``) work in
+the list and in the detail pane (on the pane's ticket); the dialog of ``U`` has its own rows.
 """
 
 from __future__ import annotations
@@ -19,6 +18,7 @@ PANEL = "panel"
 ANY = "any"
 HELP = "help"
 DETAIL = "detail"
+CONFIRM = "confirm"
 
 
 @dataclass(frozen=True)
@@ -55,6 +55,18 @@ BINDINGS: tuple[Bind, ...] = (
     Bind(("r",), "r", LIST, "reread", "re-read the highlighted ticket live (never opens the pane)"),
     Bind(("R",), "R", LIST, "refresh", "incremental refresh (takes the lease cron takes)"),
     Bind(("escape",), "escape", LIST, "leave_header", "leave the header cursor"),
+    Bind(("p",), "p", LIST, "act('pin')", "pin or unpin the highlighted ticket"),
+    Bind(("K",), "K", LIST, "act('up')", "move up in the pin list (an unpinned ticket is pinned)"),
+    Bind(
+        ("J",), "J", LIST, "act('down')", "move down in the pin list (an unpinned ticket is pinned)"
+    ),
+    Bind(("x",), "x", LIST, "act('skip')", "skip (until unskip), or unskip a skipped ticket"),
+    Bind(("c",), "c", LIST, "act('claim')", "claim with holder browse:<me.name> (again: renew)"),
+    Bind(("u",), "u", LIST, "act('release')", "release this interface's own claim"),
+    Bind(("U",), "U", LIST, "act('force')", "force-release any claim (asks first)"),
+    Bind(("ctrl+r",), "ctrl+r", LIST, "act('rerank')", "re-rank every enabled board (slow)"),
+    Bind(("o",), "o", LIST, "act('open')", "open the ticket's browse URL (this interface stays)"),
+    Bind(("S",), "S", LIST, "act('select')", "select the ticket to start and quit"),
     Bind(
         ("a",), "a", LIST, "toggle_ineligible", "show or hide ineligible tickets with their reasons"
     ),
@@ -97,6 +109,26 @@ BINDINGS: tuple[Bind, ...] = (
     Bind(("end",), "end", DETAIL, "scroll(100000000)", "bottom"),
     Bind(("r",), "r", DETAIL, "reread", "re-read this ticket live"),
     Bind(("R",), "R", DETAIL, "refresh", "incremental refresh"),
+    Bind(("p",), "p", DETAIL, "act('pin')", "pin or unpin this ticket"),
+    Bind(
+        ("K",), "K", DETAIL, "act('up')", "move up in the pin list (an unpinned ticket is pinned)"
+    ),
+    Bind(
+        ("J",),
+        "J",
+        DETAIL,
+        "act('down')",
+        "move down in the pin list (an unpinned ticket is pinned)",
+    ),
+    Bind(("x",), "x", DETAIL, "act('skip')", "skip (until unskip), or unskip a skipped ticket"),
+    Bind(("c",), "c", DETAIL, "act('claim')", "claim with holder browse:<me.name> (again: renew)"),
+    Bind(("u",), "u", DETAIL, "act('release')", "release this interface's own claim"),
+    Bind(("U",), "U", DETAIL, "act('force')", "force-release any claim (asks first)"),
+    Bind(("ctrl+r",), "ctrl+r", DETAIL, "act('rerank')", "re-rank every enabled board (slow)"),
+    Bind(("o",), "o", DETAIL, "act('open')", "open the ticket's browse URL (this interface stays)"),
+    Bind(("S",), "S", DETAIL, "act('select')", "select the ticket to start and quit"),
+    Bind(("y",), "y", CONFIRM, "confirm", "force-release the claim shown"),
+    Bind(("n", "escape"), "n, escape", CONFIRM, "cancel", "keep the claim (the default)"),
     Bind(("escape", "q", "question_mark"), "escape, q, ?", HELP, "close", "close the help"),
     Bind(("up",), "up", HELP, "scroll(-1)", "scroll the help up"),
     Bind(("down",), "down", HELP, "scroll(1)", "scroll the help down"),
@@ -118,10 +150,11 @@ def help_lines() -> list[str]:
         PANEL: "Query panel",
         ANY: "Anywhere",
         HELP: "This help",
+        CONFIRM: "Force-release dialog",
     }
     width = max(len(b.shown) for b in BINDINGS)
     lines: list[str] = []
-    for context in (LIST, DETAIL, PANEL, ANY, HELP):
+    for context in (LIST, DETAIL, PANEL, ANY, HELP, CONFIRM):
         lines.append(titles[context])
         lines.extend(
             f"  {b.shown.ljust(width)}  {b.help}" for b in BINDINGS if b.context == context
