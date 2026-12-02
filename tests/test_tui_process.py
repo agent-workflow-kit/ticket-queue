@@ -30,7 +30,7 @@ from tests.readhelpers import seed_ok
 ENTER_ALT = b"\x1b[?1049h"
 LEAVE_ALT = b"\x1b[?1049l"
 SHOW_CURSOR = b"\x1b[?25h"
-DEADLINE_S = 30.0
+DEADLINE_S = 60.0  # generous: the full suite loads the machine
 
 
 class Session:
@@ -156,6 +156,11 @@ def test_a_signal_exits_130_or_143_and_restores_the_terminal(
     s = start(world, tmp_path)
     try:
         s.read_until(b"First on the pty")
+        # The list being drawn does not prove the app finished starting (a read worker may still
+        # be handing its answer over). A key answered by the event loop does: the loop handles
+        # its queue in order, so the help screen is drawn only after the start is done.
+        os.write(s.master, b"?")
+        s.read_until(b"preset: claimed")
         os.kill(s.proc.pid, sig)  # the pid this test started
         assert s.finish() == code
         s.assert_terminal_restored()

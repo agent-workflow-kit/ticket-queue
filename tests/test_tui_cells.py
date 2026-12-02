@@ -80,3 +80,26 @@ def test_a_megabyte_title_costs_the_same_as_a_short_one() -> None:
 def test_pad_reaches_the_width_in_cells() -> None:
     assert cells.pad("中", 4) == "中  "
     assert cells.pad("ab", 5, right=True) == "   ab"
+
+
+CELL_REPROS = [
+    "☰" * 20,  # U+2630: narrow for unicodedata, two cells for Rich
+    "한" + "ᅡ" * 20,  # Hangul vowel jamo after a syllable
+    "👍🏽" * 20,  # emoji with a skin-tone modifier
+    "देवि" * 20,  # a spacing combining mark (Mc)
+    "☰한ᅡ👍🏽ि" * 8,
+]
+
+
+@pytest.mark.parametrize("text", CELL_REPROS)
+@pytest.mark.parametrize("width", [80, 30, 10])
+def test_fit_and_pad_agree_with_the_cell_width_textual_uses(text: str, width: int) -> None:
+    from rich.cells import cell_len
+
+    out = cells.fit(text, width)
+    assert cell_len(out) <= width
+    assert cell_len(cells.pad(out, width)) == width
+    assert cell_len(cells.pad(out, width, right=True)) == width
+    cut = cells.fit(text, width, from_left=True)
+    assert cell_len(cut) <= width
+    assert cell_len(cells.pad(cut, width)) == width

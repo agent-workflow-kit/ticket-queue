@@ -17,13 +17,28 @@ class Unsafe(Exception):
     """A path that must not be used (a link, a foreign owner, open permissions)."""
 
 
+def _make_parents(path: Path) -> None:
+    """Create ``path`` and its missing ancestors, each with mode 0700 (``makedirs`` would give
+    the ancestors the default mode, 0775 under a group-writable umask)."""
+    missing: list[Path] = []
+    here = path
+    while not here.exists() and here != here.parent:
+        missing.append(here)
+        here = here.parent
+    for directory in reversed(missing):
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            pass
+
+
 def open_dir(path: Path, *, create: bool) -> int:
     """A descriptor of the directory ``path`` (mode 0700 when created here).
 
     The directory must be owned by the user and not writable by group or others.
     """
     if create:
-        os.makedirs(path.parent, exist_ok=True)
+        _make_parents(path.parent)
         try:
             os.mkdir(path, 0o700)
         except FileExistsError:
@@ -90,8 +105,16 @@ def replace_private(dir_fd: int, tmp: str, name: str, data: bytes) -> None:
 
 
 def remove(dir_fd: int, name: str) -> None:
-    """Remove ``name`` (a link is removed, never followed); absent is fine."""
+    """Remove ``name`` (a link is removed, never followed); absent is fine.
+
+    An empty directory at ``name`` is removed too; a full one raises ``OSError`` naming ``name``.
+    """
     try:
         os.unlink(name, dir_fd=dir_fd)
     except FileNotFoundError:
         pass
+    except (IsADirectoryError, PermissionError):  # Linux: EISDIR; macOS and others: EPERM
+        try:
+            os.rmdir(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass

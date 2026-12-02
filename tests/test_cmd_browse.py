@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -55,12 +57,63 @@ def test_the_missing_extra_wins_over_every_other_check(tmp_path: Path) -> None:
     assert proc.returncode == 12
 
 
-def test_a_missing_import_inside_the_app_is_tui_missing_too(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+_KEPT = ("ticket_queue.tui.options", "ticket_queue.tui.resultfile")  # imported by cmd_browse
+
+
+@pytest.fixture
+def fresh_tui_imports() -> Iterator[None]:
+    """Every TUI module is imported afresh in the test, then the original modules come back.
+
+    Earlier tests have imported the modules already; without this a refused ``rich`` or ``textual``
+    import would find ``cells`` cached and succeed, and a re-import would leave the package
+    attribute ``tui.app`` pointing at a module that ``sys.modules`` no longer holds.
+    """
+    pkg = sys.modules["ticket_queue.tui"]
+    saved = {
+        n: m for n, m in sys.modules.items() if n.startswith("ticket_queue.tui.") and n not in _KEPT
+    }
+    for name in saved:
+        del sys.modules[name]
+        vars(pkg).pop(name.rsplit(".", 1)[1], None)  # ``from . import cells`` would find it
+    try:
+        yield
+    finally:
+        for name in [n for n in sys.modules if n.startswith("ticket_queue.tui.")]:
+            if name not in _KEPT:
+                del sys.modules[name]
+        sys.modules.update(saved)
+        for name, module in saved.items():
+            setattr(pkg, name.rsplit(".", 1)[1], module)
+
+
+def test_a_missing_textual_import_inside_the_app_is_tui_missing_too(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fresh_tui_imports: None,
 ) -> None:
-    monkeypatch.setitem(sys.modules, "ticket_queue.tui.app", None)  # an import raises ImportError
+    monkeypatch.setitem(sys.modules, "textual.app", None)  # an import raises ImportError
     code, out, _ = run(capsys, config_file(tmp_path), "browse", "--json")
     assert code == 12 and json.loads(out)["error"]["code"] == "tui_missing"
+
+
+def test_a_missing_rich_import_is_tui_missing_too(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fresh_tui_imports: None,
+) -> None:
+    monkeypatch.setitem(sys.modules, "rich.cells", None)
+    code, out, _ = run(capsys, config_file(tmp_path), "browse", "--json")
+    assert code == 12 and json.loads(out)["error"]["code"] == "tui_missing"
+
+
+def test_another_import_error_is_an_internal_error_not_tui_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setitem(sys.modules, "ticket_queue.tui.app", None)  # ImportError of our own module
+    code, out, err = run(capsys, config_file(tmp_path), "browse", "--json")
+    assert code == 1 and "tui_missing" not in out + err
 
 
 @pytest.fixture
@@ -69,7 +122,7 @@ def terminal(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
     seen: list[dict[str, object]] = []
     monkeypatch.setattr(cmd_browse, "_require_terminal", lambda: None)
 
-    from ticket_queue.tui import app
+    app = importlib.import_module("ticket_queue.tui.app")  # the module cmd_browse will find
 
     def fake_run(ctx: object, **kwargs: object) -> None:
         seen.append(kwargs)
@@ -131,8 +184,7 @@ def test_an_unknown_or_excluded_board_exits_10(
 def test_without_a_terminal_it_exits_2_and_starts_nothing(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from ticket_queue.tui import app
-
+    app = importlib.import_module("ticket_queue.tui.app")
     monkeypatch.setattr(app, "run", lambda *a, **k: pytest.fail("the app must not start"))
     code, _, err = run(capsys, config_file(tmp_path), "browse")
     assert code == 2 and "needs a terminal" in err
@@ -149,3 +201,25 @@ def test_the_command_reads_the_store_without_creating_it(
 
 def test_browse_is_registered_by_name() -> None:
     assert cli.HANDLERS["browse"].__name__ == "handler"
+
+
+def test_the_result_file_is_checked_before_the_app_starts(
+    terminal: list[dict[str, object]], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / "result.json"
+    target.write_text('{"intent": "back", "selected": []}', encoding="utf-8")
+    code, _, _ = run(capsys, config_file(tmp_path), "browse", "--result-file", str(target))
+    assert code == 0 and not target.exists() and len(terminal) == 1
+
+
+def test_a_refused_result_file_exits_2_and_starts_nothing(
+    terminal: list[dict[str, object]], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / "result.json"
+    target.write_text("not json", encoding="utf-8")
+    code, out, _ = run(
+        capsys, config_file(tmp_path), "browse", "--json", "--result-file", str(target)
+    )
+    error = json.loads(out)["error"]
+    assert code == 2 and error["reason"] == "result_file_exists" and terminal == []
+    assert target.exists()

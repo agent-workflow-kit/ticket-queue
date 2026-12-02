@@ -57,10 +57,12 @@ class BrowseApp(App[int]):
         self.boards = snapshot.board_names(ctx)
         default = ctx.cfg.browse.query or ""
         self.default_query = default
-        self.request = Request(board=board, query=default)
+        self.request = Request(board=board, query=default)  # what the shown snapshot answers
+        self._wanted = self.request  # what the user asked for last (every key updates it at once)
         self.state = ListState()
         self.snapshot: Snapshot | None = None
         self.message = ""
+        self._startup_warning = ""  # shown whenever there is no other message (until Apply)
         self.interval = interval
         self.history: list[str] = []
         self._focus = focus
@@ -80,7 +82,9 @@ class BrowseApp(App[int]):
         except TqError as exc:
             self.default_query = ""
             self.request = dataclasses.replace(self.request, query="")
-            self.message = _safe(f"browse.query was not applied: {exc.message}")
+            self._wanted = self.request
+            self._startup_warning = _safe(f"browse.query was not applied: {exc.message}")
+            self.message = self._startup_warning
 
     def _handle_exception(self, error: Exception) -> None:
         """An unhandled error ends the UI without Textual's report.
@@ -119,10 +123,17 @@ class BrowseApp(App[int]):
     # -- reads --------------------------------------------------------------------------------
 
     def reload(self, request: Request | None = None) -> None:
-        """Read the store for ``request`` (default: the current one) in a worker thread."""
+        """Read the store for ``request`` (default: the wanted one) in a worker thread.
+
+        A request given here becomes the wanted one at once, so a later tick or key starts from
+        it and never from the older request the table still shows (``self.request`` follows the
+        shown snapshot, in ``_loaded`` only).
+        """
+        if request is not None:
+            self._wanted = request
         self._generation += 1
         generation = self._generation
-        wanted = request or self.request
+        wanted = self._wanted
         self.run_worker(
             lambda: self._read(wanted, generation),
             thread=True,
@@ -143,9 +154,21 @@ class BrowseApp(App[int]):
         except Exception as exc:  # noqa: BLE001 - a failed read never ends the UI
             error = f"internal error ({type(exc).__name__})"
         try:
-            self.call_from_thread(self._loaded, generation, request, snap, error)
+            self.call_from_thread(self._guarded, self._loaded, generation, request, snap, error)
         except RuntimeError:
             pass  # the app is gone
+
+    def _guarded(self, callback: Callable[..., None], *args: object) -> None:
+        """Run a worker's answer on the UI thread; an error in it is an internal error.
+
+        A worker thread does not report the error of a callback it ran through
+        ``call_from_thread`` (the app would stay on "loading..."), so it goes to the same handler
+        as any other unhandled error.
+        """
+        try:
+            callback(*args)
+        except Exception as exc:  # noqa: BLE001 - routed to the one place that ends the UI
+            self._handle_exception(exc)
 
     def _loaded(self, generation: int, request: Request, snap: Snapshot | None, error: str) -> None:
         if generation != self._generation:
@@ -156,7 +179,7 @@ class BrowseApp(App[int]):
         else:
             self.request = request
             self.snapshot = snap
-            self.message = ""
+            self.message = self._startup_warning
             self.state.replace(snap)
             self._apply_focus(snap)
         self.redraw()
@@ -167,12 +190,16 @@ class BrowseApp(App[int]):
         site, _, key = self._focus.rpartition(":")
         if self.state.focus_ticket(site or None, key):
             self._focus = None
-        elif not self.request.show_all and not self._focus_tried_all:
+        elif not self._wanted.show_all and not self._focus_tried_all:
             self._focus_tried_all = True
-            self.reload(dataclasses.replace(self.request, show_all=True))
+            self.reload(dataclasses.replace(self._wanted, show_all=True))
         else:
             self.message = _safe(f"{self._focus} is not in the list")
             self._focus = None
+
+    def clear_message(self) -> None:
+        """Drop the last message; the startup warning stays until the user applies a query."""
+        self.message = self._startup_warning
 
     def redraw(self) -> None:
         main = self.main
@@ -197,31 +224,32 @@ class BrowseApp(App[int]):
 
     def switch_board(self, step: int) -> None:
         tabs: list[str | None] = [None, *self.boards]
-        here = tabs.index(self.request.board) if self.request.board in tabs else 0
+        here = tabs.index(self._wanted.board) if self._wanted.board in tabs else 0
         board = tabs[(here + step) % len(tabs)]
-        self.reload(dataclasses.replace(self.request, board=board))
+        self.reload(dataclasses.replace(self._wanted, board=board))
 
     def toggle_all(self) -> None:
-        self.reload(dataclasses.replace(self.request, show_all=not self.request.show_all))
+        self.reload(dataclasses.replace(self._wanted, show_all=not self._wanted.show_all))
 
     def open_filter(self) -> None:
         def done(text: str | None) -> None:
             if text is not None:
-                self.reload(dataclasses.replace(self.request, quick=text.strip()))
+                self.reload(dataclasses.replace(self._wanted, quick=text.strip()))
 
-        self.push_screen(FilterScreen(self.request.quick), done)
+        self.push_screen(FilterScreen(self._wanted.quick), done)
 
     def open_panel(self) -> None:
         def done(result: PanelResult | None) -> None:
             if result is None:
                 return
             self.state.clear_sort()
+            self._startup_warning = ""  # the user chose a query
             remembered = history.remember(result.query, known=self.history)
             if remembered is not None:
                 self.history = remembered
-            self.reload(dataclasses.replace(self.request, query=result.query))
+            self.reload(dataclasses.replace(self._wanted, query=result.query))
 
-        panel = QueryPanel(self.request.query, self.default_query, self.snapshot, self.history)
+        panel = QueryPanel(self._wanted.query, self.default_query, self.snapshot, self.history)
         self.push_screen(panel, done)
 
     def action_help(self) -> None:
@@ -251,7 +279,7 @@ class BrowseApp(App[int]):
             except Exception as exc:  # noqa: BLE001
                 error = f"internal error ({type(exc).__name__})"
             try:
-                self.call_from_thread(show, text, matched, unknown, universe, error)
+                self.call_from_thread(self._guarded, show, text, matched, unknown, universe, error)
             except RuntimeError:
                 pass
 

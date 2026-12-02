@@ -19,7 +19,7 @@ import sys
 from . import readview
 from .cli import Context, Outcome
 from .exitcodes import TqError
-from .tui import options
+from .tui import options, resultfile
 
 INSTALL = (
     'uv tool install "ticket-queue[tui] @ git+https://github.com/agent-workflow-kit/ticket-queue"'
@@ -34,6 +34,14 @@ def _tui_missing(cause: ImportError) -> TqError:
     )
 
 
+def _is_tui_module(name: str | None) -> bool:
+    """True when a failed import names the extra's own packages (Textual and Rich)."""
+    if not name:
+        return False
+    top = name.split(".")[0]
+    return top in ("textual", "rich")
+
+
 def _require_terminal() -> None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise TqError("invalid_argument", "browse needs a terminal on stdin and stdout")
@@ -44,11 +52,15 @@ def browse(ctx: Context) -> Outcome:
     try:
         app = importlib.import_module(f"{__package__}.tui.app")
     except ImportError as exc:
+        if not _is_tui_module(exc.name):
+            raise  # an import that is broken inside this package is an internal error
         raise _tui_missing(exc) from None
     names = readview.select_boards(ctx)  # an unknown or excluded --board exits 10
     interval = options.refresh_interval(args.interval, ctx.cfg.browse.refresh_interval)
     _require_terminal()
-    # TODO(#41): --result-file validation (``result_file_exists``) and the result written on exit.
+    if args.result_file is not None:
+        resultfile.prepare(args.result_file)
+    # TODO(#41): write the result file on exit (temp file and rename; validation at start is here).
     app.run(
         ctx, board=args.board if args.board in names else None, focus=args.focus, interval=interval
     )

@@ -3,16 +3,19 @@
 Every string the list prints from a ticket goes through ``fit`` (docs/interface.md, TUI, List):
 ``render.sanitize_line`` marks control, format (bidirectional, zero-width), surrogate, private-use
 and separator characters; a run of more than ``MAX_MARKS`` combining marks becomes one
-``<marks>`` marker (zalgo text); the result is cut to ``width`` terminal cells (wide characters
-count two) and to at most ``CODE_POINTS_PER_CELL`` code points per cell, with an ellipsis. Markers
-are never cut in half. The input is cut to a bounded length before any scan, so a hostile
-megabyte-long title costs the same as a short one.
+``<marks>`` marker (zalgo text); the result is cut to ``width`` terminal cells, counted by
+``rich.cells.cell_len`` (what Textual pads with; wide characters count two) and to at most
+``CODE_POINTS_PER_CELL`` code points per cell, with an ellipsis. Markers are never cut in half.
+The input is cut to a bounded length before any scan, so a hostile megabyte-long title costs the
+same as a short one.
 """
 
 from __future__ import annotations
 
 import re
 import unicodedata
+
+from rich.cells import cell_len
 
 from .. import render
 
@@ -46,7 +49,8 @@ def collapse_marks(text: str) -> str:
 
 
 def _width(token: str) -> int:
-    return render.display_width(token) if len(token) == 1 else len(token)
+    """Terminal cells of one token, as Rich (and so Textual) counts them."""
+    return cell_len(token)
 
 
 def fit(text: str, width: int, *, from_left: bool = False) -> str:
@@ -85,5 +89,5 @@ def fit(text: str, width: int, *, from_left: bool = False) -> str:
 
 def pad(text: str, width: int, *, right: bool = False) -> str:
     """``text`` (already fitted) padded with spaces to exactly ``width`` cells."""
-    gap = max(0, width - render.display_width(text))
+    gap = max(0, width - cell_len(text))
     return " " * gap + text if right else text + " " * gap

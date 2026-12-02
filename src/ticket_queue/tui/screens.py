@@ -19,6 +19,7 @@ from . import bindings, queryform
 from .snapshot import Snapshot
 from .widgets import BOLD, DIM, LinesView, TextBar, TicketTable
 
+FORM_NOTE = "The form cannot show this query: edit it in the line."
 PREVIEW_DELAY = 0.25  # seconds the panel waits after a keystroke before it counts matches
 
 
@@ -104,7 +105,7 @@ class ListScreen(Screen[None]):
         st = self.app.state  # type: ignore[attr-defined]
         if st.header_cursor is not None:
             st.toggle_header()
-        self.app.message = ""  # type: ignore[attr-defined]
+        self.app.clear_message()  # type: ignore[attr-defined]
         self.redraw()
 
     def action_activate(self) -> None:
@@ -206,6 +207,8 @@ class QueryPanel(ModalScreen[PanelResult | None]):
         self._snapshot = snapshot
         self._history = history
         self._cursor = -1  # the history entry shown (-1: the text being edited)
+        self._draft = ""  # the text being edited, kept while a history entry is shown
+        self._form_on = True  # False while the line says more than the form can show
         self._pending: dict[str, object] = {}  # widget id -> the value set from code
         self._timer = None
         self.error = ""
@@ -220,6 +223,7 @@ class QueryPanel(ModalScreen[PanelResult | None]):
                 for flag in queryform.FLAGS:
                     yield Checkbox(flag, id=f"c-{flag}")
                 yield Checkbox("desc", id="c-desc")
+            yield TextBar(FORM_NOTE, id="form-note", style=DIM)
             yield Input(value=self._initial, placeholder="query", id="q")
             yield TextBar(id="counts")
             yield TextBar("Boards (read-only): source and scope", style=BOLD)
@@ -274,14 +278,20 @@ class QueryPanel(ModalScreen[PanelResult | None]):
             widget.value = value  # type: ignore[attr-defined]
 
     def _load_form(self, text: str) -> None:
+        """Show ``text`` in the form, or, when the form cannot say it, clear and disable the form
+        (a form edit would otherwise rewrite the whole line and drop what the form cannot show)."""
         form = queryform.from_text(text)
-        if form is None:
-            return
+        self._form_on = form is not None
+        shown = form or queryform.Form()
         for name, _ in FORM_INPUTS:
-            self._set(f"f-{name}", getattr(form, name))
+            self._set(f"f-{name}", getattr(shown, name))
+            self.query_one(f"#f-{name}", Input).disabled = form is None
         for flag in queryform.FLAGS:
-            self._set(f"c-{flag}", flag in form.flags)
-        self._set("c-desc", form.desc)
+            self._set(f"c-{flag}", flag in shown.flags)
+            self.query_one(f"#c-{flag}", Checkbox).disabled = form is None
+        self._set("c-desc", shown.desc)
+        self.query_one("#c-desc", Checkbox).disabled = form is None
+        self.query_one("#form-note", TextBar).display = form is None
 
     def _echo(self, widget_id: str, value: object) -> bool:
         """True when a change event is only the echo of a value this screen set."""
@@ -311,6 +321,8 @@ class QueryPanel(ModalScreen[PanelResult | None]):
         self._schedule_preview()
 
     def _from_form(self) -> None:
+        if not self._form_on:
+            return
         self._set("q", queryform.to_text(self.current_form()))
 
     @property
@@ -352,12 +364,16 @@ class QueryPanel(ModalScreen[PanelResult | None]):
     def action_history(self, step: int) -> None:
         if not self._history:
             return
-        self._cursor = max(-1, min(len(self._history) - 1, self._cursor + step))
-        if self._cursor >= 0:
-            text = self._history[self._cursor]
-            self._set("q", text)
-            self._load_form(text)
-            self._schedule_preview()
+        before = self._cursor
+        if before == -1:
+            self._draft = self.text  # what is being edited comes back on the way down
+        self._cursor = max(-1, min(len(self._history) - 1, before + step))
+        if self._cursor == before:
+            return
+        text = self._draft if self._cursor == -1 else self._history[self._cursor]
+        self._set("q", text)
+        self._load_form(text)
+        self._schedule_preview()
 
     def action_write_default(self) -> None:
         if isinstance(self.focused, Input):

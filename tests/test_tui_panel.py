@@ -200,8 +200,40 @@ def test_history_is_walked_with_up_and_down(tmp_path: Path) -> None:
         "blocked",
         "blocked",
         "claimed",
-        "claimed",  # the first (-1) entry keeps the last text
+        "",  # down from the newest entry returns to the draft (here: empty)
+        "",
+    ]
+
+
+def test_history_down_returns_to_the_draft_that_was_being_typed(tmp_path: Path) -> None:
+    pool()
+    history.remember("blocked")
+    history.remember("claimed")
+
+    async def scenario(app: BrowseApp, pilot: Pilot[Any]) -> list[str]:
+        panel = await open_panel(app, pilot)
+        panel.query_one("#q", Input).value = "mine AND pinned"
+        await idle(app, pilot)
+        out = []
+        for key in ("up", "up", "down", "down", "down"):
+            await pilot.press(key)
+            out.append(panel.text)
+        # a new edit starts a new draft
+        panel.query_one("#q", Input).value = "skipped"
+        await idle(app, pilot)
+        for key in ("up", "down"):
+            await pilot.press(key)
+            out.append(panel.text)
+        return out
+
+    assert drive(make_ctx(tmp_path), scenario) == [
         "claimed",
+        "blocked",
+        "claimed",
+        "mine AND pinned",
+        "mine AND pinned",
+        "claimed",
+        "skipped",
     ]
 
 
@@ -463,9 +495,9 @@ def test_an_invalid_default_query_is_a_warning_not_a_failure(tmp_path: Path) -> 
     async def scenario(app: BrowseApp, pilot: Pilot[Any]) -> str:
         return screen_text(app)
 
-    # the message is replaced by the first good read; the list shows everything
+    # the warning stays in the status line after the first good read; the list shows everything
     text = drive(ctx, scenario)
-    assert "AB-1" in text and "3 of 3 match" in text
+    assert "AB-1" in text and "AB-3" in text and "browse.query was not applied" in text
     assert "(none: ranked order)" in text
 
 
@@ -490,3 +522,70 @@ def test_table_lines_never_exceed_the_terminal_width(tmp_path: Path) -> None:
         return table_lines(app)
 
     assert {len(line) for line in drive(make_ctx(tmp_path), scenario, size=(33, 7))} == {33}
+
+
+async def _form_state(panel: QueryPanel) -> list[Any]:
+    ids = [f"#f-{n}" for n, _ in screens.FORM_INPUTS]
+    return [
+        [panel.query_one(i, Input).disabled for i in ids],
+        [panel.query_one(f"#c-{f}", Checkbox).disabled for f in (*queryform_flags(), "desc")],
+        [panel.query_one(i, Input).value for i in ids],
+    ]
+
+
+def queryform_flags() -> tuple[str, ...]:
+    from ticket_queue.tui import queryform
+
+    return queryform.FLAGS
+
+
+@pytest.mark.parametrize("text", ["mine OR blocked ORDER BY score", "status IN ('a','b')"])
+def test_a_query_the_form_cannot_show_disables_and_clears_the_form(
+    tmp_path: Path, text: str
+) -> None:
+    pool()
+
+    async def scenario(app: BrowseApp, pilot: Pilot[Any]) -> list[Any]:
+        panel = await open_panel(app, pilot)
+        panel.query_one("#f-status", Input).value = "To Do"
+        await idle(app, pilot)
+        panel.query_one("#q", Input).value = text
+        await idle(app, pilot)
+        state = await _form_state(panel)
+        # a form edit (the widget is disabled for the user; set it from code as a stale event)
+        panel.query_one("#f-project", Input).value = "ZZ"
+        panel.query_one("#c-blocked", Checkbox).value = True
+        await idle(app, pilot)
+        return [state, panel.text, panel.query_one("#form-note").display]
+
+    state, line, note = drive(make_ctx(tmp_path), scenario)
+    assert all(state[0]) and all(state[1]) and state[2] == [""] * 7
+    assert line == text and note  # the line is untouched and the note says why
+
+
+def test_the_d_preset_disables_the_form_and_a_simple_query_enables_it_again(
+    tmp_path: Path,
+) -> None:
+    pool()
+
+    async def scenario(app: BrowseApp, pilot: Pilot[Any]) -> list[Any]:
+        panel = await open_panel(app, pilot)
+        panel.set_focus(None)
+        await pilot.press("d")
+        await idle(app, pilot)
+        after_d = await _form_state(panel)
+        line_d = panel.text
+        panel.query_one("#f-project", Input).value = "ZZ"  # cannot rewrite the line
+        await idle(app, pilot)
+        kept = panel.text
+        panel.query_one("#q", Input).value = "status = 'Done'"
+        await idle(app, pilot)
+        again = await _form_state(panel)
+        panel.query_one("#f-project", Input).value = "ZZ"
+        await idle(app, pilot)
+        return [after_d, line_d, kept, again, panel.text]
+
+    after_d, line_d, kept, again, final = drive(make_ctx(tmp_path), scenario)
+    assert all(after_d[0]) and line_d == "due < 7d" and kept == "due < 7d"
+    assert not any(again[0]) and again[2][2] == "Done"
+    assert final == "project = 'ZZ' AND status = 'Done'"

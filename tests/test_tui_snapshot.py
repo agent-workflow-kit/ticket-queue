@@ -194,9 +194,7 @@ def test_a_snapshot_is_one_read_a_later_commit_does_not_change_it(tmp_path: Path
     seed_ok("AB-2")
     assert [r.key for r in first.rows] == ["AB-1"]
     assert snapshot.preview(first, Request()).matched == 1  # the pool it holds, not the store
-    assert [r.key for r in snapshot.load(ctx, Request()).rows] == ["AB-2", "AB-1"] or {
-        r.key for r in snapshot.load(ctx, Request()).rows
-    } == {"AB-1", "AB-2"}
+    assert [r.key for r in snapshot.load(ctx, Request()).rows] == ["AB-1", "AB-2"]
 
 
 def test_a_read_writes_nothing_to_the_store(tmp_path: Path) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import stat
 from pathlib import Path
@@ -32,7 +33,9 @@ def test_the_file_is_private_and_no_temporary_file_remains(tmp_path: Path) -> No
     config = make(tmp_path)
     written = dropin.write_default(load_config(config).dropin_dir, "mine")
     assert stat.S_IMODE(written.stat().st_mode) == 0o600
-    assert sorted(p.name for p in written.parent.iterdir()) == ["90-browse-query.yaml"]
+    names = sorted(p.name for p in written.parent.iterdir())
+    assert names == [".90-browse-query.lock", "90-browse-query.yaml"]  # the lock stays, no tmp
+    assert stat.S_IMODE((written.parent / ".90-browse-query.lock").stat().st_mode) == 0o600
     assert stat.S_IMODE(written.parent.stat().st_mode) == 0o700
 
 
@@ -102,3 +105,70 @@ def test_stale_temporary_files_are_deleted_at_start(tmp_path: Path) -> None:
     assert not (d / ".90-browse-query.tmp").is_symlink() and outside.read_text() == "keep"
     dropin.clean_stale(tmp_path / "absent")  # nothing to clean is fine
     assert os.listdir(d) == []
+
+
+def _locked(d: Path) -> int:
+    fd = os.open(d / dropin.LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def test_a_write_waits_for_no_one_and_refuses_while_another_instance_holds_the_lock(
+    tmp_path: Path,
+) -> None:
+    d = make(tmp_path).parent / "config.d"
+    d.mkdir(mode=0o700)
+    fd = _locked(d)
+    try:
+        with pytest.raises(dropin.DropinError, match="another"):
+            dropin.write_default(d, "mine")
+        assert not (d / dropin.NAME).exists()
+    finally:
+        os.close(fd)
+    dropin.write_default(d, "mine")
+    assert (d / dropin.NAME).exists()
+
+
+def test_clean_stale_leaves_the_temp_file_of_an_instance_that_is_writing(tmp_path: Path) -> None:
+    d = make(tmp_path).parent / "config.d"
+    d.mkdir(mode=0o700)
+    (d / dropin.TMP).write_text("in flight", encoding="utf-8")
+    fd = _locked(d)
+    try:
+        dropin.clean_stale(d)
+        assert (d / dropin.TMP).read_text(encoding="utf-8") == "in flight"
+    finally:
+        os.close(fd)
+    dropin.clean_stale(d)
+    assert not (d / dropin.TMP).exists()
+
+
+def test_clean_stale_creates_no_lock_file(tmp_path: Path) -> None:
+    d = make(tmp_path).parent / "config.d"
+    d.mkdir(mode=0o700)
+    dropin.clean_stale(d)
+    assert os.listdir(d) == []
+
+
+def test_an_empty_directory_at_the_temp_name_is_removed_and_the_write_succeeds(
+    tmp_path: Path,
+) -> None:
+    d = make(tmp_path).parent / "config.d"
+    d.mkdir(mode=0o700)
+    (d / dropin.TMP).mkdir()
+    dropin.clean_stale(d)
+    assert not (d / dropin.TMP).exists()
+    (d / dropin.TMP).mkdir()
+    dropin.write_default(d, "mine")
+    assert (d / dropin.NAME).exists() and not (d / dropin.TMP).exists()
+
+
+def test_a_full_directory_at_the_temp_name_names_that_path_in_the_error(tmp_path: Path) -> None:
+    d = make(tmp_path).parent / "config.d"
+    d.mkdir(mode=0o700)
+    (d / dropin.TMP).mkdir()
+    (d / dropin.TMP / "x").write_text("x", encoding="utf-8")
+    with pytest.raises(dropin.DropinError) as caught:
+        dropin.write_default(d, "mine")
+    assert str(d / dropin.TMP) in str(caught.value)
+    assert str(d / dropin.NAME) not in str(caught.value)
