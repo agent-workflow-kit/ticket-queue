@@ -11,7 +11,9 @@ latter ``not needed`` unless the global ``rerank.enabled`` is true and ``rerank.
 Child output is never echoed (it is untrusted); a check says what
 failed and, for a sibling, the exit code.
 
-TODO(#38): ``validate --probe`` (one real re-rank on the sample tickets; the ``probe`` object).
+``--probe`` (``probe.run_probe``) runs after these checks: one re-rank of the sample through the
+configured slot, reported as the ``probe`` check and object; ``sandbox_inactive`` is warned when
+the probe's sandbox was inactive. It changes no durable state.
 ``undelivered_events`` and the ``orphan_events`` warning come from the store (read only; a
 missing or unreadable store reports 0).
 The per-site checks follow the ``ticketctl`` check: ``whoami.<site>`` (``ticketctl whoami``, read
@@ -30,7 +32,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from . import accounts, cron, gateway, inputfile, outbox, render, store
+from . import accounts, cron, gateway, inputfile, outbox, probe, render, store
 from .cli import Context, Outcome
 from .config import Config
 from .exitcodes import TqError
@@ -336,13 +338,6 @@ def _text(data: dict[str, Any]) -> str:
 
 
 def validate(ctx: Context) -> Outcome:
-    if ctx.args.probe:
-        # TODO(#38): run the probe and fill ``probe``; the offline checks below stay as they are.
-        raise TqError(
-            "not_implemented",
-            "ticket-queue validate --probe is not implemented yet (tracked by issue #38)",
-            details={"command": "validate --probe", "issue": 38},
-        )
     cfg = ctx.cfg
     checks: list[Check] = [_check("config", True, "valid")]
     checks.append(_plugin_check(cfg))
@@ -364,6 +359,16 @@ def validate(ctx: Context) -> Outcome:
         checks.append(cs_check)
     else:
         checks.append(_check("claude-session", True, "not needed"))
+    probe_data: dict[str, Any] | None = None
+    probe_warnings: list[dict[str, str]] = []
+    if ctx.args.probe:  # after the offline checks, which stay as they are
+        result = probe.run_probe(cfg)
+        probe_data = result.data()
+        checks.append(_check("probe", result.ok, result.message))
+        if result.sandbox_active is False:
+            probe_warnings.append(
+                _warning("sandbox_inactive", "the probe ran with the sandbox inactive")
+            )
     ok = all(c["ok"] for c in checks)
     undelivered, outbox_warnings = _outbox(cfg)
     data: dict[str, Any] = {
@@ -371,13 +376,14 @@ def validate(ctx: Context) -> Outcome:
         "checks": checks,
         "claude_session_version": cs_version,
         "ticketctl_version": tc_version,
-        "probe": None,
+        "probe": probe_data,
         "undelivered_events": undelivered,
         "warnings": [
             *profile_warnings,
             *_weights_warning(cfg),
             *_pass_env_warning(cfg),
             *outbox_warnings,
+            *probe_warnings,
         ],
     }
     return Outcome(exit_code=0 if ok else 12, data=data, text=_text(data))

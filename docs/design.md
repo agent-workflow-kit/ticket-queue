@@ -63,7 +63,7 @@ The seeded text of this document (written from architecture v1.4) is stale in on
 
 ## Deviations from the design guide
 
-- **Re-rank sandbox default `preferred`, not `required` (D-14).** The design guide's default for skill wrappers is `required`. The `rank` kind's built-in default is `preferred`, ticket text is semi-trusted board content, and a `preferred` run on a host without bubblewrap is still an isolated run: claude-session keeps `dontAsk` and the generated read denies, so nothing is lost without the sandbox. `rerank.sandbox` therefore accepts only `required` or `preferred` (any other value exits 2 `invalid_argument`, reason `invalid_config`), and `validate` warns `sandbox_inactive` when the sandbox would be or was inactive. A custom `rerank.command` does not use the key.
+- **Re-rank sandbox default `preferred`, not `required` (D-14).** The design guide's default for skill wrappers is `required`. The `rank` kind's built-in default is `preferred`, ticket text is semi-trusted board content, and a `preferred` run on a host without bubblewrap is still an isolated run: claude-session keeps `dontAsk` and the generated read denies, so nothing is lost without the sandbox. `rerank.sandbox` therefore accepts only `required` or `preferred` (any other value exits 2 `invalid_argument`, reason `invalid_config`), and `validate --probe` warns `sandbox_inactive` when the probe's sandbox was inactive. A custom `rerank.command` does not use the key.
 
 ## Left to 1.x
 

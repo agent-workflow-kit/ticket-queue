@@ -487,16 +487,6 @@ def test_a_nul_in_plugin_dir_is_a_failed_check_not_a_crash(
     assert code == 12 and checks(body)["plugin"]["ok"] is False
 
 
-def test_validate_probe_is_a_seam_owned_by_38(
-    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
-) -> None:
-    config = write_config(tmp_path, ONE_BOARD)
-    code, body = run_json(capsys, config, "validate", "--probe")
-    assert code == 12
-    assert body["error"]["code"] == "not_implemented"
-    assert body["error"]["details"]["issue"] == 38
-
-
 def test_gateway_errors_other_than_tool_failures_still_propagate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
