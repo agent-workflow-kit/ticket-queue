@@ -257,6 +257,74 @@ def test_a_symlinked_sidecar_is_refused(tmp_path: Path, suffix: str) -> None:
     assert target.read_text() == "keep"
 
 
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_a_hard_linked_sidecar_is_refused(tmp_path: Path, suffix: str) -> None:
+    d = state(tmp_path)
+    with Store.open(d, now=NOW):
+        pass
+    victim = tmp_path / "victim"
+    victim.write_text("keep")
+    os.chmod(victim, 0o600)
+    os.link(victim, d / f"state.db{suffix}")
+    with pytest.raises(TqError) as e:
+        Store.open(d, now=NOW)
+    assert e.value.reason == "unsafe_path" and "hard link" in e.value.message
+    assert victim.read_text() == "keep"
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_a_sidecar_unlinked_by_a_closing_process_during_the_check_is_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    # Issue #106: the last connection to close deletes -wal and -shm. A stat by name that loses
+    # the race with that unlink returns the inode with st_nlink == 0 (observed on ext4, 4
+    # processes opening and closing one store). Such a file has no name any more: not a hard
+    # link, and nothing to check. The stat result is forged here because the window between the
+    # name lookup and the attribute read cannot be hit deterministically with real files.
+    d = state(tmp_path)
+    with Store.open(d, now=NOW):
+        pass
+    side = d / f"state.db{suffix}"
+    side.write_bytes(b"")
+    os.chmod(side, 0o600)
+    real = os.stat
+
+    def racing(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        result = real(path, *args, **kwargs)
+        if path == f"state.db{suffix}":
+            fields = list(result)
+            fields[3] = 0  # st_nlink
+            return os.stat_result(fields)
+        return result
+
+    monkeypatch.setattr(os, "stat", racing)
+    with Store.open(d, now=NOW):
+        pass
+
+
+def test_a_database_with_no_link_count_left_is_still_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # state.db is never deleted by SQLite: a link count of 0 on it is not a benign race
+    d = state(tmp_path)
+    with Store.open(d, now=NOW):
+        pass
+    real = os.stat
+
+    def racing(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        result = real(path, *args, **kwargs)
+        if path == "state.db":
+            fields = list(result)
+            fields[3] = 0
+            return os.stat_result(fields)
+        return result
+
+    monkeypatch.setattr(os, "stat", racing)
+    with pytest.raises(TqError) as e:
+        Store.open(d, now=NOW)
+    assert e.value.reason == "unsafe_path"
+
+
 @pytest.mark.parametrize("bad", [0o644, 0o700, 0o400])
 @pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
 def test_a_sidecar_that_is_not_exactly_0600_is_refused(

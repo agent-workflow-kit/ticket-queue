@@ -179,6 +179,12 @@ def _check_sidecars(dir_fd: int) -> None:
             st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
         except FileNotFoundError:
             continue
+        if st.st_nlink == 0:
+            # The last connection to close deletes -wal and -shm; a stat by name that loses the
+            # race with that unlink returns the inode with no link left (issue #106). It has no
+            # name, so it is absent (and cannot be linked to); a file created in its place is
+            # checked by the open's closing pass. Only the sidecars: state.db is never deleted.
+            continue
         if not stat.S_ISREG(st.st_mode):
             raise _unsafe(f"{name} is not a regular file")
         if st.st_uid != os.geteuid():
