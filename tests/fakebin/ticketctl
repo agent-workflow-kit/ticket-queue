@@ -619,8 +619,18 @@ def cmd_get(g, a, sc):
             errors.append((k, 10, "not_found", None))
         else:
             out = project(t, names)
-            if isinstance(out.get("comments"), list):
-                out["comments"] = out["comments"][:comments]
+            block = out.get("comments")
+            if isinstance(block, list):
+                out["comments"] = block[:comments]
+            elif isinstance(block, dict):  # the pinned {items, total, truncated} shape
+                items = list(block.get("items") or [])
+                out["comments"] = {
+                    "items": items[-comments:],  # the newest N, oldest first
+                    "total": block.get("total", len(items)),
+                    "truncated": bool(block.get("truncated")) or len(items) > comments,
+                }
+            elif comments and "comments" in names:
+                out["comments"] = {"items": [], "total": 0, "truncated": False}
             tickets.append(out)
 
     def body(k, code, reason):

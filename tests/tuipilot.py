@@ -78,3 +78,24 @@ def screen_text(app: BrowseApp) -> str:
     for bar in ("tabs", "query", "status"):
         lines.append("".join(s.text for s in main.query_one(f"#{bar}").render_line(0)))
     return "\n".join([lines[0], *table_lines(app), lines[1], lines[2]])
+
+
+def pane_lines(app: BrowseApp) -> list[str]:
+    """The lines of the open detail pane as drawn (the status line last)."""
+    from ticket_queue.tui.screens import DetailScreen
+
+    screen = next(s for s in app.screen_stack if isinstance(s, DetailScreen))
+    pane = screen.pane
+    out = ["".join(seg.text for seg in pane.render_line(y)) for y in range(pane.size.height)]
+    out.append("".join(seg.text for seg in screen.query_one("#dstatus").render_line(0)))
+    return out
+
+
+def pane_text(app: BrowseApp) -> str:
+    return "\n".join(pane_lines(app))
+
+
+def has_pane(app: BrowseApp) -> bool:
+    from ticket_queue.tui.screens import DetailScreen
+
+    return any(isinstance(s, DetailScreen) for s in app.screen_stack)

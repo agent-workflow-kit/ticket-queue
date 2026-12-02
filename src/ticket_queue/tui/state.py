@@ -30,6 +30,7 @@ class ListState:
     changed: set[str] = field(default_factory=set)
     seen: dict[str, object] = field(default_factory=dict)
     widths: dict[str, int] = field(default_factory=dict)
+    refreshing: bool = False  # a refresh is running: every row carries ``[refreshing]``
 
     # -- data ---------------------------------------------------------------------------------
 
@@ -53,15 +54,20 @@ class ListState:
         self.widths = columns.natural_widths(rows, self._note_width())
         self._highlight()
 
+    def set_refreshing(self, on: bool) -> None:
+        if on != self.refreshing:
+            self.refreshing = on
+            self.widths = columns.natural_widths(self.rows, self._note_width())
+
     def _note_width(self) -> int:
-        longest = 0
+        longest = len("[refreshing]") if self.refreshing else 0
         for r in self.rows:
             if r.stale_code is not None or r.ref in self.changed:
                 longest = max(longest, len(self.note(r)))
         return min(longest, 20)
 
     def note(self, row: Row) -> str:
-        return columns.note_text(row, changed=row.ref in self.changed)
+        return columns.note_text(row, changed=row.ref in self.changed, refreshing=self.refreshing)
 
     @property
     def current(self) -> Row | None:

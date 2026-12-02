@@ -7,8 +7,6 @@ bindings with this table).
 
 The bindings of docs/interface.md that other issues own are not here yet; each owner adds its rows
 to this table with its action:
-TODO(#40): ``enter`` opens the detail pane, ``1`` to ``6`` toggle its sections, ``r`` re-reads the
-highlighted ticket, ``R`` runs the incremental refresh.
 TODO(#41): ``p``, ``K``, ``J``, ``x``, ``c``, ``u``, ``U``, ``ctrl+r``, ``o`` and ``S``.
 """
 
@@ -20,6 +18,7 @@ LIST = "list"
 PANEL = "panel"
 ANY = "any"
 HELP = "help"
+DETAIL = "detail"
 
 
 @dataclass(frozen=True)
@@ -46,12 +45,15 @@ BINDINGS: tuple[Bind, ...] = (
     Bind(("right", "l"), "right, l", LIST, "scroll_right", "scroll one column right"),
     Bind(("H",), "H", LIST, "header_cursor", "header cursor: left and right pick a column"),
     Bind(
-        ("enter", "space"),
-        "enter, space",
+        ("enter",),
+        "enter",
         LIST,
         "activate",
-        "sort by the header column; again reverses",
+        "open the detail pane (on the header cursor: sort by the column; again reverses)",
     ),
+    Bind(("space",), "space", LIST, "sort_header", "sort by the header column; again reverses"),
+    Bind(("r",), "r", LIST, "reread", "re-read the highlighted ticket live (never opens the pane)"),
+    Bind(("R",), "R", LIST, "refresh", "incremental refresh (takes the lease cron takes)"),
     Bind(("escape",), "escape", LIST, "leave_header", "leave the header cursor"),
     Bind(
         ("a",), "a", LIST, "toggle_ineligible", "show or hide ineligible tickets with their reasons"
@@ -80,6 +82,21 @@ BINDINGS: tuple[Bind, ...] = (
         "newer query of the history; past the newest, the text you were typing",
     ),
     Bind(("escape",), "escape", PANEL, "cancel", "cancel (also the Cancel button)"),
+    Bind(("escape", "enter"), "escape, enter", DETAIL, "close", "close the detail pane"),
+    Bind(("1",), "1", DETAIL, "section(1)", "toggle facts"),
+    Bind(("2",), "2", DETAIL, "section(2)", "toggle description"),
+    Bind(("3",), "3", DETAIL, "section(3)", "toggle score and eligibility (as why)"),
+    Bind(("4",), "4", DETAIL, "section(4)", "toggle links and blockers"),
+    Bind(("5",), "5", DETAIL, "section(5)", "toggle comments (read when the section opens)"),
+    Bind(("6",), "6", DETAIL, "section(6)", "toggle claim and manual-order history"),
+    Bind(("up", "k"), "up, k", DETAIL, "scroll(-1)", "scroll up"),
+    Bind(("down", "j"), "down, j", DETAIL, "scroll(1)", "scroll down"),
+    Bind(("pageup",), "pageup", DETAIL, "page(-1)", "scroll one page up"),
+    Bind(("pagedown",), "pagedown", DETAIL, "page(1)", "scroll one page down"),
+    Bind(("home",), "home", DETAIL, "scroll(-100000000)", "top"),
+    Bind(("end",), "end", DETAIL, "scroll(100000000)", "bottom"),
+    Bind(("r",), "r", DETAIL, "reread", "re-read this ticket live"),
+    Bind(("R",), "R", DETAIL, "refresh", "incremental refresh"),
     Bind(("escape", "q", "question_mark"), "escape, q, ?", HELP, "close", "close the help"),
     Bind(("up",), "up", HELP, "scroll(-1)", "scroll the help up"),
     Bind(("down",), "down", HELP, "scroll(1)", "scroll the help down"),
@@ -95,10 +112,16 @@ def keys_for(context: str) -> list[tuple[str, str]]:
 
 def help_lines() -> list[str]:
     """The help text, generated from the table (one row per binding, grouped by context)."""
-    titles = {LIST: "List", PANEL: "Query panel", ANY: "Anywhere", HELP: "This help"}
+    titles = {
+        LIST: "List",
+        DETAIL: "Detail pane",
+        PANEL: "Query panel",
+        ANY: "Anywhere",
+        HELP: "This help",
+    }
     width = max(len(b.shown) for b in BINDINGS)
     lines: list[str] = []
-    for context in (LIST, PANEL, ANY, HELP):
+    for context in (LIST, DETAIL, PANEL, ANY, HELP):
         lines.append(titles[context])
         lines.extend(
             f"  {b.shown.ljust(width)}  {b.help}" for b in BINDINGS if b.context == context

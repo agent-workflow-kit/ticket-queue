@@ -152,3 +152,34 @@ def test_focus_ticket_by_key_and_by_site() -> None:
     assert st.focus_ticket(None, "AB-2") and st.current_ref == "main:AB-2"
     assert not st.focus_ticket("other", "AB-1") and st.current_ref == "main:AB-2"
     assert not st.focus_ticket(None, "ZZ-9")
+
+
+def test_every_row_carries_the_refreshing_note_while_a_refresh_runs() -> None:
+    st = ListState()
+    st.replace(snap(mk("AB-1"), mk("AB-2")))
+    assert [st.note(r) for r in st.rows] == ["", ""] and st.widths["note"] == 0
+    st.set_refreshing(True)
+    assert [st.note(r) for r in st.rows] == ["[refreshing]"] * 2
+    assert st.widths["note"] == len("[refreshing]")
+    st.set_refreshing(False)
+    assert [st.note(r) for r in st.rows] == ["", ""] and st.widths["note"] == 0
+
+
+def test_the_refreshing_note_sits_before_the_stale_and_changed_notes() -> None:
+    row = mk("AB-1")
+    row.stale_code = "rate_limited"
+    st = ListState()
+    st.replace(snap(row))
+    st.set_refreshing(True)
+    assert st.note(row) == "[refreshing] [stale: rate_limited]"
+
+
+def test_the_status_line_shows_the_marker_with_or_without_a_message() -> None:
+    from ticket_queue.tui import view
+
+    st = ListState()
+    s = snap(mk("AB-1"))
+    st.replace(s)
+    assert "[refreshing]" in view.status_line(s, st, None, "", refreshing=True)
+    assert view.status_line(s, st, None, "a note", refreshing=True) == "a note  [refreshing]"
+    assert "[refreshing]" not in view.status_line(s, st, None, "a note")

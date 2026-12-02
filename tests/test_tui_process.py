@@ -160,7 +160,7 @@ def test_a_signal_exits_130_or_143_and_restores_the_terminal(
         # be handing its answer over). A key answered by the event loop does: the loop handles
         # its queue in order, so the help screen is drawn only after the start is done.
         os.write(s.master, b"?")
-        s.read_until(b"preset: claimed")
+        s.read_until(b"move one page down")
         os.kill(s.proc.pid, sig)  # the pid this test started
         assert s.finish() == code
         s.assert_terminal_restored()

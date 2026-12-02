@@ -70,15 +70,16 @@ def _last_failure(conn: Any, site: str, key: str) -> str | None:
     return raw if fetch.parse_ts(raw) is not None else None
 
 
-def why(ctx: Context) -> Outcome:
-    now = datetime.now(UTC)
-    with Store.open(now=now) as store, store.read() as conn:
-        view, ranked, names = locate(conn, ctx, now, ctx.args.key)
-        o = ticketout.ticket_object(conn, ctx, view, ranked, reasons=True)
-        c = ranked.candidate
-        joined = view.of(ranked)
-        states = ticketout.board_states(conn, ctx, view, names)
-        last_failure = _last_failure(conn, c.ticket.site, c.ticket.key)
+def why_data(
+    conn: Any, ctx: Context, now: datetime, arg: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """``(why output, ticket object)`` of ``arg`` in one read transaction (``why`` and the TUI)."""
+    view, ranked, names = locate(conn, ctx, now, arg)
+    o = ticketout.ticket_object(conn, ctx, view, ranked, reasons=True)
+    c = ranked.candidate
+    joined = view.of(ranked)
+    states = ticketout.board_states(conn, ctx, view, names)
+    last_failure = _last_failure(conn, c.ticket.site, c.ticket.key)
     ticket: dict[str, Any] = {k: o[k] for k in ("key", "site", "requested_keys", "ref") if k in o}
     for k in ("title", "status"):
         if o.get(k) is not None:
@@ -104,7 +105,14 @@ def why(ctx: Context) -> Outcome:
         "warnings": o["warnings"] + _claim_warnings(o),
         **ticketout.freshness(states),
     }
-    return Outcome(data=data, text=_text(data))
+    return data, o
+
+
+def why(ctx: Context) -> Outcome:
+    now = datetime.now(UTC)
+    with Store.open(now=now) as store, store.read() as conn:
+        data, _ = why_data(conn, ctx, now, ctx.args.key)
+    return Outcome(data=data, text=why_text(data))
 
 
 def _num(value: float | None) -> str:
@@ -119,7 +127,7 @@ def _rerank_line(ref: dict[str, Any] | None) -> str:
     return f"rerank: {state}, {where}, {ref['age_s']}s old: {ref['reason']}"
 
 
-def _text(d: dict[str, Any]) -> str:
+def why_text(d: dict[str, Any]) -> str:
     line = render.sanitize_line
     t = d["ticket"]
     lines = [

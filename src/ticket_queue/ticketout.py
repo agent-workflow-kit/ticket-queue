@@ -252,8 +252,8 @@ def list_line(o: dict[str, Any]) -> str:
     return render.sanitize_line(" ".join(cells))
 
 
-def show_text(o: dict[str, Any], refreshed: dict[str, str | None]) -> str:
-    """The block ``show`` prints; the description follows a blank line."""
+def show_lines(o: dict[str, Any], refreshed: dict[str, str | None]) -> list[str]:
+    """The header block of ``show`` (every line sanitized; the TUI's facts section reuses it)."""
     line = render.sanitize_line
     verdicts = o["verdicts"]
     bad = [f"{r}={v['result']}" for r, v in verdicts.items() if v["result"] != "pass"]
@@ -296,7 +296,12 @@ def show_text(o: dict[str, Any], refreshed: dict[str, str | None]) -> str:
         lines.append(line(f"skipped: {s['source']} until {s['until'] or 'unskip'}"))
     fresh = ", ".join(f"{b} {at or 'never'}" for b, at in refreshed.items())
     lines.append(line(f"refreshed: {fresh or '-'}"))
-    text = "\n".join(lines) + "\n"
+    return lines
+
+
+def show_text(o: dict[str, Any], refreshed: dict[str, str | None]) -> str:
+    """The block ``show`` prints; the description follows a blank line."""
+    text = "\n".join(show_lines(o, refreshed)) + "\n"
     if o.get("description"):
         text += "\n" + render.sanitize_text(o["description"]).rstrip("\n") + "\n"
     return text
