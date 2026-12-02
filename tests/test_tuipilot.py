@@ -67,8 +67,14 @@ def spy_on_settle(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
 
 
 async def let_waiter_block(entered: asyncio.Event, waiting: asyncio.Future[None]) -> None:
-    while not entered.is_set():
-        await asyncio.sleep(0)
+    async def until_entered() -> None:
+        while not entered.is_set():
+            await asyncio.sleep(0)
+
+    try:
+        await asyncio.wait_for(until_entered(), 5)
+    except TimeoutError:
+        raise AssertionError("idle() never called settle_workers") from None
     for _ in range(20):
         await asyncio.sleep(0)
     assert not waiting.done()

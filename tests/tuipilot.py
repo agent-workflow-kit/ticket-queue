@@ -53,14 +53,14 @@ async def settle_workers(app: BrowseApp, *, deadline: float | None = None) -> No
         # Separate tasks: a timeout must not cancel the workers' own tasks by cancelling a wait.
         waits = [asyncio.ensure_future(w.wait()) for w in running]
         done, pending = await asyncio.wait(waits, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:  # the next pass makes fresh waits: never leave these unretrieved
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())
         failure: BaseException | None = None
         for task in done:
             exc = task.exception()
             if exc is not None and not isinstance(exc, WorkerCancelled) and failure is None:
                 failure = exc
         if failure is not None:
-            for task in pending:  # never leave a sibling's exception unretrieved
-                task.add_done_callback(lambda t: t.cancelled() or t.exception())
             raise failure
 
 
