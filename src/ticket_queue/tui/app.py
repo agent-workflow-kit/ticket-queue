@@ -34,6 +34,7 @@ from pathlib import Path
 
 from textual.app import App
 from textual.binding import Binding
+from textual.css.query import NoMatches
 from textual.timer import Timer
 
 from .. import cli, gateway, render
@@ -251,7 +252,10 @@ class BrowseApp(App[int]):
     def redraw(self) -> None:
         for screen in self.screen_stack:
             if isinstance(screen, ListScreen | DetailScreen):
-                screen.redraw()
+                # A tick or a worker answer can land while the screen's widgets are already torn
+                # down (the app is quitting): there is nothing left to draw on then.
+                with contextlib.suppress(NoMatches):
+                    screen.redraw()
 
     # -- text of the bars ---------------------------------------------------------------------
 

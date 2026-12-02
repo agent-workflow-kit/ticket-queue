@@ -472,6 +472,18 @@ def test_the_automatic_refresh_rereads_the_store_and_keeps_the_cursor(tmp_path: 
     assert same == "True" and "Appeared later" in text
 
 
+def test_a_redraw_after_the_screen_widgets_are_gone_is_ignored(tmp_path: Path) -> None:
+    pool()
+
+    async def scenario(app: BrowseApp, pilot: Pilot[Any]) -> None:
+        main = app.main
+        assert main is not None
+        await main.query("TextBar").remove()  # what a quit leaves behind for a late tick
+        app.redraw()
+
+    drive(make_ctx(tmp_path), scenario)
+
+
 def test_focus_selects_the_ticket_and_falls_back_to_all_tickets(tmp_path: Path) -> None:
     pool()
     seed_ok("AB-5", title="Claimed one")
