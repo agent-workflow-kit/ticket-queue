@@ -21,6 +21,7 @@ give the marker. Each raises ``LaunchFailed``, which the re-rank runner reports 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import stat
@@ -40,6 +41,7 @@ MAX_ENTRIES = 5000  # a hostile directory cannot make the walk run without bound
 MAX_FILES = 500  # the hash walker's limits (interface.md, Slot contract)
 MAX_BYTES = 4 * 1024 * 1024
 SMALL_CAP = 64 * 1024
+MANIFEST_REL = ".claude-plugin/plugin.json"  # relative to the plugin directory
 FORBIDDEN_MANIFEST_KEYS = ("hooks", "mcpServers", "commands")
 FORBIDDEN_DIRS = ("hooks", "agents", "commands")
 
@@ -370,7 +372,14 @@ def plugin_dir_hash(path: Path) -> str:
                         )
                     data = _read_walked(name, dir_fd, rel, MAX_BYTES - total)
                     total += len(data)
-                    files.append((rel.encode("utf-8", "surrogateescape"), data))
+                    key = rel.encode("utf-8", "surrogateescape")
+                    if rel == MANIFEST_REL:
+                        canonical = _without_manifest_version(data)
+                        if canonical is not None:
+                            # A file name never holds NUL, so no raw file can share this key.
+                            key += b"\0manifest-without-version"
+                            data = canonical
+                    files.append((key, data))
                 else:
                     raise LaunchFailed(f"{_shown(rel)} is not a regular file or directory")
     finally:
@@ -381,6 +390,28 @@ def plugin_dir_hash(path: Path) -> str:
         digest.update(_frame(rel_bytes))
         digest.update(_frame(data))
     return digest.hexdigest()
+
+
+def _without_manifest_version(data: bytes) -> bytes | None:
+    """The manifest's canonical JSON without its ``version`` field, or ``None`` to hash it raw.
+
+    The release job bumps the bundled manifest's version on every release; hashing it would make
+    every stored re-rank result miss once per release although no skill, profile or marker
+    changed. Anything that is not a strictly parsed JSON object with a string ``version`` (the
+    parser ``validate`` uses: no duplicate keys, ``NaN`` or over-deep nesting) is hashed raw.
+    """
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    doc = gateway.parse_json_object(text)
+    if doc is None or not isinstance(doc.get("version"), str):
+        return None
+    del doc["version"]
+    try:
+        return json.dumps(doc, sort_keys=True).encode("utf-8")
+    except (ValueError, RecursionError):
+        return None
 
 
 def _read_walked(name: str, dir_fd: int, rel: str, budget: int) -> bytes:
