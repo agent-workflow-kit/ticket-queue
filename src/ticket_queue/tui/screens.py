@@ -244,7 +244,10 @@ class HelpScreen(ModalScreen[None]):
 
 
 class ConfirmScreen(ModalScreen[bool]):
-    """``U``: the claim about to be force-released; ``y`` confirms, anything else keeps it."""
+    """``U``: the claim about to be force-released.
+
+    ``y`` confirms; ``n`` and escape keep it; any other key does nothing.
+    """
 
     BINDINGS = _binds(bindings.CONFIRM)
 

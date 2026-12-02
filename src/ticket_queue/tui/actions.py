@@ -13,7 +13,9 @@ store no longer holds, is never acted on: the answer is the one note ``<ref> is 
 for both. ``gateway.Cancelled`` (a quit or a signal) is never caught here.
 
 ``U`` is the only caller of ``release --force``: ``force_release`` takes the ``ClaimInfo`` the
-confirmation dialog showed (there is no ``force`` parameter, flag, variable or config key).
+confirmation dialog showed (there is no ``force`` parameter, flag, variable or config key) and
+passes it to ``release`` as an in-process ``expect_claim``, which the release transaction checks,
+so a claim that replaced the shown one after the re-read is never released.
 """
 
 from __future__ import annotations
@@ -74,6 +76,7 @@ class Result:
     message: str
     ok: bool = True
     gone: bool = False  # the ticket is hidden or no longer stored
+    target: str | None = None  # the ref the action was for (the pane closes only for its own)
     cancelled: bool = False
 
 
@@ -117,11 +120,20 @@ def gone_message(ref: str) -> str:
 # -- running a command ---------------------------------------------------------------------
 
 
-def command_context(ctx: Context, command: str, argv: list[str], *, force: bool = False) -> Context:
+def command_context(
+    ctx: Context,
+    command: str,
+    argv: list[str],
+    *,
+    force: bool = False,
+    expect_claim: tuple[str | None, tuple[str, ...]] | None = None,
+) -> Context:
     """``ctx`` for ``command argv``: parsed like the command line, run as the TUI's human."""
     args = cli.build_parser().parse_args([command, *argv])
     if force:  # in process only: the command line's own --force test is the dialog's job here
         vars(args)["force"] = True
+    if expect_claim is not None:  # in process only: ``release`` checks it inside its transaction
+        vars(args)["expect_claim"] = expect_claim
     return dataclasses.replace(
         ctx,
         command=command,
@@ -137,8 +149,16 @@ def command_context(ctx: Context, command: str, argv: list[str], *, force: bool 
     )
 
 
-def call(ctx: Context, command: str, argv: list[str], *, force: bool = False) -> Outcome:
-    return cli.HANDLERS[command](command_context(ctx, command, argv, force=force))
+def call(
+    ctx: Context,
+    command: str,
+    argv: list[str],
+    *,
+    force: bool = False,
+    expect_claim: tuple[str | None, tuple[str, ...]] | None = None,
+) -> Outcome:
+    built = command_context(ctx, command, argv, force=force, expect_claim=expect_claim)
+    return cli.HANDLERS[command](built)
 
 
 def _reader(ctx: Context) -> Any:
@@ -164,12 +184,12 @@ def _guard(ctx: Context, t: Target, verb: str, work: Callable[[], str]) -> Resul
         _require_listed(ctx, t)
         return Result(_safe(work()))
     except NotListed:
-        return Result(_safe(gone_message(t.ref)), ok=False, gone=True)
+        return Result(_safe(gone_message(t.ref)), ok=False, gone=True, target=t.ref)
     except _Refused as exc:
         return Result(_safe(str(exc)), ok=False)
     except TqError as exc:
         if exc.code == "refused" and exc.reason == "hidden":
-            return Result(_safe(gone_message(t.ref)), ok=False, gone=True)
+            return Result(_safe(gone_message(t.ref)), ok=False, gone=True, target=t.ref)
         return Result(_safe(f"{verb} {t.ref} failed: {exc.message}"), ok=False)
     except gateway.Cancelled:
         raise
@@ -305,7 +325,16 @@ def force_release(ctx: Context, t: Target, seen: ClaimInfo) -> Result:
             return f"{t.ref} is not claimed"
         if now != seen:
             raise _Refused(f"{t.ref}: the claim changed; look again")
-        data = call(ctx, "release", [t.ref, "--holder", holder(ctx)], force=True).data or {}
+        expect = (seen.holder, seen.labels)  # checked again inside the release transaction
+        try:
+            outcome = call(
+                ctx, "release", [t.ref, "--holder", holder(ctx)], force=True, expect_claim=expect
+            )
+        except TqError as exc:
+            if exc.reason == "holder_mismatch":  # only the expect_claim check can raise it here
+                raise _Refused(f"{t.ref}: the claim changed; look again") from exc
+            raise
+        data = outcome.data or {}
         ref = _ref(data, t)
         if data.get("unchanged"):
             return f"{ref} is not claimed"

@@ -316,6 +316,35 @@ def test_force_release_refuses_a_claim_that_changed_since_the_dialog(tmp_path: P
     assert dump() == before
 
 
+@pytest.mark.parametrize(
+    ("new_holder", "new_labels"), [("agent-2", ["a=1"]), ("agent-1", ["b=2"]), (None, [])]
+)
+def test_force_release_keeps_a_claim_replaced_after_the_reread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    new_holder: str | None,
+    new_labels: list[str],
+) -> None:
+    seed_ok("AB-1")
+    add_claim("AB-1", holder="agent-1", labels=["a=1"])
+    ctx = make_ctx(tmp_path)
+    seen = actions.claim_info(ctx, target("AB-1"))
+    assert seen is not None
+    real = actions.claim_info
+
+    def replaced_after_the_reread(c: Context, t: Target) -> Any:
+        info = real(c, t)  # the re-read still sees the claim the dialog showed
+        sql("DELETE FROM claims")
+        add_claim("AB-1", holder=new_holder, labels=new_labels)  # a fresh claim lands right after
+        return info
+
+    monkeypatch.setattr(actions, "claim_info", replaced_after_the_reread)
+    result = actions.force_release(ctx, target("AB-1"), seen)
+    assert not result.ok and result.message == "main:AB-1: the claim changed; look again"
+    assert sql("SELECT holder FROM claims") == [(new_holder,)]
+    assert events("release") == []
+
+
 def test_force_never_comes_from_the_command_line_or_config(tmp_path: Path) -> None:
     ctx = make_ctx(tmp_path)
     for argv in (["browse", "--force"], ["browse", "--result-file", "x", "--force"]):

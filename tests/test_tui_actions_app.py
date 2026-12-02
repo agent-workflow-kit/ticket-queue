@@ -19,7 +19,7 @@ from tests.tuihelpers import HOSTILE_TITLES, make_ctx
 from tests.tuipilot import drive, has_pane, idle, poll_until, screen_text, wait_until
 from ticket_queue import cli, gateway
 from ticket_queue.cli import Context, Outcome
-from ticket_queue.tui import opener
+from ticket_queue.tui import actions, opener
 from ticket_queue.tui.app import BrowseApp
 from ticket_queue.tui.screens import ConfirmScreen
 
@@ -67,10 +67,17 @@ def test_k_and_j_move_in_the_pin_list(tmp_path: Path) -> None:
         await acted(app, pilot, "p")
         await wait_until(app, pilot, lambda: all(r.pinned for r in app.state.rows), "both pinned")
         cursor_ref = app.state.current_ref
+        assert cursor_ref is not None
         await acted(app, pilot, "K")
-        assert status(app).startswith("moved ") and cursor_ref is not None
+        assert status(app).startswith("moved ")
+        assert [k for _, k, _ in pin_rows()] == moved_up(cursor_ref)
         await acted(app, pilot, "J")
         assert status(app).startswith("moved ")
+        assert [k for _, k, _ in pin_rows()] == ["AB-1", "AB-2"]
+
+    def moved_up(ref: str) -> list[str]:
+        key = ref.partition(":")[2]
+        return [key, *(k for k in ("AB-1", "AB-2") if k != key)]
 
     drive(make_ctx(tmp_path), run)
     assert [k for _, k, _ in pin_rows()] == ["AB-1", "AB-2"]
@@ -282,6 +289,24 @@ def test_the_pane_closes_with_the_note_when_its_ticket_became_hidden(tmp_path: P
     assert sql("SELECT 1 FROM skips") == []
 
 
+def test_a_gone_answer_for_another_ticket_keeps_the_pane_open(tmp_path: Path) -> None:
+    seed_ok("AB-1")
+    seed_ok("AB-2")
+
+    async def run(app: BrowseApp, pilot: Pilot[Any]) -> None:
+        await pilot.press("enter")
+        await wait_until(app, pilot, lambda: has_pane(app) and app.detail.data is not None, "pane")  # type: ignore[union-attr]
+        assert app.detail is not None
+        other = "main:AB-2" if app.detail.ref == "main:AB-1" else "main:AB-1"
+        before = app.actions_done
+        gone = actions.Result(f"{other} is no longer listed", ok=False, gone=True, target=other)
+        app._start(lambda: (gone, None))
+        await wait_until(app, pilot, lambda: app.actions_done > before, "the answer")
+        assert has_pane(app)
+
+    drive(make_ctx(tmp_path), run)
+
+
 def test_actions_from_the_pane_act_on_the_panes_ticket(tmp_path: Path) -> None:
     seed_ok("AB-1")
     seed_ok("AB-2")
@@ -406,7 +431,7 @@ def test_s_exits_zero_with_the_start_result(tmp_path: Path) -> None:
         await wait_until(app, pilot, lambda: app._started is not None, "the selection")
         result.update(app.result())
 
-    drive(make_ctx(tmp_path), run)
+    drive(make_ctx(tmp_path), run, has_result_file=True)
     assert result == {
         "intent": "start",
         "selected": [{"key": "AB-1", "site": "main", "board": "zeta"}],
@@ -424,8 +449,25 @@ def test_s_releases_the_tuis_own_claim_when_it_selects(tmp_path: Path) -> None:
         await pilot.press("S")
         await wait_until(app, pilot, lambda: app._started is not None, "the selection")
 
-    drive(ctx, run)
+    drive(ctx, run, has_result_file=True)
     assert sql("SELECT 1 FROM claims") == []
+
+
+def test_s_without_a_result_file_refuses_before_it_releases_anything(tmp_path: Path) -> None:
+    seed_ok("AB-1")
+    ctx = make_ctx(tmp_path)
+    add_claim("AB-1", holder=f"browse:{ctx.cfg.me_name}")
+    before = dump()
+
+    async def run(app: BrowseApp, pilot: Pilot[Any]) -> None:
+        await pilot.press("a")
+        await wait_until(app, pilot, lambda: bool(app.state.rows), "rows")
+        await acted(app, pilot, "S")
+        assert status(app) == "S needs --result-file"
+        assert app._started is None and not app._cancel.is_set()
+
+    drive(ctx, run)
+    assert dump() == before
 
 
 def test_s_on_a_ticket_failing_a_hard_rule_shows_an_error_and_stays(tmp_path: Path) -> None:
@@ -440,7 +482,7 @@ def test_s_on_a_ticket_failing_a_hard_rule_shows_an_error_and_stays(tmp_path: Pa
         assert status(app) == "main:AB-1 cannot be started: it is claimed"
         assert app._started is None and not app._cancel.is_set()
 
-    drive(make_ctx(tmp_path), run)
+    drive(make_ctx(tmp_path), run, has_result_file=True)
     assert dump() == before
 
 
@@ -454,7 +496,7 @@ def test_s_on_a_skipped_ticket_is_refused(tmp_path: Path) -> None:
         await acted(app, pilot, "S")
         assert "cannot be started: it is skipped" in status(app)
 
-    drive(make_ctx(tmp_path), run)
+    drive(make_ctx(tmp_path), run, has_result_file=True)
 
 
 # -- ctrl+r ------------------------------------------------------------------------------------

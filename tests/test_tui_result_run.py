@@ -166,7 +166,9 @@ def test_without_the_flag_nothing_is_written(
 
     async def script(app: tui_app.BrowseApp, pilot: Any) -> None:
         await pilot.press("S")
-        await poll_until(lambda: app._cancel.is_set(), "the exit")
+        await poll_until(lambda: "needs --result-file" in app.message, "the refusal")
+        assert not app._cancel.is_set() and app._started is None
+        await pilot.press("q")
 
     original: Any = tui_app.BrowseApp.run
 

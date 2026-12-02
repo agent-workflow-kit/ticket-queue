@@ -9,6 +9,10 @@ writes to the ticket system. ``--dry-run`` runs the same code and rolls the tran
 The ``--force`` human-only test runs in ``cli._run`` before this handler; here ``forced`` is true
 only when the override was needed (the claim's holder differs from ``--holder``).
 
+The TUI's ``U`` sets ``args.expect_claim`` (the holder and labels its dialog showed) in process,
+never from the command line: a different live claim in this transaction is refused
+(``holder_mismatch``).
+
 The ``post-release`` outbox event (in ``claims.log_release``), then ``post-auto-skip`` with
 ``caused_by`` the first, are enqueued in this transaction in ``_log``, right after the ``release``
 and ``auto_skip`` log records (the last step before the commit, after every database write).
@@ -107,6 +111,9 @@ def _transaction(tx: Tx, ctx: Context) -> dict[str, Any]:
         if claims.is_hidden(conn, ctx, t_site, t_key):  # echoed as typed, like unclaimed
             return _unchanged(conn, ctx, site, key, named=False)
         return _unchanged(conn, ctx, t_site, t_key, count=_failures(conn, t_site, t_key))
+    expected = getattr(args, "expect_claim", None)  # set in process only (the TUI's ``U``)
+    if expected is not None and (record.holder, tuple(record.labels)) != expected:
+        raise _changed(t_key)  # a claim other than the one shown: nothing is released
     mismatch = record.holder != args.holder  # a holderless claim never matches a given holder
     if mismatch and not args.force:
         raise _mismatch(t_key)
@@ -153,6 +160,15 @@ def _mismatch(key: str) -> TqError:
         "refused",
         f"the claim on {key} is held by another holder: release it with its --holder",
         reason="holder_mismatch",
+        details={"key": key},
+    )
+
+
+def _changed(key: str) -> TqError:
+    return TqError(
+        "refused",
+        f"the claim on {key} changed since it was shown",
+        reason="holder_mismatch",  # in process only: the TUI maps it to "the claim changed"
         details={"key": key},
     )
 

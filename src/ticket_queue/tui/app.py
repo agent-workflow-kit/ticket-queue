@@ -90,9 +90,11 @@ class BrowseApp(App[int]):
         board: str | None = None,
         focus: str | None = None,
         interval: float | None = None,
+        has_result_file: bool = False,
     ) -> None:
         super().__init__(ansi_color=True)
         self.ctx = ctx
+        self.has_result_file = has_result_file  # ``S`` needs one (it ends the app with a result)
         self.boards = snapshot.board_names(ctx)
         default = ctx.cfg.browse.query or ""
         self.default_query = default
@@ -543,18 +545,24 @@ class BrowseApp(App[int]):
         self._acting = True
 
         def run() -> None:
+            delivered = False
             try:
-                result, payload = work()
-            except gateway.Cancelled:
-                raise
-            except Exception as exc:  # noqa: BLE001 - a failed action never ends the UI
-                result, payload = (
-                    actions.Result(
-                        f"action failed: internal error ({type(exc).__name__})", ok=False
-                    ),
-                    None,
-                )
-            self._deliver(self._acted, result, payload, on_done)
+                try:
+                    result, payload = work()
+                except gateway.Cancelled:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - a failed action never ends the UI
+                    result, payload = (
+                        actions.Result(
+                            f"action failed: internal error ({type(exc).__name__})", ok=False
+                        ),
+                        None,
+                    )
+                self._deliver(self._acted, result, payload, on_done)
+                delivered = True
+            finally:
+                if not delivered:  # a BaseException ended the worker: never stay busy
+                    self._acting = False
 
         self._run_thread(run, "action", exclusive=False)
 
@@ -572,7 +580,7 @@ class BrowseApp(App[int]):
             return  # ``S`` or a quit ended the app: nothing to show or re-read
         self._comment_epoch += 1
         self.comment_cache.clear()
-        if result.gone and self.detail is not None:
+        if result.gone and self.detail is not None and result.target == self.detail.ref:
             self.close_detail(result.message)
         else:
             self._set_notice(result.message)
@@ -598,6 +606,8 @@ class BrowseApp(App[int]):
             self._opened = payload
 
     def _select_work(self, t: actions.Target) -> tuple[actions.Result, object]:
+        if not self.has_result_file:  # before anything is released: S would write nothing
+            return actions.Result("S needs --result-file", ok=False), None
         try:  # the ids must satisfy the result schema before anything is released
             resultfile.build("start", [{"key": t.key, "site": t.site, "board": t.board}])
         except ValueError:
@@ -627,7 +637,10 @@ class BrowseApp(App[int]):
             try:
                 info = actions.claim_info(ctx, t)
             except actions.NotListed:
-                return actions.Result(actions.gone_message(t.ref), ok=False, gone=True), None
+                gone = actions.Result(
+                    actions.gone_message(t.ref), ok=False, gone=True, target=t.ref
+                )
+                return gone, None
             if info is None:
                 return actions.Result(f"{t.ref} is not claimed"), None
             return actions.Result(f"force-release {t.ref}?"), info
@@ -895,8 +908,12 @@ def run(
     leaves no file (the signals stay held while it is written; one that arrives meanwhile removes
     the file again before the exit 130 or 143).
     """
-    app = BrowseApp(ctx, board=board, focus=focus, interval=interval)
-    cli.hold_signals()  # SIGINT and SIGTERM are remembered; ``on_mount`` wakes the loop for them
+    app = BrowseApp(
+        ctx, board=board, focus=focus, interval=interval, has_result_file=result_file is not None
+    )
+    cli.hold_signals(
+        sticky=True
+    )  # SIGINT and SIGTERM are remembered; ``on_mount`` wakes the loop for them
     try:
         app.run()
         if result_file is not None and app.crash is None and not cli.signal_pending():
@@ -904,6 +921,8 @@ def run(
             if cli.signal_pending():
                 resultfile.discard(result_file, written)
     finally:
-        cli.release_signals()  # raises the remembered signal: exit 130 or 143, terminal restored
+        cli.release_signals(
+            final=True
+        )  # raises the remembered signal: exit 130 or 143, terminal restored
     if app.crash is not None:
         raise app.crash
