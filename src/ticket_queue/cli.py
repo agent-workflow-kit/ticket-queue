@@ -576,6 +576,7 @@ def _deferred_exit(code: int) -> int:
     return int(pending[0])
 
 
+# todo(#103): handle SIGHUP like SIGTERM (exit 129)
 @contextmanager
 def _signal_exits() -> Iterator[None]:
     """Turn SIGINT and SIGTERM into ``_Signalled`` (exit 130 and 143) for the main thread.

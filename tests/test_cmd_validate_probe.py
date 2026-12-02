@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -23,7 +24,7 @@ from tests.fakes import FakeBins
 from tests.helpers import ROOT, clean_env, validate_against
 from tests.refreshhelpers import log_records, rows
 from tests.rerankhelpers import config, seed_three
-from ticket_queue import probe, statedir
+from ticket_queue import probe, render, statedir
 
 
 def probe_run(
@@ -145,6 +146,15 @@ def test_command_probe_reports_each_failure_reason(
     assert checks["probe"]["ok"] is False and reason in checks["probe"]["message"]
 
 
+def test_a_rejected_output_still_reports_the_time_the_command_took(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = config(tmp_path, "import time\ntime.sleep(0.05)\nprint('not json')")
+    code, body, _ = probe_run(capsys, cfg)
+    assert code == 12 and body["probe"]["reason"] == "output_invalid"
+    assert body["probe"]["duration_ms"] > 0
+
+
 def test_a_hanging_command_is_a_deadline(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -207,6 +217,19 @@ def test_hostile_stderr_is_sanitized_in_the_message(
     message = json.loads(out)["checks"][-1]["message"]
     assert "\x1b" not in message and "\x07" not in message and "‮" not in message
     assert "\n" not in message and "second" not in message
+    assert render.sanitize_line("\x1b[31mred\x1b]0;title\x07 \u202eevil", max_chars=200) in message
+
+
+def test_a_long_stderr_line_is_cut_to_200_characters(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = config(tmp_path, "import sys\nsys.stderr.write('y' * 500)\nsys.exit(1)")
+    code, out = _raw(capsys, cfg)
+    assert code == 12
+    message = json.loads(out)["checks"][-1]["message"]
+    shown = render.sanitize_line("y" * 500, max_chars=200)
+    assert len(shown) == 200 and shown.endswith("\u2026")
+    assert message.endswith(": " + shown)
 
 
 def _raw(capsys: pytest.CaptureFixture[str], cfg: Path) -> tuple[int, str]:
@@ -224,6 +247,30 @@ def test_probe_text_output_names_the_probe(
     cfg = config(tmp_path, recorder(tmp_path))
     code, out, _ = run(capsys, cfg, "validate", "--probe")
     assert code == 0 and "ok   probe" in out
+    assert re.search(r"the sample was re-ranked in \d+ ms \(cost n/a, sandbox n/a\)", out), out
+
+
+def test_bundled_probe_text_output_reports_cost_and_sandbox(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
+) -> None:
+    from tests.cmdhelpers import run
+
+    cfg = rig(tmp_path, fakebin)
+    fakebin.scenario("claude-session", agent=agent(), cost_usd=0.25)
+    code, out, _ = run(capsys, cfg, "validate", "--probe")
+    assert code == 0
+    assert re.search(r"re-ranked in \d+ ms \(cost 0\.25, sandbox active\)", out), out
+
+
+def test_probe_with_dry_run_is_a_usage_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tests.cmdhelpers import run
+
+    cfg = config(tmp_path, recorder(tmp_path))
+    code, out, err = run(capsys, cfg, "validate", "--probe", "--dry-run")
+    assert code == 2 and "--dry-run does not apply to validate" in out + err
+    assert not (tmp_path / "stdin.json").exists()
 
 
 # --- no state change --------------------------------------------------------------------------
@@ -287,6 +334,9 @@ def test_hidden_tickets_do_not_change_the_probe(
     stdin_second = json.loads((tmp_path / "stdin.json").read_text())
     for body in (first, second):
         body["probe"]["duration_ms"] = 0
+        for check in body["checks"]:
+            if check["name"] == "probe":
+                check["message"] = re.sub(r"\d+ ms", "N ms", check["message"])
     assert first == second
     stdin_first["run_id"] = stdin_second["run_id"] = ""
     assert stdin_first == stdin_second
@@ -407,10 +457,13 @@ def test_a_disabled_rerank_is_still_probed_when_asked(
 # --- processes --------------------------------------------------------------------------------
 
 
-def start_cli(*args: str) -> subprocess.Popen[str]:
+def start_cli(*args: str, tmpdir: str | None = None) -> subprocess.Popen[str]:
+    env = clean_env(Path(os.environ["HOME"]))
+    if tmpdir is not None:
+        env["TMPDIR"] = tmpdir  # clean_env drops it; the probe's directory must land here
     return subprocess.Popen(
         [sys.executable, "-m", "ticket_queue", *args],
-        env=clean_env(Path(os.environ["HOME"])),
+        env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -439,11 +492,11 @@ def test_a_signal_mid_probe_cleans_up_and_leaves_no_session(
 ) -> None:
     cfg = rig(tmp_path, fakebin)
     fakebin.scenario("claude-session", agent=agent(), exec_hold=60)
-    env_tmp = str(probe_tmp)
-    os.environ["TMPDIR"] = env_tmp
-    proc = start_cli("--config", str(cfg), "validate", "--probe", "--json")
+    proc = start_cli("--config", str(cfg), "validate", "--probe", "--json", tmpdir=str(probe_tmp))
     try:
         (pid,) = fakebin.wait_ready("claude-session")
+        # the child really uses the private TMPDIR: its probe directory is there while it runs
+        assert [e.name.startswith("tq-probe-") for e in probe_tmp.iterdir()] == [True]
         proc.send_signal(sig)
         code, _, _ = finish(proc)
     finally:
@@ -456,14 +509,21 @@ def test_a_signal_mid_probe_cleans_up_and_leaves_no_session(
     assert counts() == [[(0,)], [(0,)], [(0,)], [(0,)]]
 
 
-def test_a_real_rerank_runs_while_a_probe_is_in_flight(
+def test_a_real_rerank_is_not_blocked_by_a_started_probe(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
 ) -> None:
+    """The probe holds no lease and counts no start; its exec is running when the real run begins.
+
+    The fake offers no release handshake, so overlap with the probe's end is not asserted: only
+    that the probe's session is working (ready) before the real re-rank starts and that the real
+    run takes its lease and counts its own start regardless.
+    """
     cfg = rig(tmp_path, fakebin)
     fakebin.scenario("claude-session", agent=agent(), exec_hold=2)
     proc = start_cli("--config", str(cfg), "validate", "--probe", "--json")
     try:
         fakebin.wait_ready("claude-session")
+        assert [s["state"] for s in fake_sessions(fakebin)] == ["working"]
         code, body = run_json(capsys, cfg, "rerank")
         assert code == 0, body
         pcode, out, err = finish(proc)
@@ -488,6 +548,8 @@ def test_live_probe_with_a_real_claude_session(tmp_path: Path) -> None:
     home = os.environ.get("TQ_LIVE_HOME")
     if not tool_dir or not home or not (Path(tool_dir) / "claude-session").exists():
         pytest.skip("TQ_LIVE_CLAUDE_SESSION_DIR and TQ_LIVE_HOME are not set")
+    private_tmp = tmp_path / "tmpdir"
+    private_tmp.mkdir()
     cfg = tmp_path / "config.yaml"
     cfg.write_text(
         "ticketctl: {default_site: main}\nrerank: {enabled: true, timeout: 10m}\n"
@@ -500,6 +562,7 @@ def test_live_probe_with_a_real_claude_session(tmp_path: Path) -> None:
         "PATH": f"{tool_dir}{os.pathsep}/usr/bin{os.pathsep}/bin",
         "XDG_STATE_HOME": str(tmp_path / "state"),
         "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        "TMPDIR": str(private_tmp),
     }
     proc = subprocess.run(
         [sys.executable, "-m", "ticket_queue", "--config", str(cfg)]
@@ -507,5 +570,8 @@ def test_live_probe_with_a_real_claude_session(tmp_path: Path) -> None:
         env=env, capture_output=True, text=True, timeout=900, check=False, cwd=ROOT,
     )  # fmt: skip
     body = json.loads(proc.stdout)
+    validate_against("cli/validate.json", body)
     assert body["probe"]["probe_ok"] is True, body
-    assert isinstance(body["probe"]["sandbox_active"], bool | None)
+    assert isinstance(body["probe"]["cost_usd"], float) and body["probe"]["cost_usd"] > 0
+    assert isinstance(body["probe"]["sandbox_active"], bool)
+    assert [p.name for p in private_tmp.iterdir() if p.name.startswith("tq-probe-")] == []
