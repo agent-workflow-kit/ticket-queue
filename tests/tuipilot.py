@@ -28,15 +28,16 @@ async def idle(app: BrowseApp, pilot: Pilot[Any]) -> None:
     await pilot.pause()
 
 
-async def settle_workers(app: BrowseApp) -> None:
+async def settle_workers(app: BrowseApp, *, deadline: float | None = None) -> None:
     """Wait until no worker is pending or running (a bounded deadline).
 
     Textual's ``wait_for_complete`` raises ``WorkerCancelled`` when a worker is cancelled during
     the wait, which ``BrowseApp.reload`` does on purpose (a newer read replaces the older one).
     Here a cancelled worker counts as settled, a worker that raised still fails the test with its
-    ``WorkerFailed``, and a worker still running at the deadline fails with its name.
+    ``WorkerFailed``, and a worker still running at the deadline fails with its name. ``deadline``
+    (seconds) defaults to ``DEADLINE_S``, read at call time.
     """
-    end = time.monotonic() + DEADLINE_S
+    end = time.monotonic() + (DEADLINE_S if deadline is None else deadline)
     while True:
         active = active_workers(app)
         if not active:
@@ -51,13 +52,15 @@ async def settle_workers(app: BrowseApp) -> None:
             continue
         # Separate tasks: a timeout must not cancel the workers' own tasks by cancelling a wait.
         waits = [asyncio.ensure_future(w.wait()) for w in running]
-        done, _ = await asyncio.wait(waits, timeout=left)
+        done, pending = await asyncio.wait(waits, timeout=left, return_when=asyncio.FIRST_COMPLETED)
         failure: BaseException | None = None
         for task in done:
             exc = task.exception()
             if exc is not None and not isinstance(exc, WorkerCancelled) and failure is None:
                 failure = exc
         if failure is not None:
+            for task in pending:  # never leave a sibling's exception unretrieved
+                task.add_done_callback(lambda t: t.cancelled() or t.exception())
             raise failure
 
 
