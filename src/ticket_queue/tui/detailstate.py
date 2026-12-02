@@ -110,6 +110,9 @@ class DetailState:
                 continue
             for text in self._body(name):
                 out.extend((w, False) for w in cells.wrap(text, width, max_chars=_PER_LINE))
+                if len(text) > _PER_LINE:
+                    more = f"({len(text) - _PER_LINE} more characters)"
+                    out.extend((w, False) for w in cells.wrap(more, width))
                 if len(out) >= MAX_PANE_LINES:
                     break
             out.append(("", False))

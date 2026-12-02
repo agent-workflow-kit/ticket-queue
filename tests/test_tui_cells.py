@@ -103,3 +103,27 @@ def test_fit_and_pad_agree_with_the_cell_width_textual_uses(text: str, width: in
     cut = cells.fit(text, width, from_left=True)
     assert cell_len(cut) <= width
     assert cell_len(cells.pad(cut, width)) == width
+
+
+# -- wrap never overflows (round 1, R1) ----------------------------------------------------
+
+_FUZZ_PIECES = [
+    "a", "bc", "def", " ", " ", "  ", "\x00", "\x1b", "‮", "⁦", "́", "́́́́", "中", "文字", "[", "]",
+    "[b]", "\U0001f469‍\U0001f4bb", "\t",
+]  # fmt: skip
+
+
+def test_wrap_after_a_space_break_never_exceeds_the_width() -> None:
+    lines = cells.wrap("a bcdef\x00", 8)
+    assert all(cells.cell_len(x) <= 8 for x in lines), lines
+
+
+def test_wrap_fuzz_every_line_fits() -> None:
+    import random
+
+    rng = random.Random(40)
+    for _ in range(2000):
+        text = "".join(rng.choice(_FUZZ_PIECES) for _ in range(rng.randint(1, 25)))
+        width = rng.randint(3, 20)
+        for line in cells.wrap(text, width):
+            assert cells.cell_len(line) <= width, (text, width, line)

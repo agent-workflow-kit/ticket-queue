@@ -15,6 +15,7 @@ Detail pane), the history at ``HISTORY_MAX`` records.
 from __future__ import annotations
 
 import collections
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -122,12 +123,22 @@ def history_line(rec: dict[str, Any]) -> str:
     return _line(f"{rec.get('ts')} {event} {rec.get('actor')} {' '.join(extra)}".rstrip())
 
 
-def history(cfg: Any, site: str, key: str) -> list[str]:
-    """The last ``HISTORY_MAX`` log records of the ticket (claims, pins, moves, skips)."""
+def history(
+    cfg: Any, site: str, key: str, should_stop: Callable[[], bool] | None = None
+) -> list[str]:
+    """The last ``HISTORY_MAX`` log records of the ticket (claims, pins, moves, skips).
+
+    ``should_stop`` is checked per record: when it answers true the scan ends at once and the
+    result is empty (the caller is quitting; nothing is cached from it).
+    """
     kept: collections.deque[dict[str, Any]] = collections.deque(maxlen=HISTORY_MAX)
     records = LogFile.from_config(cfg).records()
     try:
+        # todo(#89): scan newest-to-oldest and stop at 30 matches / index by ticket; do not
+        # rescan the whole log on every open and refresh
         for rec in records:
+            if should_stop is not None and should_stop():
+                return []
             if rec.get("event") in HISTORY_EVENTS and rec.get("site") == site:
                 if rec.get("key") == key:
                     kept.append(rec)
@@ -138,7 +149,12 @@ def history(cfg: Any, site: str, key: str) -> list[str]:
     return [history_line(r) for r in kept] or ["(nothing recorded)"]
 
 
-def load(ctx: Context, ref: str, now: datetime | None = None) -> Detail | None:
+def load(
+    ctx: Context,
+    ref: str,
+    now: datetime | None = None,
+    should_stop: Callable[[], bool] | None = None,
+) -> Detail | None:
     """The detail of ``ref`` (``site:KEY``), or ``None`` when it is hidden or no longer stored."""
     when = now or datetime.now(UTC)
     if not store_exists():
@@ -164,7 +180,7 @@ def load(ctx: Context, ref: str, now: datetime | None = None) -> Detail | None:
         "description": _description(stored),
         "score": cmd_why.why_text(data).splitlines(),
         "links": _links(o),
-        "history": history(ctx.cfg, o["site"], o["key"]),
+        "history": history(ctx.cfg, o["site"], o["key"], should_stop),
     }
     return detail
 

@@ -470,7 +470,7 @@ class BrowseApp(App[int]):
             data: detail.Detail | None = None
             error = ""
             try:
-                data = detail.load(self.ctx, ref)
+                data = detail.load(self.ctx, ref, should_stop=self._cancel.is_set)
             except TqError as exc:
                 error = _safe(exc.message)
             except Exception as exc:  # noqa: BLE001 - a failed read never ends the UI

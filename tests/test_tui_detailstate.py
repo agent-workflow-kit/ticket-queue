@@ -113,3 +113,25 @@ def test_a_huge_section_is_windowed_not_all_wrapped() -> None:
     state = DetailState("main:AB-1", a_row(), set())
     state.set_data(loaded(description=["w " * 500] * 400))
     assert len(state.lines(10)) <= detail.MAX_PANE_LINES + 10
+
+
+@pytest.mark.parametrize("width", [3, 4])
+def test_a_narrow_pane_never_overflows_after_a_space_break(width: int) -> None:
+    state = DetailState("main:AB-1", a_row("a bcdef\x00"), set())
+    state.set_data(
+        loaded(description=["a bcdef\x00", "ab cdefgh ij\x00\x1b"], facts=["a bcdef\x00"])
+    )
+    for line, _ in state.lines(width):
+        assert cell_len(line) <= width, line
+
+
+def test_a_logical_line_over_the_wrap_cap_ends_with_a_count() -> None:
+    state = DetailState("main:AB-1", a_row(), set())
+    state.set_data(loaded(description=["x" * 4000 + "y" * 123]))
+    assert "(123 more characters)" in texts(state)
+
+
+def test_a_logical_line_at_the_wrap_cap_has_no_marker() -> None:
+    state = DetailState("main:AB-1", a_row(), set())
+    state.set_data(loaded(description=["x" * 4000]))
+    assert not any("more characters" in t for t in texts(state))

@@ -247,3 +247,50 @@ def test_reread_failure_raises_and_changes_nothing(tmp_path: Path, fakebin: Fake
     with pytest.raises(TqError):
         detail.reread(make_ctx(tmp_path), "main", "AB-1")
     assert dump() == before
+
+
+def test_history_stops_at_the_first_record_when_asked(tmp_path: Path) -> None:
+    from ticket_queue import logs
+    from ticket_queue.store import Store
+
+    seed_ok("AB-1")
+    ctx = make_ctx(tmp_path)
+    log = logs.LogFile.from_config(ctx.cfg)
+    with Store.open() as store, store.write() as tx:
+        for pos in (1, 2, 3):
+            tx.append_log(
+                log,
+                {
+                    "event": "pin", "actor": "human:t", "actor_source": "flag",
+                    "decision_ids": [], "key": "AB-1", "site": "main", "requested_keys": [],
+                    "labels": [], "tty": False, "pin_position": pos, "expires_at": None,
+                },
+            )  # fmt: skip
+    checks: list[int] = []
+
+    def stop() -> bool:
+        checks.append(1)
+        return True
+
+    assert detail.history(ctx.cfg, "main", "AB-1", should_stop=stop) == []
+    assert len(checks) == 1
+    assert len(detail.history(ctx.cfg, "main", "AB-1")) == 3
+
+
+def test_fourteen_comments_show_the_newest_ten_and_count_the_rest(
+    tmp_path: Path, fakebin: FakeBins
+) -> None:
+    bodies = [f"body{i:02d}" for i in range(14)]
+    scenario(fakebin, with_comments("AB-1", bodies))
+    got = detail.load_comments(make_ctx(tmp_path).cfg, "main", "AB-1")
+    text = "\n".join(got.lines)
+    assert "body03" not in text and "body04" in text and "body13" in text
+    assert got.lines[-1] == "(4 more comments)"
+
+
+def test_a_ticket_without_a_comments_block_has_no_comments(
+    tmp_path: Path, fakebin: FakeBins
+) -> None:
+    scenario(fakebin, ticket("AB-1"))
+    got = detail.load_comments(make_ctx(tmp_path).cfg, "main", "AB-1")
+    assert got.lines == ("(no comments)",) or list(got.lines) == ["(no comments)"]

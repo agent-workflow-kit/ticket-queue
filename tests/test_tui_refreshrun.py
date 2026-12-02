@@ -133,3 +133,40 @@ def test_a_set_event_cancels_without_recording_anything(tmp_path: Path, fakebin:
     assert result.cancelled and fakebin.argvs("ticketctl") == []
     assert gateway._cancel_event() is None  # the binding is undone on the way out
     assert rows("SELECT count(*) FROM leases")[0][0] == 0
+
+
+def test_a_callers_cancel_binding_is_restored_not_cleared(
+    tmp_path: Path, fakebin: FakeBins
+) -> None:
+    seed_pool(fakebin)
+    outer, inner = threading.Event(), threading.Event()
+    inner.set()
+    gateway.bind_cancel(outer)
+    try:
+        assert refreshrun.run(ctx_for(tmp_path), ["main"], inner).cancelled
+        assert gateway._cancel_event() is outer
+    finally:
+        gateway.bind_cancel(None)
+
+
+def test_a_quit_during_the_second_board_keeps_the_first_and_records_no_failure(
+    tmp_path: Path, fakebin: FakeBins, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ticket_queue import cmd_refresh
+
+    seed_pool(fakebin)
+    event = threading.Event()
+    real = cmd_refresh._run_board
+
+    def run_board(ctx, name, *args, **kwargs):  # noqa: ANN001, ANN202
+        result = real(ctx, name, *args, **kwargs)
+        if name == "main":
+            event.set()  # the quit arrives right after board 1 finished
+        return result
+
+    monkeypatch.setattr(cmd_refresh, "_run_board", run_board)
+    result = refreshrun.run(ctx_for(tmp_path), ["main", "second"], event)
+    assert result.cancelled
+    assert rows("SELECT count(*) FROM leases")[0][0] == 0
+    assert rows("SELECT count(*) FROM tickets WHERE key LIKE 'APP-%'")[0][0] > 0  # board 1 kept
+    assert rows("SELECT count(*) FROM tickets WHERE key LIKE 'BCK-%'")[0][0] == 0

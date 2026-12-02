@@ -75,7 +75,7 @@ def refresh_context(ctx: Context) -> Context:
 
 def run(ctx: Context, boards: list[str], cancel: threading.Event) -> RefreshResult:
     """Refresh ``boards`` (enabled, in config order). Never raises except ``Cancelled``'s peers."""
-    gateway.bind_cancel(cancel)
+    previous = gateway.bind_cancel(cancel)
     try:
         outcome = cmd_refresh.run_boards(refresh_context(ctx), boards)
     except gateway.Cancelled:
@@ -87,6 +87,6 @@ def run(ctx: Context, boards: list[str], cancel: threading.Event) -> RefreshResu
     except Exception as exc:  # noqa: BLE001 - a failed refresh never ends the UI
         return RefreshResult(f"refresh failed: internal error ({type(exc).__name__})", failed=True)
     finally:
-        gateway.bind_cancel(None)
+        gateway.bind_cancel(previous)
     entries = (outcome.data or {}).get("boards", [])
     return summarize([e for e in entries if isinstance(e, dict)])

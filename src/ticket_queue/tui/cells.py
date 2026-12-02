@@ -113,12 +113,13 @@ def _wrap_line(line: str, width: int) -> list[str]:
     used = 0
     for unit in _units(line, width):
         token, w = unit
-        if used + w > width:
+        dropped = False
+        while used + w > width:  # a break can leave words that still do not leave room
             space = next((i for i in range(len(cur) - 1, -1, -1) if cur[i][0] == " "), None)
             if token == " ":
                 out.append("".join(t for t, _ in cur))
-                cur, used = [], 0
-                continue
+                cur, used, dropped = [], 0, True
+                break
             if space is not None and space > 0:
                 out.append("".join(t for t, _ in cur[:space]))
                 cur = cur[space + 1 :]
@@ -126,6 +127,8 @@ def _wrap_line(line: str, width: int) -> list[str]:
                 out.append("".join(t for t, _ in cur))
                 cur = []
             used = sum(x for _, x in cur)
+        if dropped:
+            continue
         cur.append(unit)
         used += w
     out.append("".join(t for t, _ in cur))

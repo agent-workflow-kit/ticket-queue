@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from rich.cells import cell_len
 from textual.pilot import Pilot
 
 from tests.detailhelpers import comment_calls, scenario, with_comments
@@ -209,14 +210,16 @@ class Gate:
         self.gated = False
         monkeypatch.setattr(detail, "load", self.load)
 
-    def load(self, ctx: Any, ref: str, now: Any = None) -> Any:
+    def load(self, ctx: Any, ref: str, now: Any = None, should_stop: Any = None) -> Any:
         if self.gated:
             self.gated = False  # only the first call waits
             self.entered.set()
             if not self.event.wait(DEADLINE_S):
                 raise AssertionError("never released")
-            return self.real(ctx, ref, now)  # the answer of the old read, whatever changed since
-        return self.real(ctx, ref, now)
+            return self.real(
+                ctx, ref, now, should_stop
+            )  # the answer of the old read, whatever changed since
+        return self.real(ctx, ref, now, should_stop)
 
 
 async def until(pilot: Pilot[Any], condition: Any, what: str) -> None:
@@ -445,7 +448,7 @@ def test_every_field_of_a_hostile_ticket_is_printable_at_every_width(
 
     for text in drive(make_ctx(tmp_path), run, size=(width, 9)):
         for line in text.split("\n"):
-            assert len(line) <= width
+            assert cell_len(line) <= width
             assert all(unicodedata.category(c) not in BAD for c in line), repr(line)
 
 

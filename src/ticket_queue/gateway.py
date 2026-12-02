@@ -209,9 +209,14 @@ class Cancelled(BaseException):
 _cancel_local = threading.local()
 
 
-def bind_cancel(event: threading.Event | None) -> None:
-    """From now on every call of the *calling thread* stops when ``event`` is set (None: unbind)."""
+def bind_cancel(event: threading.Event | None) -> threading.Event | None:
+    """From now on every call of the *calling thread* stops when ``event`` is set (None: unbind).
+
+    Returns the binding it replaced, so a caller can restore it.
+    """
+    previous = getattr(_cancel_local, "event", None)
     _cancel_local.event = event
+    return previous
 
 
 def _cancel_event() -> threading.Event | None:
@@ -498,12 +503,17 @@ def _communicate(
                 key.data.extend(chunk)
                 if len(out) + len(err) > max_output:
                     return "output_too_large"
-        remaining = deadline - time.monotonic()
-        try:
-            proc.wait(timeout=max(remaining, 0.0))
-        except subprocess.TimeoutExpired:
-            return "deadline"
-        return None
+        while True:  # the pipes are closed: wait for the leader, still noticing a cancel
+            if cancel is not None and cancel.is_set():
+                return "cancelled"
+            remaining = deadline - time.monotonic()
+            try:
+                proc.wait(timeout=min(_POLL, max(remaining, 0.0)))
+            except subprocess.TimeoutExpired:
+                if remaining <= _POLL:
+                    return "deadline"
+                continue
+            return None
     finally:
         sel.close()
 
