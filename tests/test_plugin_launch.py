@@ -261,6 +261,40 @@ def test_the_hash_does_not_confuse_where_a_name_ends(plugin: Path) -> None:
     assert plugin_dir_hash(plugin) != one
 
 
+def _manifest_path(plugin: Path) -> Path:
+    path = plugin / ".claude-plugin" / "plugin.json"
+    path.parent.mkdir(exist_ok=True)
+    return path
+
+
+def test_the_hash_ignores_the_manifest_version_only(plugin: Path) -> None:
+    path = _manifest_path(plugin)
+    path.write_text('{\n  "name": "p",\n  "version": "0.1.0",\n  "description": "d"\n}\n')
+    before = plugin_dir_hash(plugin)
+    path.write_text('{\n  "name": "p",\n  "version": "9.9.9",\n  "description": "d"\n}\n')
+    assert plugin_dir_hash(plugin) == before  # a release bump does not invalidate stored results
+    path.write_text('{\n  "name": "p",\n  "version": "9.9.9",\n  "description": "e"\n}\n')
+    assert plugin_dir_hash(plugin) != before  # any other manifest change still does
+    path.write_text('{\n  "name": "q",\n  "version": "0.1.0",\n  "description": "d"\n}\n')
+    assert plugin_dir_hash(plugin) != before
+
+
+def test_the_hash_still_follows_a_version_line_elsewhere(plugin: Path) -> None:
+    other = plugin / "skills" / "rank-tickets" / "SKILL.md"
+    before = plugin_dir_hash(plugin)
+    other.write_bytes(other.read_bytes() + b'"version": "1.0.0"\n')
+    assert plugin_dir_hash(plugin) != before
+
+
+@pytest.mark.parametrize("raw", [b"not json", b"[1]", b'{"version": 3}', b"\xff\xfe"])
+def test_an_odd_manifest_is_hashed_as_its_bytes(plugin: Path, raw: bytes) -> None:
+    path = _manifest_path(plugin)
+    path.write_bytes(raw)
+    before = plugin_dir_hash(plugin)
+    path.write_bytes(raw + b" ")
+    assert plugin_dir_hash(plugin) != before
+
+
 def test_the_hash_ignores_modes_and_mtimes(plugin: Path) -> None:
     before = plugin_dir_hash(plugin)
     skill = plugin / "skills" / "rank-tickets" / "SKILL.md"

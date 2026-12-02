@@ -21,6 +21,7 @@ give the marker. Each raises ``LaunchFailed``, which the re-rank runner reports 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import stat
@@ -40,6 +41,7 @@ MAX_ENTRIES = 5000  # a hostile directory cannot make the walk run without bound
 MAX_FILES = 500  # the hash walker's limits (interface.md, Slot contract)
 MAX_BYTES = 4 * 1024 * 1024
 SMALL_CAP = 64 * 1024
+MANIFEST_REL = ".claude-plugin/plugin.json"  # relative to the plugin directory
 FORBIDDEN_MANIFEST_KEYS = ("hooks", "mcpServers", "commands")
 FORBIDDEN_DIRS = ("hooks", "agents", "commands")
 
@@ -370,6 +372,8 @@ def plugin_dir_hash(path: Path) -> str:
                         )
                     data = _read_walked(name, dir_fd, rel, MAX_BYTES - total)
                     total += len(data)
+                    if rel == MANIFEST_REL:
+                        data = _without_manifest_version(data)
                     files.append((rel.encode("utf-8", "surrogateescape"), data))
                 else:
                     raise LaunchFailed(f"{_shown(rel)} is not a regular file or directory")
@@ -381,6 +385,23 @@ def plugin_dir_hash(path: Path) -> str:
         digest.update(_frame(rel_bytes))
         digest.update(_frame(data))
     return digest.hexdigest()
+
+
+def _without_manifest_version(data: bytes) -> bytes:
+    """The manifest bytes with only its ``version`` field dropped, canonically re-encoded.
+
+    The release job bumps the bundled manifest's version on every release; hashing it would make
+    every stored re-rank result miss once per release although no skill, profile or marker
+    changed. Anything that is not a JSON object with a string ``version`` is hashed as it is.
+    """
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return data
+    if not isinstance(doc, dict) or not isinstance(doc.get("version"), str):
+        return data
+    del doc["version"]
+    return b"manifest-without-version:" + json.dumps(doc, sort_keys=True).encode("utf-8")
 
 
 def _read_walked(name: str, dir_fd: int, rel: str, budget: int) -> bytes:

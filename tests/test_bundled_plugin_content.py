@@ -272,8 +272,32 @@ def test_the_placeholders_and_manifest_ship() -> None:
         assert (PLUGIN / path).is_file(), path
 
 
-def test_the_plugin_version_is_zero() -> None:
+def _manifest() -> dict[str, Any]:
     import json
 
-    manifest = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "0.0.0" and manifest["name"] == "ticket-queue"
+    return json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+
+
+def test_the_manifest_names_the_plugin() -> None:
+    assert _manifest()["name"] == "ticket-queue"
+
+
+def test_the_manifest_version_equals_the_package_version() -> None:
+    # The release job owns both (pyproject version_toml, manifest version_variables); a release
+    # configuration that stops bumping either one fails here before it ships.
+    import tomllib
+
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert _manifest()["version"] == pyproject["project"]["version"]
+
+
+def test_the_release_job_is_configured_to_bump_the_manifest() -> None:
+    import tomllib
+
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    release = pyproject["tool"]["semantic_release"]
+    assert release["version_toml"] == ["pyproject.toml:project.version"]
+    assert release["version_variables"] == ["plugin/.claude-plugin/plugin.json:version"]
+    # python-semantic-release rewrites a JSON key on one line as `"version": "<x>"`.
+    text = (PLUGIN / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")
+    assert re.search(r'^\s*"version": "[0-9]+\.[0-9]+\.[0-9]+"[,]?$', text, re.MULTILINE)
