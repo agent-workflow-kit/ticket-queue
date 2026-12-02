@@ -143,15 +143,23 @@ def _remove_tree(path: str) -> None:
 
 
 def run_command(
-    config: Rerank, doc: dict[str, Any], *, environ: Mapping[str, str] | None = None
+    config: Rerank,
+    doc: dict[str, Any],
+    *,
+    environ: Mapping[str, str] | None = None,
+    dropped: int = 0,
 ) -> CommandResult:
-    """Run ``config.command`` on the input document ``doc`` and validate what it prints."""
+    """Run ``config.command`` on the input document ``doc`` and validate what it prints.
+
+    ``dropped`` is how many candidates the caller already dropped to fit ``doc``; it is added to
+    the count a failure logs (``doc`` is already fitted, so the command itself drops none).
+    """
     if not config.command:
         raise ValueError("rerank.command is not set")
     source = os.environ if environ is None else environ
-    stdin, dropped = render_stdin(doc)  # DocumentError(input_invalid) propagates
+    stdin, cut = render_stdin(doc)  # DocumentError(input_invalid) propagates
     run_id: str = doc["run_id"]
-    given = [c["key"] for c in doc["candidates"] if c["key"] not in set(dropped)]
+    given = [c["key"] for c in doc["candidates"] if c["key"] not in set(cut)]
     timeout = parse_duration(config.timeout, "rerank.timeout").total_seconds()
     env = build_env(config.env_allowlist, source)
 
@@ -163,7 +171,7 @@ def run_command(
             message,
             run_id=run_id,
             duration_ms=int((time.monotonic() - started) * 1000),
-            dropped=len(dropped),
+            dropped=len(cut) + dropped,
             **kw,
         )
 
@@ -215,5 +223,5 @@ def run_command(
         )
     output = parse_output(data, run_id=run_id, keys=given, marker=None, source="command")
     return CommandResult(
-        output, stderr, tuple(dropped), run_id, int((time.monotonic() - started) * 1000)
+        output, stderr, tuple(cut), run_id, int((time.monotonic() - started) * 1000)
     )

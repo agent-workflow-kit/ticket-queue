@@ -1,15 +1,16 @@
 """The leftovers of crashed re-ranks (issue #32; docs/interface.md, Slot contract).
 
 Each re-rank run creates ``tmp/<run_id>.lock`` first, then ``tmp/<run_id>/``, and holds an
-exclusive ``flock`` on the lock file for its whole life. ``prune`` (and, TODO(#36), the start of
-each re-rank) sweeps by lock files: it takes ``tmp/<run>.lock`` with ``LOCK_NB`` and deletes
-``tmp/<run>/`` only while holding that lock (no age test; descriptor-based, no symlink followed); a
-lock file with no directory is removed. A run between its lock and its directory holds its lock,
-so it is skipped. A directory with no lock file is not ours to judge and is left alone.
+exclusive ``flock`` on the lock file for its whole life (``rerank.bundled``). ``prune`` and the
+start of each re-rank (after its lease) sweep by lock files: it takes ``tmp/<run>.lock`` with
+``LOCK_NB`` and deletes ``tmp/<run>/`` only while holding that lock (no age test;
+descriptor-based, no symlink followed); a lock file with no directory is removed. A run
+between its lock and its directory holds its lock, so it is skipped. A directory with no lock
+file is not ours to judge and is left alone.
 
-TODO(#36): a run that creates the lock file must ``flock`` it and then check that the path still
-names the same inode (this sweep checks it too), so a sweep between create and ``flock`` cannot
-remove a run's lock.
+A run that creates the lock file ``flock``s it and then checks with ``same_file`` that the path
+still names the same inode (this sweep checks it too), so a sweep between create and ``flock``
+cannot remove a run's lock.
 
 ``sweep_sessions`` stops and forgets the claude-session sessions of re-ranks whose ``rerank_until``
 label is in the past and whose lock is free. ``dry_run`` only counts.
@@ -44,7 +45,7 @@ def _open_tmp(state: Path) -> int | None:
         return None
 
 
-def _same(fd: int, name: str, dir_fd: int) -> bool:
+def same_file(fd: int, name: str, dir_fd: int) -> bool:
     """Whether the open lock file is still the one ``name`` names (a regular file)."""
     try:
         path = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
@@ -65,7 +66,7 @@ def _take(dir_fd: int, name: str) -> int | None:
     except OSError:
         os.close(fd)
         return None
-    if not _same(fd, name, dir_fd):
+    if not same_file(fd, name, dir_fd):
         os.close(fd)
         return None
     return fd

@@ -17,8 +17,10 @@ board's ``rerank`` lease (never with ``--dry-run``, which writes nothing, the le
 
 A failure never fails the command that triggered it: the deterministic order simply stays.
 
-TODO(#36): the bundled implementation (claude-session) is not wired; a run with no
-``rerank.command`` ends ``launch_failed`` here (``_run_slot``).
+The slot is the custom ``rerank.command`` (``runner``) or, with none, the bundled claude-session run
+(``bundled``). Each re-rank sweeps the leftovers of crashed runs after taking its lease
+(``rerank.sweep``): the run directories whose lock is free first, the expired sessions just before
+the run is counted as started (a skipped run sweeps no sessions).
 """
 
 from __future__ import annotations
@@ -45,7 +47,7 @@ from ..cli import Context
 from ..exitcodes import TqError
 from ..store import Store, Tx
 from . import apply as rerank_apply
-from . import results, runner, triggers
+from . import bundled, results, runner, triggers
 from . import sweep as rerank_sweep
 from .errors import DocumentError
 from .input_doc import build_input, fit_input, input_hash
@@ -69,6 +71,7 @@ class BoardResult:
 class _Prepared:
     goals: str
     epics: list[str]
+    plugin_dir: Path | None  # the directory checked here; the run uses it, never another check
     plugin_hash: str | None
     marker: str | None
     input_hash: str
@@ -100,11 +103,13 @@ def _prepare(ctx: Context, name: str, keys: list[str]) -> _Prepared:
     rr = cfg.rerank
     goals = _goals(ctx, name)
     epics = list(cfg.boards[name].prioritized_epics)
+    plugin_dir: Path | None = None
     plugin_hash: str | None = None
     marker: str | None = None
     if rr.command is None:  # the bundled implementation: its plugin directory and marker
         try:
-            plugin_hash = plugin_check.plugin_dir_hash(plugin_check.check_launch_dir(rr))
+            plugin_dir = plugin_check.check_launch_dir(rr)
+            plugin_hash = plugin_check.plugin_dir_hash(plugin_dir)
             marker = plugin_check.effective_marker(rr)
         except plugin_check.LaunchFailed as err:
             raise _Unprepared("launch_failed", str(err)) from err
@@ -117,7 +122,7 @@ def _prepare(ctx: Context, name: str, keys: list[str]) -> _Prepared:
         )  # fmt: skip
     except DocumentError as err:
         raise _Unprepared(err.reason, str(err)) from err
-    return _Prepared(goals, epics, plugin_hash, marker, digest)
+    return _Prepared(goals, epics, plugin_dir, plugin_hash, marker, digest)
 
 
 def _result(board: str, outcome: str, reason: str | None, **more: Any) -> dict[str, Any]:
@@ -292,6 +297,9 @@ def _run(
     assert lease is not None
     if failure is None:
         assert doc is not None and prepared is not None
+        # the expired sessions of dead runs go just before a run starts: not for a skipped run
+        _, session_notes = rerank_sweep.sweep_sessions(cfg, store.directory, now)
+        notes.extend(session_notes)
         with store.write() as tx:  # the run counts as started, whatever happens next
             lease.assert_held(tx)
             at = clock()
@@ -303,7 +311,7 @@ def _run(
             state = triggers.started(state, at, run_id)
             results.set_state(tx, board, state)
         try:
-            outcome = _run_slot(ctx, doc)
+            outcome = _run_slot(ctx, doc, store.directory, prepared, clock(), len(dropped))
         except CommandFailure as err:
             failure = (err.reason, err.log_fields())
             notes.append(f"re-rank of board {board} failed: {err.reason}")
@@ -312,20 +320,25 @@ def _run(
             notes.append(f"re-rank of board {board} failed: {err.reason}")
         else:
             done = clock()
+            sandbox_active = getattr(outcome, "sandbox_active", None)
+            cost_usd = getattr(outcome, "cost_usd", None)
             with store.write() as tx:
                 lease.assert_held(tx)
                 results.save(
                     tx, board, prepared.input_hash, run_id, outcome.output,
                     now=done, ttl=grammars.parse_duration(rr.ttl, "rerank.ttl"),
-                    sandbox_active=None, duration_ms=outcome.duration_ms, cost_usd=None,
+                    sandbox_active=sandbox_active, duration_ms=outcome.duration_ms,
+                    cost_usd=cost_usd,
                 )  # fmt: skip
                 results.set_state(tx, board, triggers.after_success(state, run_id))
-                tx.append_log(log, _log_fields(ctx, board, {**outcome.log_fields()}, None))
+                # the slot got the fitted document, so only this run knows what was dropped
+                fields = {**outcome.log_fields(), "candidates_dropped": len(dropped)}
+                tx.append_log(log, _log_fields(ctx, board, fields, None))
             return BoardResult(
                 _result(
                     board, "ok", None, run_id=run_id,
-                    candidates_dropped=len(outcome.dropped), duration_ms=outcome.duration_ms,
-                    cost_usd=None, sandbox_active=None, **base,
+                    candidates_dropped=len(dropped), duration_ms=outcome.duration_ms,
+                    cost_usd=cost_usd, sandbox_active=sandbox_active, **base,
                 ),
                 notes=notes,
             )  # fmt: skip
@@ -367,13 +380,20 @@ def _failed_fields(reason: str, run_id: str, started: float, dropped: int) -> di
     }
 
 
-def _run_slot(ctx: Context, doc: dict[str, Any]) -> runner.CommandResult:
-    """Run the slot: the custom command, or (TODO(#36)) the bundled implementation."""
+def _run_slot(
+    ctx: Context,
+    doc: dict[str, Any],
+    state: Path,
+    prepared: _Prepared,
+    now: datetime,
+    dropped: int,
+) -> runner.CommandResult:
+    """Run the slot: the custom command, or the bundled claude-session run."""
     rr = ctx.cfg.rerank
     if rr.command is not None:
-        return runner.run_command(rr, doc)
-    raise CommandFailure(
-        "launch_failed",
-        "the bundled re-rank implementation is not available yet (issue #36)",
-        run_id=doc["run_id"],
-    )
+        return runner.run_command(rr, doc, dropped=dropped)
+    assert prepared.plugin_dir is not None  # the bundled slot always prepares its directory
+    return bundled.run(
+        ctx.cfg, doc, state=state, plugin_dir=prepared.plugin_dir, marker=prepared.marker,
+        now=now, plugin_hash=prepared.plugin_hash, dropped=dropped,
+    )  # fmt: skip
