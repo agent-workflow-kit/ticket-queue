@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from textual.pilot import Pilot
-from textual.worker import WorkerState
+from textual.worker import WorkerCancelled, WorkerState
 
 from ticket_queue.cli import Context
 from ticket_queue.tui.app import BrowseApp
@@ -24,8 +24,44 @@ DEADLINE_S = 20.0
 async def idle(app: BrowseApp, pilot: Pilot[Any]) -> None:
     """Flush the pilot's messages and wait for every running worker."""
     await pilot.pause()
-    await app.workers.wait_for_complete()
+    await settle_workers(app)
     await pilot.pause()
+
+
+async def settle_workers(app: BrowseApp, *, deadline: float | None = None) -> None:
+    """Wait until no worker is pending or running (a bounded deadline).
+
+    Textual's ``wait_for_complete`` raises ``WorkerCancelled`` when a worker is cancelled during
+    the wait, which ``BrowseApp.reload`` does on purpose (a newer read replaces the older one).
+    Here a cancelled worker counts as settled, a worker that raised still fails the test with its
+    ``WorkerFailed``, and a worker still running at the deadline fails with its name. ``deadline``
+    (seconds) defaults to ``DEADLINE_S``, read at call time.
+    """
+    end = time.monotonic() + (DEADLINE_S if deadline is None else deadline)
+    while True:
+        active = active_workers(app)
+        if not active:
+            return
+        left = end - time.monotonic()
+        running = [w for w in active if w.state == WorkerState.RUNNING]
+        if left <= 0:
+            names = ", ".join(f"{w.name or w.group}({w.state.name})" for w in active)
+            raise AssertionError(f"timed out: workers still running: {names}")
+        if not running:  # only pending ones: they start on the next loop turns
+            await asyncio.sleep(0)
+            continue
+        # Separate tasks: a timeout must not cancel the workers' own tasks by cancelling a wait.
+        waits = [asyncio.ensure_future(w.wait()) for w in running]
+        done, pending = await asyncio.wait(waits, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:  # the next pass makes fresh waits: never leave these unretrieved
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        failure: BaseException | None = None
+        for task in done:
+            exc = task.exception()
+            if exc is not None and not isinstance(exc, WorkerCancelled) and failure is None:
+                failure = exc
+        if failure is not None:
+            raise failure
 
 
 async def wait_until(
