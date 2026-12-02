@@ -12,7 +12,7 @@ from textual.pilot import Pilot
 from tests.manualhelpers import dump
 from tests.readhelpers import add_claim, add_pin, add_skip, seed_ok
 from tests.tuihelpers import make_ctx
-from tests.tuipilot import drive, screen_text, table_lines, wait_until
+from tests.tuipilot import drive, screen_text, settle_workers, table_lines, wait_until
 from ticket_queue.tui.app import BrowseApp
 
 
@@ -108,7 +108,7 @@ def test_left_and_right_scroll_columns_keeping_key_and_note(tmp_path: Path) -> N
         await pilot.press("right", "l", "l")
         scrolled = table_lines(app)[0]
         assert app.state.offset == 3
-        await app.workers.wait_for_complete()
+        await settle_workers(app)
         app.reload()
         await wait_until(app, pilot, lambda: app.loads >= 2, "a reload")
         assert app.state.offset == 3  # survives a refresh
