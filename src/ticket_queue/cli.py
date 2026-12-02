@@ -287,7 +287,7 @@ def _args_export(p: argparse.ArgumentParser) -> None:
 def _args_browse(p: argparse.ArgumentParser) -> None:
     p.add_argument("--focus", metavar="KEY", type=_TICKET, help="focus a ticket")
     _add_board(p)
-    # TODO(#39): the bounds of browse.refresh_interval are checked together with the config.
+    # The grammar is checked here; ``tui.options`` owns the bounds (0, or 5s to 1d).
     p.add_argument("--interval", metavar="D", type=_BROWSE_INTERVAL, help="refresh interval")
     p.add_argument("--result-file", metavar="PATH", help="write the result here")
 
@@ -400,6 +400,7 @@ HANDLERS["release"] = _lazy("cmd_release", "release")
 HANDLERS["claims"] = _lazy("cmd_claims", "claims")
 HANDLERS["prune"] = _lazy("cmd_prune", "prune")
 HANDLERS["rerank"] = _lazy("cmd_rerank", "rerank")
+HANDLERS["browse"] = _lazy("cmd_browse", "browse")
 for _name in ("pin", "unpin", "move", "skip", "unskip"):
     HANDLERS[_name] = _lazy("manual", _name)
 
@@ -531,7 +532,19 @@ class _Signalled(BaseException):
         self.name = name
 
 
-_held: dict[str, Any] = {"on": False, "pending": None}
+_held: dict[str, Any] = {"on": False, "pending": None, "notify": None}
+
+
+def notify_on_signal(notify: Callable[[], None] | None) -> None:
+    """While signals are held, call ``notify`` (from the handler) when the first one arrives.
+
+    ``browse`` uses it to wake its event loop: an exception raised from a handler inside a loop
+    step is stored on the task or logged and dropped by asyncio, so the app would never exit.
+    A signal that already arrived calls ``notify`` at once. ``None`` removes it.
+    """
+    _held["notify"] = notify
+    if notify is not None and _held["pending"] is not None:
+        notify()
 
 
 def hold_signals() -> None:
@@ -551,6 +564,7 @@ def release_signals() -> None:
     retry's reads) could not interrupt the command.
     """
     _held["on"] = False
+    _held["notify"] = None
     pending = _held["pending"]
     if pending is not None:
         _held["pending"] = None
@@ -590,13 +604,16 @@ def _signal_exits() -> Iterator[None]:
             if _held["on"]:
                 if _held["pending"] is None:
                     _held["pending"] = (code, name)
+                    notify = _held["notify"]
+                    if notify is not None:
+                        notify()
                 return
             _raise_signalled(code, name)
 
         return handle
 
     previous: dict[int, Any] = {}
-    _held.update(on=False, pending=None)
+    _held.update(on=False, pending=None, notify=None)
     try:
         for signum, code, name in (
             (signal.SIGINT, EXIT_SIGINT, "SIGINT"),
@@ -612,7 +629,7 @@ def _signal_exits() -> Iterator[None]:
     finally:
         for signum, old in previous.items():
             signal.signal(signum, old)
-        _held.update(on=False, pending=None)
+        _held.update(on=False, pending=None, notify=None)
 
 
 def _before_double_dash(argv: Sequence[str]) -> Iterator[str]:

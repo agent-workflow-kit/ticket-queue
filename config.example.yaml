@@ -98,7 +98,7 @@ hidden:                           # glob lists (* and ?, at most 100 patterns ea
   labels: []
 
 browse:
-  refresh_interval: 120s          # automatic refresh in the TUI; 0 turns it off
+  refresh_interval: 120s          # automatic refresh in the TUI; 0 turns it off, else 5s to 1d
   detail_collapsed: []            # facts, description, score, links, comments, history
   query: null                     # default query; the TUI writes it to config.d/90-browse-query.yaml next to this file, which overrides this key
 

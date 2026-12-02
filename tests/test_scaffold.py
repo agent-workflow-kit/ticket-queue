@@ -54,7 +54,7 @@ class Recorder(importlib.abc.MetaPathFinder):
             attempts.append(name)
             # Raise so nothing from textual ever lands in sys.modules (which
             # would hide later imports from this finder).
-            raise ImportError(name)
+            raise ImportError(name, name=name)
         return None
 
 sys.meta_path.insert(0, Recorder())

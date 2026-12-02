@@ -96,6 +96,7 @@ IMPLEMENTED = {
     "unskip",
     "prune",
     "rerank",
+    "browse",
 }
 
 
@@ -112,9 +113,16 @@ def test_unimplemented_command_exits_12_not_implemented(
     assert err.startswith("ticket-queue: error:")
 
 
+def stand_in(monkeypatch: pytest.MonkeyPatch, key: str = "browse") -> None:
+    """Every command has landed: put the not-implemented stand-in back for one of them."""
+    spec = next(s for s in cli.SPECS if s.key == key)
+    monkeypatch.setitem(cli.HANDLERS, key, cli._not_implemented(spec))
+
+
 def test_not_implemented_without_json_prints_only_stderr(
-    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    stand_in(monkeypatch)
     code, out, err = run_main(["browse"], capsys)
     assert (code, out) == (12, "")
     assert "not implemented" in err
@@ -542,6 +550,7 @@ def test_outcome_rejects_other_exit_codes() -> None:
 def test_error_with_quiet_still_prints(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    stand_in(monkeypatch)
     code, out, err = run_main(["browse", "--quiet", "--json"], capsys)
     assert code == 12
     assert json.loads(out)["error"]["code"] == "not_implemented"
@@ -617,9 +626,12 @@ def test_real_process_exit_2(tmp_path: Path) -> None:
 
 
 def test_real_process_exit_12(tmp_path: Path) -> None:
-    proc = run_cli(["browse", "--json"], tmp_path)
+    # No command is left unimplemented; ``browse`` without the ``tui`` extra exits 12 as is.
+    from .test_cmd_browse import run_without_textual
+
+    proc = run_without_textual(["browse", "--json"], tmp_path)
     assert proc.returncode == 12
-    assert json.loads(proc.stdout)["error"]["code"] == "not_implemented"
+    assert json.loads(proc.stdout)["error"]["code"] == "tui_missing"
 
 
 def test_unused_exit_codes_are_not_produced() -> None:
@@ -671,6 +683,12 @@ def test_main_restores_signal_handlers(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 # --- review round 1 ----------------------------------------------------------------------------
+
+
+# Every command has landed: a real process gets the not-implemented stand-in for ``browse`` here.
+STAND_IN_BODY = (
+    "cli.HANDLERS['browse'] = cli._not_implemented(next(s for s in cli.SPECS if s.key == 'browse'))"
+)
 
 
 def run_code(
@@ -817,7 +835,7 @@ def test_closed_stdout_pipe_keeps_the_exit_code(tmp_path: Path) -> None:
     read_fd, write_fd = os.pipe()
     os.close(read_fd)
     try:
-        proc = run_code(tmp_path, "", "['browse', '--json']", stdout=write_fd)
+        proc = run_code(tmp_path, STAND_IN_BODY, "['browse', '--json']", stdout=write_fd)
     finally:
         os.close(write_fd)
     assert proc.returncode == 12
@@ -826,7 +844,7 @@ def test_closed_stdout_pipe_keeps_the_exit_code(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("closed", ["1", "2"])
 def test_closed_standard_stream_keeps_the_exit_code(tmp_path: Path, closed: str) -> None:
-    proc = run_code(tmp_path, "", "['browse', '--json']", shell_suffix=f"{closed}>&-")
+    proc = run_code(tmp_path, STAND_IN_BODY, "['browse', '--json']", shell_suffix=f"{closed}>&-")
     assert proc.returncode == 12
     assert "Traceback" not in proc.stderr
 
