@@ -31,7 +31,7 @@ from datetime import UTC, datetime
 from fractions import Fraction
 from typing import Any
 
-from .. import render
+from .. import grammars, render
 from ..config_model import Rerank
 from ..ordering import Candidate
 from ..scoring import (
@@ -74,7 +74,11 @@ def _invalid(message: str) -> DocumentError:
 
 
 def is_key(value: object) -> bool:
-    return isinstance(value, str) and len(value) <= 64 and _KEY.fullmatch(value) is not None
+    return (
+        isinstance(value, str)
+        and len(value) <= grammars.KEY_MAX
+        and _KEY.fullmatch(value) is not None
+    )
 
 
 # -- fields -------------------------------------------------------------------------------------

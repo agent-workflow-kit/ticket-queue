@@ -19,6 +19,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from tests.helpers import ROOT, SCHEMAS
 from ticket_queue import config_model, grammars
+from ticket_queue.rerank import input_doc
 
 # Keywords that bound a value; a difference in any of them is a disagreement. ``description`` and
 # friends are prose and never compared.
@@ -59,7 +60,11 @@ def _resolve(node: Any, fname: str, docs: dict[str, Any]) -> Any:
             fname = posixpath.normpath(posixpath.join(posixpath.dirname(fname), file_part))
             assert fname in docs, f"unresolvable $ref {node['$ref']}"
         target = docs[fname]
-        for part in [p for p in pointer.split("/") if p]:
+        for raw_part in [p for p in pointer.split("/") if p]:
+            part = raw_part.replace("~1", "/").replace("~0", "~")  # RFC 6901 unescape
+            assert isinstance(target, dict) and part in target, (
+                f"unresolvable $ref {node['$ref']}: no {part!r}"
+            )
             target = target[part]
         node = target
     return node
@@ -69,9 +74,18 @@ def _bounds(node: dict[str, Any]) -> dict[str, Any]:
     return {k: node[k] for k in BOUNDS if k in node}
 
 
-def _normalize(pattern: str) -> str:
-    """Make ``[A-Za-z]`` and ``[A-Z]`` compare equal: letter case is not a bound of the grammar."""
-    return pattern.replace("A-Za-z", "A-Z")
+# The two spellings of the key grammar: stored upper-case, and as typed in config (any case).
+KEY_PATTERN = "^[A-Z][A-Z0-9_]*-[0-9]+$"
+KEY_INPUT_PATTERN = "^[A-Za-z][A-Za-z0-9_]*-[0-9]+$"
+KEY_SPELLINGS = (KEY_PATTERN, KEY_INPUT_PATTERN)
+
+
+def _looks_like_key(pattern: str) -> bool:
+    """A pattern that ends in the key grammar's number tail, bare or anchored.
+
+    The site-qualified ``ref`` ends the same way but is bounded separately (site + 1 + key).
+    """
+    return re.search(r"-\[0-9\]\+\$?$", pattern) is not None and ":" not in pattern
 
 
 def _walk(node: Any, path: str = "#"):
@@ -92,6 +106,9 @@ def test_every_ref_resolves() -> None:
             if "$ref" in node:
                 _resolve(node, name, docs)
                 count += 1
+                # _resolve ignores siblings of $ref, so a bound written next to one would never
+                # be compared anywhere: forbid it.
+                assert not [k for k in BOUNDS if k in node], f"{name}: bound beside $ref {node}"
     assert count > 20
 
 
@@ -120,29 +137,33 @@ def test_string_nodes_with_the_same_pattern_have_the_same_length_bounds() -> Non
             if node.get("type") != "string" or "pattern" not in node:
                 continue
             lens = (node.get("minLength"), node.get("maxLength"))
-            groups[_normalize(node["pattern"])][lens].append(f"{fname}{path}")
+            groups[node["pattern"]][lens].append(f"{fname}{path}")
     assert any("-[0-9]+$" in p for p in groups), "the key grammar was not found"
     bad = {p: {str(k): v[:3] for k, v in g.items()} for p, g in groups.items() if len(g) > 1}
     assert not bad, f"one pattern, different length bounds: {json.dumps(bad, indent=1)}"
 
 
-def _key_defs() -> dict[str, dict[str, Any]]:
-    """Every ticket-key typed definition: the key grammar, in either letter case."""
+def _key_nodes() -> dict[str, dict[str, Any]]:
+    """Every string node, inline or behind a ``$ref``, whose pattern looks like a ticket key."""
     docs = _schemas()
     out: dict[str, dict[str, Any]] = {}
     for fname, doc in docs.items():
-        for def_name, node in doc.get("$defs", {}).items():
-            node = _resolve(node, fname, docs)
-            if _normalize(node.get("pattern", "")) == "^[A-Z][A-Z0-9_]*-[0-9]+$":
-                out[f"{fname}:{def_name}"] = node
+        for path, raw in _walk(doc):
+            node = _resolve(raw, fname, docs)
+            if node.get("type") == "string" and _looks_like_key(node.get("pattern", "")):
+                out[f"{fname}{path}"] = node
     return out
 
 
-def test_key_definitions_are_bounded_by_the_runtime_key_max() -> None:
-    defs = _key_defs()
-    assert {"defs.json:key", "defs.json:key_input", "config.json:key_input"} <= set(defs)
-    for where, node in defs.items():
+def test_every_key_node_has_a_known_grammar_and_the_runtime_key_max() -> None:
+    nodes = _key_nodes()
+    assert len(nodes) > 10, "the key nodes were not found"
+    for where, node in nodes.items():
+        assert node["pattern"] in KEY_SPELLINGS, f"{where}: {node['pattern']}"
         assert node.get("maxLength") == grammars.KEY_MAX, where
+    assert {n["pattern"] for n in nodes.values()} == set(KEY_SPELLINGS)
+    named = {f"{f}:{k}" for f, d in _schemas().items() for k in d.get("$defs", {})}
+    assert {"defs.json:key", "defs.json:key_input", "config.json:key_input"} <= named
 
 
 def test_site_qualified_ref_bound_is_site_plus_key() -> None:
@@ -163,7 +184,8 @@ def test_docs_state_the_runtime_key_max() -> None:
 
 
 def _quoted_max(pattern: str) -> int:
-    m = re.search(r"\{0,(\d+)\}\$$", pattern)
+    """The first ``{0,N}`` of the pattern, plus the leading character."""
+    m = re.search(r"\{0,(\d+)\}", pattern)
     assert m, pattern
     return int(m.group(1)) + 1
 
@@ -172,6 +194,19 @@ def test_site_and_board_patterns_match_the_runtime_limits() -> None:
     docs = _schemas()["defs.json"]["$defs"]
     assert _quoted_max(docs["site_name"]["pattern"]) == grammars.SITE_MAX
     assert _quoted_max(docs["board_name"]["pattern"]) == grammars.BOARD_MAX
+    # the site part of the qualified ref carries the same bound
+    assert _quoted_max(docs["ref"]["pattern"]) == grammars.SITE_MAX
+
+
+@pytest.mark.parametrize("text", ["A-1\n", " A-1", "A-1 ", "a-1"])
+def test_schema_key_patterns_and_runtime_reject_stray_characters(text: str) -> None:
+    # re.fullmatch, not jsonschema's `$`, which a trailing newline would satisfy.
+    assert re.fullmatch(KEY_PATTERN, text) is None
+    assert input_doc.is_key(text) is False
+    if text != "a-1":  # key_input takes any letter case
+        assert re.fullmatch(KEY_INPUT_PATTERN, text) is None
+        with pytest.raises(ValidationError):
+            TypeAdapter(config_model.KeyInput).validate_python(text)
 
 
 def test_project_key_bound_matches_the_runtime_model() -> None:
@@ -200,9 +235,11 @@ def test_runtime_key_input_counts_code_points_and_ascii_only() -> None:
     # A full-width letter is a single code point but never matches the ASCII grammar.
     with pytest.raises(ValidationError):
         adapter.validate_python("Ａ" * 10 + "-1")
-    # Multi-byte text cannot slip under a length bound by being short in code points.
+    # Non-ASCII letters never match, whatever the length (12 code points here, 128 below).
     with pytest.raises(ValidationError):
         adapter.validate_python("é" * 10 + "-1")
+    with pytest.raises(ValidationError):
+        adapter.validate_python("A" * 125 + "é-1")
 
 
 def _board_doc(field: str, key: str) -> dict[str, Any]:

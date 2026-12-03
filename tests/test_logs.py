@@ -672,3 +672,22 @@ def test_cli_export_does_not_echo_raw_hostile_bytes(tmp_path: Path) -> None:
     proc = run_cli(["export"], tmp_path)
     assert b"\x1b" not in proc.stdout.encode()
     assert proc.stdout.count("\n") == 1
+
+
+def _long_key(length: int) -> str:
+    return "A" * (length - 2) + "-1"
+
+
+@pytest.mark.parametrize("length", [64, 65, 128])
+def test_check_record_accepts_keys_up_to_the_runtime_max(length: int) -> None:
+    key = _long_key(length)
+    logs.check_record(full_record(key=key, requested_keys=[key]))
+
+
+@pytest.mark.parametrize("length", [129, 130])
+def test_check_record_refuses_keys_over_the_runtime_max(length: int) -> None:
+    key = _long_key(length)
+    with pytest.raises(InvalidRecord):
+        logs.check_record(full_record(key=key))
+    with pytest.raises(InvalidRecord):
+        logs.check_record(full_record(requested_keys=[key]))

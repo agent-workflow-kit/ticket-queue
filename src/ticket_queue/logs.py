@@ -216,7 +216,7 @@ def _counts(v: Any) -> bool:
     return isinstance(v, dict) and all(_int(0)(x) for x in v.values())
 
 
-_KEY = _str(r"[A-Z][A-Z0-9_]*-[0-9]+", 64)
+_KEY = _str(r"[A-Z][A-Z0-9_]*-[0-9]+", grammars.KEY_MAX)
 _BOARD = _str(r"[a-z][a-z0-9_-]{0,63}")
 _HOLDER = _str(r"[A-Za-z0-9._:/#@+=,-]{1,256}")
 _LABEL = _str(r"[a-z0-9][a-z0-9_.-]{0,63}=[A-Za-z0-9._:/#@+=,-]{0,256}")
