@@ -4,9 +4,9 @@
 the lease (a second holder makes a board ``already_running``, never an error), the failure table,
 the commit and the exit-code rules are the command's own. The re-rank step is off (the same
 ``no_rerank`` argument ``next --refresh`` passes: a re-rank takes minutes and belongs to its own
-key). The call installs no signal handler: the UI turns SIGINT and SIGTERM into a normal exit, and
-``cancel`` (an event the UI sets on quit) stops the call between two ticketctl calls by raising
-``gateway.Cancelled``, a ``BaseException`` that the lease's ``finally`` releases on.
+key). The call installs no signal handler: the UI turns SIGINT, SIGTERM and SIGHUP into a normal
+exit, and ``cancel`` (an event the UI sets on quit) stops the call between two ticketctl calls by
+raising ``gateway.Cancelled``, a ``BaseException`` that the lease's ``finally`` releases on.
 
 The result is a one-line message built from codes and board names only, passed through
 ``render.sanitize_line``; nothing a ticket says is in it.

@@ -42,6 +42,7 @@ from .. import (
     plugin_check,
     readview,
     refresh,
+    scratch,
 )
 from ..cli import Context
 from ..exitcodes import TqError
@@ -219,6 +220,7 @@ def _run(
     if lease is not None:
         _, tmp_notes = rerank_sweep.sweep_tmp(store.directory)
         notes.extend(tmp_notes)
+        scratch.sweep(clock())  # its notes belong to prune only (D-32); never raises
     now = clock()
     with store.read() as conn:
         view = readview.load(conn, ctx, now, [board], rerank=False)

@@ -4,7 +4,7 @@ One table, in code: ``ERROR_EXIT`` maps each ``error.code`` (a closed class per 
 ``schemas/defs.json`` ``error_code``) to its exit code and ``REASONS`` lists the ``error.reason``
 values each class may carry (``error_reason``). Exit 0 and 22 are results, not errors, and exit 12
 may also carry a normal output (``partial_results``); see ``cli.Outcome``. Codes 11, 13 and 14 to 19
-are not used in 0.x. 130 and 143 are the signal exits.
+are not used in 0.x. 129, 130 and 143 are the signal exits.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ ErrorCode = Literal[
 
 EXIT_OK = 0
 EXIT_NO_CANDIDATE = 22
+EXIT_SIGHUP = 129
 EXIT_SIGINT = 130
 EXIT_SIGTERM = 143
 

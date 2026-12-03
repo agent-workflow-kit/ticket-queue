@@ -7,6 +7,7 @@ nothing starts claude-session. The state and config directories are the isolated
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -997,3 +998,38 @@ def test_results_name_no_ticket_outside_the_run(
     assert stored is not None
     assert [e.key for e in stored.ranking] == ["AB-3", "AB-2", "AB-1"]
     assert stored.expires_at is not None and stored.expires_at > stored.validated_at
+
+
+def test_a_rerank_start_removes_stale_scratch_directories_and_keeps_young_ones(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = config(tmp_path)
+    seed_three()
+    root = Path(os.environ["TMPDIR"])
+    old = root / "tq-rerank-dead0000"
+    old.mkdir(mode=0o700)
+    os.utime(old, (946684800, 946684800))  # the year 2000
+    young = root / "tq-probe-live0000"
+    young.mkdir(mode=0o700)
+    code, _ = rerank_run(capsys, cfg)
+    assert code == 0
+    assert not old.exists() and young.exists()
+    assert list(root.glob("tq-rerank-*")) == []  # the run's own directory is gone as well
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory modes")
+def test_a_scratch_directory_that_cannot_be_swept_is_no_note_in_the_rerank_result(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = config(tmp_path)
+    seed_three()
+    stuck = Path(os.environ["TMPDIR"]) / "tq-rerank-dead0000"
+    stuck.mkdir(mode=0o700)
+    os.utime(stuck, (946684800, 946684800))  # the year 2000
+    stuck.chmod(0)  # the sweep cannot open it: a prune note, ignored in a re-rank
+    try:
+        code, out, err = run(capsys, cfg, "rerank", "--json")
+    finally:
+        stuck.chmod(0o700)
+    assert code == 0
+    assert "tq-rerank-dead0000" not in out + err

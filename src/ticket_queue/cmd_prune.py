@@ -20,7 +20,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from . import logs, manual, render, retention, statedir
+from . import logs, manual, render, retention, scratch, statedir
 from .cli import Context, Outcome
 from .rerank import sweep as rerank_sweep
 from .retention import State
@@ -95,10 +95,12 @@ def prune(ctx: Context) -> Outcome:
         (_run_dry if ctx.dry_run else _run_real)(store, st)
         counts = st.counts
         counts.tmp_dirs, tmp_notes = rerank_sweep.sweep_tmp(state, dry_run=ctx.dry_run)
+        scratch_dirs, scratch_notes = scratch.sweep(_now(), dry_run=ctx.dry_run)
+        counts.tmp_dirs += scratch_dirs
         counts.sessions, session_notes = rerank_sweep.sweep_sessions(
             ctx.cfg, state, _now(), dry_run=ctx.dry_run
         )
-        notes = [render.sanitize_line(n) for n in (*tmp_notes, *session_notes)]
+        notes = [render.sanitize_line(n) for n in (*tmp_notes, *scratch_notes, *session_notes)]
         if not ctx.dry_run:
             store.now = _now()
             with store.write() as tx:

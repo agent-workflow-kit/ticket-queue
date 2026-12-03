@@ -7,10 +7,11 @@ store itself; its actions run the commands' own code (``tui/actions``, issue #41
 ``--result-file`` when the app ends normally (``tui.app.run``).
 
 The terminal is restored on every way out: a normal quit, an exception (Textual restores it before
-the error reaches ``cli``) and SIGINT or SIGTERM. While the app runs ``cli`` holds both signals (it
-does not raise from the handler: asyncio would store the exception on a task or drop it, and the
-app would hang); the handler wakes the event loop, which exits the app through Textual's normal
-shutdown, and once ``app.run`` returns the held signal is raised: exit 130 or 143.
+the error reaches ``cli``) and SIGINT, SIGTERM or SIGHUP. While the app runs ``cli`` holds all three
+signals (it does not raise from the handler: asyncio would store the exception on a task or drop
+it, and the app would hang); the handler wakes the event loop, which exits the app through
+Textual's normal shutdown, and once ``app.run`` returns the held signal is raised: exit 130, 143
+or 129.
 """
 
 from __future__ import annotations

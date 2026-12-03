@@ -111,3 +111,48 @@ def test_sigint_mid_run_exits_130_and_leaves_the_results_table_and_leases_clean(
     assert rows("SELECT started FROM rerank_runs") == [(1,)]  # a started run counts
     assert [r for r in log_records() if r["event"] == "rerank"] == []
     seed_ok("AB-9")  # the store is writable and consistent afterwards
+
+
+def test_sighup_mid_run_exits_129_and_removes_the_commands_scratch_directory(
+    tmp_path: Path, rig: Path
+) -> None:
+    root = Path(os.environ["TMPDIR"])
+    proc = start(["--config", str(rig), "rerank", "--json"], tmp_path)
+    try:
+        wait_for(tmp_path / "started", proc)
+        assert len(list(root.glob("tq-rerank-*"))) == 1  # the command's directory is there
+        proc.send_signal(signal.SIGHUP)
+        code, _, err = finish(proc)
+    finally:
+        finish(proc)
+    assert code == 129
+    assert "terminated by SIGHUP" in err
+    assert list(root.glob("tq-rerank-*")) == []
+    assert rows("SELECT count(*) FROM leases") == [(0,)]
+    assert rows("SELECT count(*) FROM rerank_results") == [(0,)]
+
+
+def test_a_sighup_ignored_at_start_stays_ignored(tmp_path: Path, rig: Path) -> None:
+    """``nohup`` semantics: a run started with SIGHUP ignored survives a hangup."""
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "ticket_queue", "--config", str(rig), "rerank", "--json"],
+        env={
+            **clean_env(Path(os.environ["HOME"])),
+            "TQ_STARTED": str(tmp_path / "started"),
+            "TQ_GO": str(tmp_path / "go"),
+        },
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN),
+    )
+    try:
+        wait_for(tmp_path / "started", proc)
+        proc.send_signal(signal.SIGHUP)
+        (tmp_path / "go").write_text("x")
+        code, out, err = finish(proc)
+    finally:
+        finish(proc)
+    assert code == 0, err
+    assert json.loads(out)["results"][0]["outcome"] == "ok"

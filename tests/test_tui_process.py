@@ -149,8 +149,10 @@ def test_it_starts_draws_the_list_and_q_restores_the_terminal(world: Path, tmp_p
         s.close()
 
 
-@pytest.mark.parametrize(("sig", "code"), [(signal.SIGTERM, 143), (signal.SIGINT, 130)])
-def test_a_signal_exits_130_or_143_and_restores_the_terminal(
+@pytest.mark.parametrize(
+    ("sig", "code"), [(signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 129)]
+)
+def test_a_signal_exits_130_143_or_129_and_restores_the_terminal(
     world: Path, tmp_path: Path, sig: signal.Signals, code: int
 ) -> None:
     s = start(world, tmp_path)

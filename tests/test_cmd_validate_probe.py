@@ -13,6 +13,7 @@ import re
 import signal
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,7 @@ from tests.fakes import FakeBins
 from tests.helpers import ROOT, DeadlineClock, clean_env, file_text, validate_against
 from tests.refreshhelpers import log_records, rows
 from tests.rerankhelpers import config, seed_three
-from ticket_queue import gateway, probe, render, statedir
+from ticket_queue import gateway, probe, render, scratch, statedir
 
 
 def probe_run(
@@ -462,7 +463,9 @@ def test_a_disabled_rerank_is_still_probed_when_asked(
 def start_cli(*args: str, tmpdir: str | None = None) -> subprocess.Popen[str]:
     env = clean_env(Path(os.environ["HOME"]))
     if tmpdir is not None:
-        env["TMPDIR"] = tmpdir  # clean_env drops it; the probe's directory must land here
+        env["TMPDIR"] = (
+            tmpdir  # the probe's directory must land here (overrides what clean_env passes through)
+        )
     return subprocess.Popen(
         [sys.executable, "-m", "ticket_queue", *args],
         env=env,
@@ -484,7 +487,9 @@ def finish(proc: subprocess.Popen[str]) -> tuple[int, str, str]:
             proc.wait(timeout=30)
 
 
-@pytest.mark.parametrize(("sig", "exit_code"), [(signal.SIGINT, 130), (signal.SIGTERM, 143)])
+@pytest.mark.parametrize(
+    ("sig", "exit_code"), [(signal.SIGINT, 130), (signal.SIGTERM, 143), (signal.SIGHUP, 129)]
+)
 def test_a_signal_mid_probe_cleans_up_and_leaves_no_session(
     sig: signal.Signals,
     exit_code: int,
@@ -509,6 +514,43 @@ def test_a_signal_mid_probe_cleans_up_and_leaves_no_session(
     assert all(s.get("forgotten") for s in fake_sessions(fakebin))
     assert list(probe_tmp.iterdir()) == [] and tmp_entries() == []
     assert counts() == [[(0,)], [(0,)], [(0,)], [(0,)]]
+
+
+def test_a_running_probe_directory_survives_a_sweep_however_old_it_looks(
+    tmp_path: Path, fakebin: FakeBins, probe_tmp: Path
+) -> None:
+    """The live owner holds the directory's lock: the age rule alone would remove it."""
+    cfg = rig(tmp_path, fakebin)
+    fakebin.scenario("claude-session", agent=agent(), exec_hold=60)
+    proc = start_cli("--config", str(cfg), "validate", "--probe", "--json", tmpdir=str(probe_tmp))
+    try:
+        fakebin.wait_ready("claude-session")
+        (live,) = list(probe_tmp.iterdir())
+        os.utime(live, (946684800, 946684800))  # the year 2000
+        stale = probe_tmp / "tq-probe-dead0000"
+        stale.mkdir(mode=0o700)
+        os.utime(stale, (946684800, 946684800))
+        assert scratch.sweep(datetime(2031, 1, 1, tzinfo=UTC)) == (1, [])
+        assert live.is_dir() and not stale.exists()
+        proc.send_signal(signal.SIGTERM)
+        finish(proc)
+    finally:
+        finish(proc)
+    assert list(probe_tmp.iterdir()) == []
+
+
+def test_a_probe_start_removes_the_stale_directories_of_killed_runs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins, probe_tmp: Path
+) -> None:
+    cfg = rig(tmp_path, fakebin)
+    old = probe_tmp / "tq-rerank-dead0000"
+    old.mkdir(mode=0o700)
+    os.utime(old, (946684800, 946684800))
+    young = probe_tmp / "tq-probe-live0000"
+    young.mkdir(mode=0o700)
+    code, body, _ = probe_run(capsys, cfg)
+    assert code == 0 and body["probe"]["probe_ok"] is True
+    assert not old.exists() and young.exists()
 
 
 def test_a_real_rerank_is_not_blocked_by_a_started_probe(

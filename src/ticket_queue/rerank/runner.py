@@ -41,7 +41,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from .. import gateway, render
+from .. import gateway, render, scratch
 from ..config_model import Rerank
 from ..grammars import parse_duration
 from .input_doc import render_stdin
@@ -183,14 +183,15 @@ def run_command(
         raise fail("command_failed", "the re-rank command's directory could not be made") from exc
     try:
         try:
-            done = gateway.run(
-                config.command,
-                stdin=stdin.decode("utf-8", errors="surrogateescape"),
-                timeout=timeout,
-                env=env,
-                cwd=workdir,
-                max_output=STDOUT_CAP + 1 + _STDERR_READ,
-            )
+            with scratch.hold(workdir):
+                done = gateway.run(
+                    config.command,
+                    stdin=stdin.decode("utf-8", errors="surrogateescape"),
+                    timeout=timeout,
+                    env=env,
+                    cwd=workdir,
+                    max_output=STDOUT_CAP + 1 + _STDERR_READ,
+                )
         except gateway.DeadlineExceeded as exc:
             raise fail(
                 "deadline",

@@ -268,3 +268,20 @@ def test_the_sweep_helpers_directly(tmp_path: Path) -> None:
     directory, notes = sweep.sweep_tmp(tmp_path)
     assert (directory, notes) == (0, [])  # no tmp directory: nothing to do
     assert validate_config({"ticketctl": {"default_site": "main"}}).rerank.enabled is False
+
+
+def test_prune_counts_stale_scratch_directories_with_the_run_directories(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = config_file(tmp_path)
+    root = Path(os.environ["TMPDIR"])
+    old = root / "tq-probe-dead0000"
+    old.mkdir(mode=0o700)
+    os.utime(old, (946684800, 946684800))  # the year 2000
+    young = root / "tq-rerank-live0000"
+    young.mkdir(mode=0o700)
+    assert prune(capsys, cfg, "--dry-run")["removed"]["tmp_dirs"] == 1
+    assert old.exists()
+    assert prune(capsys, cfg)["removed"]["tmp_dirs"] == 1
+    assert not old.exists() and young.exists()
+    assert prune(capsys, cfg)["removed"]["tmp_dirs"] == 0

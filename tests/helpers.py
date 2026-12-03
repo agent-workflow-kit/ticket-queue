@@ -157,6 +157,7 @@ def clean_env(home: Path) -> dict[str, str]:
     """An environment with HOME and the XDG dirs inside ``home``; never the user's config."""
     return {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),  # the test's private one (see conftest)
         "HOME": str(home),
         "XDG_CONFIG_HOME": str(home / "config"),
         "XDG_STATE_HOME": str(home / "state"),
