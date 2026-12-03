@@ -70,6 +70,14 @@ def _split(arg: str, ctx: Context) -> tuple[str | None, str]:
     return (site or ctx.site), key
 
 
+def _utf8(raw: object) -> str | None:
+    """A column read as ``CAST(.. AS BLOB)`` as text, or None when it is not UTF-8."""
+    try:
+        return bytes(raw).decode("utf-8")  # type: ignore[call-overload]
+    except UnicodeDecodeError:
+        return None
+
+
 def _find_ticket(conn: sqlite3.Connection, site: str | None, key: str) -> list[tuple[str, str]]:
     """The ``(site, canonical key)`` of every stored ticket the argument names."""
     if site is not None:
@@ -77,12 +85,16 @@ def _find_ticket(conn: sqlite3.Connection, site: str | None, key: str) -> list[t
     else:
         sites = sorted(
             {
-                r[0]
-                for r in conn.execute(
-                    "SELECT site FROM tickets WHERE key = ? "
-                    "UNION SELECT site FROM aliases WHERE alias_key = ?",
-                    (key, key),
+                text
+                for text in (
+                    _utf8(r[0])
+                    for r in conn.execute(
+                        "SELECT CAST(site AS BLOB) FROM tickets WHERE key = ? "
+                        "UNION SELECT CAST(site AS BLOB) FROM aliases WHERE alias_key = ?",
+                        (key, key),
+                    )
                 )
+                if text is not None  # a site that is not UTF-8 is no site anyone can name (D-34)
             }
         )
     found = []

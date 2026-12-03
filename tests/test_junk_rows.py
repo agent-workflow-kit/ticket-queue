@@ -745,3 +745,31 @@ def test_an_oversized_ticket_is_never_read_past_the_cap(
         assert len(row[0]) == model.MAX_ROW_BYTES + 1  # only the cap and one byte are read
         with pytest.raises(model.UnreadableRow, match="too large"):
             model.load_ticket(conn, "main", "AB-1")
+
+
+@pytest.mark.parametrize("column", ["key", "site"])
+@pytest.mark.parametrize("command", ["show", "why"])
+def test_show_and_why_answer_not_found_for_a_site_or_key_that_is_not_utf8(
+    command: str,
+    column: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg = build(tmp_path, monkeypatch, "{}")
+    corrupt_ident(column)
+    code, out, err = run(capsys, cfg, command, JUNK_KEY, "--json")
+    assert "internal" not in out + err, (out, err)
+    assert code == 10 and "not_found" in out + err, (code, out, err)
+
+
+@pytest.mark.parametrize("column", ["key", "site"])
+def test_load_member_rows_survives_a_member_and_ticket_that_are_not_utf8(
+    column: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build(tmp_path, monkeypatch, "{}")
+    sql(f"UPDATE board_members SET {column} = CAST(x'ff41' AS TEXT) WHERE key = ?", JUNK_KEY)
+    sql(f"UPDATE tickets SET {column} = CAST(x'ff41' AS TEXT) WHERE key = ?", JUNK_KEY)
+    with Store.open() as store, store.read() as conn:
+        rows = model.load_member_rows(conn, "zeta")
+    assert any("\\xff" in (site + key) for site, key, _row in rows), rows

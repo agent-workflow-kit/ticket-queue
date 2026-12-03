@@ -259,10 +259,11 @@ def load_member_rows(conn: sqlite3.Connection, board: str) -> list[tuple[str, st
     """
     out: list[tuple[str, str, Any]] = []
     for r in conn.execute(
-        f"SELECT m.site, m.key, t.key, {_COLUMNS.format(p='t.')} "
+        "SELECT CAST(m.site AS BLOB), CAST(m.key AS BLOB), CAST(t.key AS BLOB), "
+        f"{_COLUMNS.format(p='t.')} "
         "FROM board_members m LEFT JOIN tickets t ON t.site = m.site AND t.key = m.key "
         "WHERE m.board = ? ORDER BY m.site, m.key",
         (board,),
     ):
-        out.append((r[0], r[1], None if r[2] is None else r[3:]))
+        out.append((ident_text(r[0]), ident_text(r[1]), None if r[2] is None else r[3:]))
     return out
