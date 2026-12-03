@@ -78,7 +78,9 @@ def test_two_concurrent_bundled_runs_of_one_board_launch_exactly_one_session(
     assert tmp_entries() == []
 
 
-@pytest.mark.parametrize(("sig", "exit_code"), [(signal.SIGINT, 130), (signal.SIGTERM, 143)])
+@pytest.mark.parametrize(
+    ("sig", "exit_code"), [(signal.SIGINT, 130), (signal.SIGTERM, 143), (signal.SIGHUP, 129)]
+)
 def test_a_signal_mid_run_kills_the_session_group_and_leaves_results_and_leases_consistent(
     sig: signal.Signals, exit_code: int, tmp_path: Path, fakebin: FakeBins
 ) -> None:

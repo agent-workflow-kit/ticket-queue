@@ -24,6 +24,11 @@ def _isolated_home(
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(home / "state"))
+    # The scratch-directory sweep (issue #103) looks in the temporary directory: keep it private
+    # so no test can ever remove a real leftover, and so a sweep sees only what the test made.
+    scratch_root = tmp_path_factory.mktemp("tmpdir")
+    monkeypatch.setenv("TMPDIR", str(scratch_root))
+    monkeypatch.setattr("tempfile.tempdir", None)
     for name in [n for n in os.environ if n.startswith("TICKET_QUEUE_")]:
         monkeypatch.delenv(name)
     return home

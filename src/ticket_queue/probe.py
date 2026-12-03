@@ -12,9 +12,10 @@ It never takes the re-rank lease, counts no start (``rerank_runs``), stores no r
 record and no outbox event, and reads nothing from the store (so hidden tickets cannot reach it).
 The bundled run gets a private temporary state directory instead of the real one, so even its
 transient ``tmp/<run_id>`` files never appear next to the store; the directory is removed in a
-``finally`` (a SIGINT or SIGTERM raises through it; a SIGKILL leaves it in the temporary
-directory and the session stays until it expires and is stopped by the next re-rank's sweep (only
-when ``rerank.enabled`` is true) or by ``claude-session reconcile``).
+``finally`` (a SIGINT, SIGTERM or SIGHUP raises through it; a SIGKILL leaves it in the temporary
+directory, which ``scratch.sweep`` removes later (D-32), and the session stays until it expires
+and is stopped by the next re-rank's sweep (only when ``rerank.enabled`` is true) or by
+``claude-session reconcile``).
 
 The input is prepared as ``rerank.execute._prepare`` does (launch directory check, plugin hash,
 effective marker for the bundled slot; no marker for a command), so a probe and a real run use the
@@ -32,7 +33,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import plugin_check, render
+from . import plugin_check, render, scratch
 from .config import Config
 from .rerank import bundled, runner
 from .rerank.errors import DocumentError
@@ -127,6 +128,7 @@ def run_probe(cfg: Config, *, now: datetime | None = None) -> Probe:
     run_id = secrets.token_hex(16)
     doc = sample_input(run_id)
     when = now or datetime.now(UTC)
+    scratch.sweep(when)  # stale scratch directories of killed probes and commands (never raises)
     began = time.monotonic()
     try:
         if rr.command is not None:
@@ -153,7 +155,6 @@ def _elapsed_ms(began: float) -> int:
     return int((time.monotonic() - began) * 1000)
 
 
-# todo(#103): sweep stale tq-probe-* and tq-rerank-* directories and probe sessions
 def _bundled(cfg: Config, doc: dict[str, Any], now: datetime) -> runner.CommandResult:
     rr = cfg.rerank
     plugin_dir = plugin_check.check_launch_dir(rr)
@@ -164,9 +165,10 @@ def _bundled(cfg: Config, doc: dict[str, Any], now: datetime) -> runner.CommandR
     except OSError as err:
         raise CommandFailure("launch_failed", "the probe directory could not be made") from err
     try:
-        return bundled.run(
-            cfg, doc, state=Path(state), plugin_dir=plugin_dir, marker=marker, now=now,
-            plugin_hash=plugin_hash,
-        )  # fmt: skip
+        with scratch.hold(state):
+            return bundled.run(
+                cfg, doc, state=Path(state), plugin_dir=plugin_dir, marker=marker, now=now,
+                plugin_hash=plugin_hash,
+            )  # fmt: skip
     finally:
         shutil.rmtree(state, ignore_errors=True)

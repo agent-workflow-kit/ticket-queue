@@ -32,9 +32,9 @@ Heartbeat. A daemon thread opens its own short-lived ``Store`` for each beat, so
 lock is held between beats. It stops on release, on loss and at interpreter exit, and never runs in
 a forked child (every method checks the owning pid; a child's ``release``/``renew`` do nothing).
 
-Signals. This module installs no handler: ``cli._signal_exits`` turns SIGINT and SIGTERM into an
-exception raised in the main thread (no database work in the handler), ``held()`` releases in its
-``__exit__``. A hard kill leaves the row for takeover.
+Signals. This module installs no handler: ``cli._signal_exits`` turns SIGINT, SIGTERM and SIGHUP
+into an exception raised in the main thread (no database work in the handler), ``held()`` releases
+in its ``__exit__``. A hard kill leaves the row for takeover.
 """
 
 from __future__ import annotations

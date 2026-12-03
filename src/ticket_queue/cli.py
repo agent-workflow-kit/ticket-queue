@@ -30,6 +30,7 @@ from .config import Config, load_config, validate_config
 from .exitcodes import (
     EXIT_NO_CANDIDATE,
     EXIT_OK,
+    EXIT_SIGHUP,
     EXIT_SIGINT,
     EXIT_SIGTERM,
     TqError,
@@ -587,7 +588,7 @@ def release_signals(*, final: bool = False) -> None:
 
 def _raise_signalled(code: int, name: str) -> None:
     """Ignore both signals from now on (the exit path is not interruptible), then raise."""
-    for other in (signal.SIGINT, signal.SIGTERM):
+    for other in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         try:
             signal.signal(other, signal.SIG_IGN)
         except ValueError:  # pragma: no cover - handlers only run on the main thread
@@ -604,13 +605,12 @@ def _deferred_exit(code: int) -> int:
     return int(pending[0])
 
 
-# todo(#103): handle SIGHUP like SIGTERM (exit 129)
 @contextmanager
 def _signal_exits() -> Iterator[None]:
-    """Turn SIGINT and SIGTERM into ``_Signalled`` (exit 130 and 143) for the main thread.
+    """Turn SIGINT, SIGTERM and SIGHUP into ``_Signalled`` (exit 130, 143, 129) in the main thread.
 
-    After the first signal both are ignored, so a second one cannot interrupt the exit path. A
-    SIGINT that was ignored on entry (a background job) stays ignored.
+    After the first signal all are ignored, so a second one cannot interrupt the exit path. A
+    SIGINT or SIGHUP that was ignored on entry (a background job, ``nohup``) stays ignored.
     """
 
     def raiser(code: int, name: str) -> Callable[[int, Any], None]:
@@ -632,8 +632,9 @@ def _signal_exits() -> Iterator[None]:
         for signum, code, name in (
             (signal.SIGINT, EXIT_SIGINT, "SIGINT"),
             (signal.SIGTERM, EXIT_SIGTERM, "SIGTERM"),
+            (signal.SIGHUP, EXIT_SIGHUP, "SIGHUP"),
         ):
-            if signum == signal.SIGINT and signal.getsignal(signum) == signal.SIG_IGN:
+            if signum != signal.SIGTERM and signal.getsignal(signum) == signal.SIG_IGN:
                 continue
             previous[signum] = signal.signal(signum, raiser(code, name))
     except ValueError:  # not the main thread: keep the default behavior

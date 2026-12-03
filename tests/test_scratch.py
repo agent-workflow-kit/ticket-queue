@@ -1,0 +1,218 @@
+"""The sweep of stale ``tq-probe-*`` and ``tq-rerank-*`` scratch directories (issue #103).
+
+Every directory is made in a private TMPDIR and aged with ``os.utime`` against a fixed ``NOW``;
+no test reads the wall clock as an origin.
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from ticket_queue import scratch
+
+NOW = datetime(2031, 5, 17, 12, 0, 0, tzinfo=UTC)
+OLD = timedelta(hours=25)
+YOUNG = timedelta(hours=23)
+
+
+@pytest.fixture
+def tmpdir_(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    target = tmp_path / "tmpdir"
+    target.mkdir()
+    monkeypatch.setenv("TMPDIR", str(target))
+    monkeypatch.setattr("tempfile.tempdir", None)
+    return target
+
+
+def made(root: Path, name: str, age: timedelta = OLD) -> Path:
+    path = root / name
+    path.mkdir(mode=0o700)
+    (path / "file").write_text("x")
+    when = (NOW - age).timestamp()
+    os.utime(path, (when, when))
+    return path
+
+
+def test_a_stale_probe_and_rerank_directory_are_removed(tmpdir_: Path) -> None:
+    a = made(tmpdir_, "tq-probe-ab12_xyz")
+    b = made(tmpdir_, "tq-rerank-0q9w8e7r")
+    assert scratch.sweep(NOW) == (2, [])
+    assert not a.exists() and not b.exists()
+
+
+def test_a_dry_run_counts_and_removes_nothing(tmpdir_: Path) -> None:
+    a = made(tmpdir_, "tq-probe-ab12_xyz")
+    assert scratch.sweep(NOW, dry_run=True) == (1, [])
+    assert a.exists()
+
+
+def test_a_younger_directory_is_kept(tmpdir_: Path) -> None:
+    a = made(tmpdir_, "tq-probe-ab12_xyz", YOUNG)
+    assert scratch.sweep(NOW) == (0, [])
+    assert a.exists()
+
+
+def test_a_directory_dated_in_the_future_is_kept(tmpdir_: Path) -> None:
+    a = made(tmpdir_, "tq-probe-ab12_xyz", -OLD)
+    assert scratch.sweep(NOW) == (0, [])
+    assert a.exists()
+
+
+def test_the_age_is_the_directory_mtime_exactly_at_the_threshold(tmpdir_: Path) -> None:
+    edge = made(tmpdir_, "tq-probe-edge0000", scratch.STALE_AFTER)
+    over = made(tmpdir_, "tq-probe-over0000", scratch.STALE_AFTER + timedelta(seconds=1))
+    assert scratch.sweep(NOW) == (1, [])
+    assert edge.exists() and not over.exists()
+
+
+def test_a_symlink_with_the_name_is_never_followed(tmpdir_: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "precious").write_text("keep")
+    when = (NOW - OLD).timestamp()
+    os.utime(outside, (when, when))
+    link = tmpdir_ / "tq-probe-ab12_xyz"
+    link.symlink_to(outside, target_is_directory=True)
+    os.utime(link, (when, when), follow_symlinks=False)
+    assert scratch.sweep(NOW) == (0, [])
+    assert link.is_symlink()
+    assert (outside / "precious").read_text() == "keep"
+
+
+def test_a_dangling_symlink_and_a_regular_file_with_the_name_are_left(tmpdir_: Path) -> None:
+    link = tmpdir_ / "tq-probe-ab12_xyz"
+    link.symlink_to(tmpdir_ / "nowhere")
+    plain = tmpdir_ / "tq-rerank-ab12_xyz"
+    plain.write_text("x")
+    when = (NOW - OLD).timestamp()
+    os.utime(plain, (when, when))
+    assert scratch.sweep(NOW) == (0, [])
+    assert link.is_symlink() and plain.read_text() == "x"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "tq-probe-abc",  # too short
+        "tq-probe-abcdefghi",  # too long
+        "tq-probe-ABCD1234",  # mkdtemp never makes upper case
+        "tq-probe-ab12-xyz",  # a dash is not in its alphabet
+        "tq-probe-ab12_xy.",  # a dot is not either
+        "tq-probes-ab12_xyz",
+        "tq-probe-",
+        "xtq-probe-ab12_xyz",
+        "tq-probe-ab12_xyz.bak",
+        "tq-rerank-ab12_xyz ",
+        "tq-other-ab12_xyz",
+        "tq-probe-ab12_xyé",
+    ],
+)
+def test_names_that_only_resemble_the_prefix_are_left(tmpdir_: Path, name: str) -> None:
+    a = made(tmpdir_, name)
+    assert scratch.sweep(NOW) == (0, [])
+    assert a.exists()
+
+
+def test_only_the_scratch_root_is_scanned_not_a_subdirectory(tmpdir_: Path) -> None:
+    sub = tmpdir_ / "sub"
+    sub.mkdir()
+    deep = made(sub, "tq-probe-ab12_xyz")
+    assert scratch.sweep(NOW) == (0, [])
+    assert deep.exists()
+
+
+def test_a_directory_of_another_user_is_left(
+    tmpdir_: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = made(tmpdir_, "tq-probe-ab12_xyz")
+    monkeypatch.setattr(scratch, "_my_uid", lambda: os.getuid() + 1)
+    assert scratch.sweep(NOW) == (0, [])
+    assert a.exists()
+
+
+def test_a_directory_with_a_live_owner_is_left_until_the_owner_lets_go(tmpdir_: Path) -> None:
+    a = made(tmpdir_, "tq-rerank-ab12_xyz")
+    with scratch.hold(str(a)):
+        assert scratch.sweep(NOW) == (0, [])
+        assert a.exists()
+        assert scratch.sweep(NOW, dry_run=True) == (0, [])
+    assert scratch.sweep(NOW) == (1, [])
+    assert not a.exists()
+
+
+def test_a_hold_that_cannot_open_the_path_does_not_raise(tmpdir_: Path) -> None:
+    with scratch.hold(str(tmpdir_ / "missing")):
+        pass
+
+
+def test_nested_symlinks_inside_a_stale_directory_are_unlinked_not_followed(
+    tmpdir_: Path, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "precious").write_text("keep")
+    target_file = tmp_path / "target.txt"
+    target_file.write_text("keep")
+    a = made(tmpdir_, "tq-probe-ab12_xyz")
+    (a / "dirlink").symlink_to(outside, target_is_directory=True)
+    (a / "filelink").symlink_to(target_file)
+    sub = a / "sub"
+    sub.mkdir()
+    (sub / "up").symlink_to(tmpdir_, target_is_directory=True)
+    assert scratch.sweep(NOW) == (1, [])
+    assert not a.exists()
+    assert (outside / "precious").read_text() == "keep"
+    assert target_file.read_text() == "keep"
+    assert tmpdir_.is_dir()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory modes")
+def test_a_removal_that_fails_is_a_note_and_never_raises(tmpdir_: Path) -> None:
+    locked = made(tmpdir_, "tq-rerank-ab12_xyz")
+    inner = locked / "inner"
+    inner.mkdir()
+    (inner / "f").write_text("x")
+    other = made(tmpdir_, "tq-probe-ab12_xyz")
+    inner.chmod(0)
+    try:
+        count, notes = scratch.sweep(NOW)
+        assert count == 1  # the other directory still went
+        assert not other.exists() and locked.exists()
+        assert len(notes) == 1 and "tq-rerank-ab12_xyz" in notes[0]
+        assert stat.S_IMODE(inner.stat().st_mode) == 0  # nothing was chmodded
+    finally:
+        inner.chmod(0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory modes")
+def test_a_directory_that_cannot_be_opened_is_skipped_quietly(tmpdir_: Path) -> None:
+    a = made(tmpdir_, "tq-probe-ab12_xyz")
+    when = (NOW - OLD).timestamp()
+    a.chmod(0)
+    try:
+        assert scratch.sweep(NOW) == (0, [])
+    finally:
+        a.chmod(0o700)
+        os.utime(a, (when, when))
+    assert a.exists()
+
+
+def test_a_missing_or_unlistable_root_is_not_an_error(tmp_path: Path) -> None:
+    assert scratch.sweep(NOW, root=str(tmp_path / "missing")) == (0, [])
+    plain = tmp_path / "file"
+    plain.write_text("x")
+    assert scratch.sweep(NOW, root=str(plain)) == (0, [])
+
+
+def test_the_hold_survives_the_directory_being_removed_by_its_owner(tmpdir_: Path) -> None:
+    a = made(tmpdir_, "tq-probe-ab12_xyz")
+    with scratch.hold(str(a)):
+        for child in a.iterdir():
+            child.unlink()
+        a.rmdir()
+    assert not a.exists()

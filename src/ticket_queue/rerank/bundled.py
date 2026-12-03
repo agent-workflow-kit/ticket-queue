@@ -24,9 +24,9 @@ before their leader is reaped, bounded output):
    parsed from the same bytes (``output_doc.parse_output``, source ``artifact``);
 5. always, in ``finally``: on success ``forget`` the session; on any failure list the sessions
    labelled ``rerank=<run_id>``, stop the non-final ones and forget them; then delete the run
-   directory and the lock. A SIGINT or SIGTERM (``cli._signal_exits`` raises in the main thread)
-   unwinds through the gateway (which kills the child's group) and through this ``finally``, so the
-   session, the directory and the lock are cleaned and no result is written.
+   directory and the lock. A SIGINT, SIGTERM or SIGHUP (``cli._signal_exits`` raises in the main
+   thread) unwinds through the gateway (which kills the child's group) and through this
+   ``finally``, so the session, the directory and the lock are cleaned and no result is written.
 
 Ticket text only travels in ``candidates.md``; the prompt file holds trusted text (the run id, the
 board's goals, fixed rules). A failed ``stop`` or ``forget`` is left to ``claude-session
