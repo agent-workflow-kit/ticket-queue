@@ -26,12 +26,14 @@ from . import accounts, grammars, logs, manual, outbox, ticketstore
 from .cli import Context
 from .exitcodes import TqError
 from .hiddenrules import HiddenRules
-from .model import StoredTicket, UnreadableRow, load_ticket
+from .model import StoredTicket, UnreadableRow, decode_labels, load_ticket
 from .rules import HARD, RULES, Eligibility, RuleInputs, StoreFacts, evaluate, is_live
 from .store import Tx, format_ts
 
 SYSTEM_ACTOR = "auto:ticket-queue"
-_COLUMNS = "claimed_key, holder, labels_json, claimed_at, renewed_at, expires_at, ttl_s"
+_COLUMNS = (
+    "claimed_key, holder, CAST(labels_json AS BLOB), claimed_at, renewed_at, expires_at, ttl_s"
+)
 
 
 @dataclass(frozen=True)
@@ -63,12 +65,9 @@ def get(conn: sqlite3.Connection, site: str, key: str) -> ClaimRecord | None:
     ).fetchone()
     if row is None:
         return None
-    try:
-        decoded = json.loads(row[2])
-    except (TypeError, ValueError):
-        decoded = None
-    readable = isinstance(decoded, list) and all(isinstance(x, str) for x in decoded)
-    labels: tuple[str, ...] = tuple(decoded) if isinstance(decoded, list) and readable else ()
+    decoded = decode_labels(row[2])
+    readable = decoded is not None
+    labels: tuple[str, ...] = decoded if decoded is not None else ()
     return ClaimRecord(
         site, key, row[0], row[1], labels, row[3], row[4], row[5], int(row[6]), readable
     )

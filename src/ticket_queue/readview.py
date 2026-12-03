@@ -23,7 +23,6 @@ the order is computed, so ``list``, ``show``, ``why``, ``next`` and ``claim`` al
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -203,11 +202,7 @@ def select_boards(ctx: Context) -> list[str]:
 
 
 def _labels(raw: Any) -> tuple[str, ...]:
-    try:
-        items = json.loads(raw)
-    except (TypeError, ValueError):
-        return ()
-    return tuple(i for i in items if isinstance(i, str)) if isinstance(items, list) else ()
+    return model.decode_labels(raw) or ()
 
 
 def _owners(conn: sqlite3.Connection, order: Sequence[str]) -> dict[Ident, str]:
@@ -244,8 +239,8 @@ def live_claims(conn: sqlite3.Connection, now: datetime) -> dict[Ident, ClaimRow
     """The claims live at ``now`` (a lapsed row is simply not live; nothing is written)."""
     claims: dict[Ident, ClaimRow] = {}
     for r in conn.execute(
-        "SELECT site, key, claimed_key, holder, labels_json, claimed_at, renewed_at, expires_at, "
-        "ttl_s FROM claims"
+        "SELECT site, key, claimed_key, holder, CAST(labels_json AS BLOB), claimed_at, renewed_at, "
+        "expires_at, ttl_s FROM claims"
     ):
         if is_live(r[7], now):
             claims[(r[0], r[1])] = ClaimRow(r[2], r[3], _labels(r[4]), r[5], r[6], r[7], r[8])
@@ -299,7 +294,8 @@ def load(
     dropped: set[Ident] = set()
     hidden_of: dict[Ident, bool] = {}
     junk: list[Ident] = []
-    for t in model.load_all(conn, junk):
+    hidden_junk: list[Ident] = []
+    for t in model.load_all(conn, junk, hidden_junk):
         ident = (t.site, t.key)
         if ident not in wanted:
             continue
@@ -336,6 +332,10 @@ def load(
         joined[ident] = Joined(
             claims.get(ident), pin, skips.get(ident), failures.get(ident, 0), account_id
         )
+    for ident in hidden_junk:  # a damaged tombstone is hidden like a healthy one, and silent
+        if ident in wanted:
+            dropped.add(ident)
+            hidden_of[ident] = True
     applied: dict[str, BoardRerank] = {}
     if rerank:
         candidates, applied = _apply_results(conn, ctx, now, chosen, candidates)

@@ -545,3 +545,203 @@ def test_a_readable_row_round_trips_and_a_tombstone_is_readable(
     inject("AB-3", json.dumps({"site": "main", "key": "AB-3", "labels": None, "title": None}))
     with Store.open() as store, store.read() as conn:
         assert [t.key for t in model.load_all(conn)] == ["AB-1", "AB-2", "AB-3"]
+
+
+# --- text columns that are not UTF-8, hidden junk rows and hostile JSON in side tables ---------
+
+BAD_TEXT = "CAST(x'fffe' AS TEXT)"
+DEEP = "[" * 100_000
+
+
+@pytest.mark.parametrize("column", ["ticket_json", "description"])
+def test_refresh_heals_a_row_whose_text_column_is_not_utf8(
+    column: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+) -> None:
+    cfg = refresh_world(tmp_path, monkeypatch, json.dumps({"site": "main", "key": "APP-2"}))
+    sql(f"UPDATE tickets SET {column} = {BAD_TEXT} WHERE key = 'APP-2'")
+    fakebin.scenario("ticketctl", tickets=[ticket("APP-1"), ticket("APP-2")], account=ACCOUNT)
+    for argv in (("refresh", "--json"), ("refresh", "--full", "--json")):
+        code, out, err = run(capsys, cfg, *argv)
+        assert code == 0 and "internal" not in out + err, (argv, out, err)
+    code, out, err = run(capsys, cfg, "list", "--all", "--json")
+    assert sorted(t["key"] for t in json.loads(out)["tickets"]) == ["APP-1", "APP-2"]
+    with Store.open() as store, store.read() as conn:
+        assert model.load_ticket(conn, "main", "APP-2") is not None
+
+
+def test_a_description_that_is_not_utf8_is_one_unreadable_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    Store.open().close()
+    seed_ok("AB-1")
+    seed_ok("AB-2")
+    seed_ok("AB-3")
+    sql(f"UPDATE tickets SET description = {BAD_TEXT} WHERE key = 'AB-2'")
+    with Store.open() as store, store.read() as conn:
+        found: list[tuple[str, str]] = []
+        assert [t.key for t in model.load_all(conn, found)] == ["AB-1", "AB-3"]
+        assert found == [("main", "AB-2")]
+
+
+def corrupt_ident(column: str, key: str = JUNK_KEY) -> None:
+    """Make the ``site`` or ``key`` of a ticket row non-UTF-8 text (a row no board lists)."""
+    sql(f"UPDATE tickets SET {column} = CAST(x'ff41' AS TEXT) WHERE key = ?", key)
+    sql("DELETE FROM board_members WHERE key = ?", key)
+
+
+@pytest.mark.parametrize("column", ["key", "site"])
+def test_a_site_or_key_that_is_not_utf8_changes_no_other_output(
+    column: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    clean = outputs(build(tmp_path / "a", monkeypatch, None), capsys, READ_COMMANDS)
+    cfg = build(tmp_path / "b", monkeypatch, "{}")
+    corrupt_ident(column)
+    assert outputs(cfg, capsys, READ_COMMANDS) == clean  # no board lists it: nothing moves
+
+
+@pytest.mark.parametrize("column", ["key", "site"])
+def test_refresh_and_the_sweep_survive_a_site_or_key_that_is_not_utf8(
+    column: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+) -> None:
+    cfg = refresh_world(tmp_path, monkeypatch, "{}")
+    corrupt_ident(column, "APP-7")
+    fakebin.scenario("ticketctl", tickets=[ticket("APP-1"), ticket("APP-2")], account=ACCOUNT)
+    code, out, err = run(capsys, cfg, "refresh", "--json")
+    assert code == 0 and "internal" not in out + err, (out, err)
+    hidden = write_config(tmp_path, HIDDEN_CONFIG, name="hidden.yaml")
+    code, out, err = run(capsys, hidden, "list", "--json")
+    assert code == 0 and "internal" not in out + err, (out, err)
+
+
+def test_the_sweep_survives_a_key_that_is_not_utf8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    build(tmp_path, monkeypatch, "{not json")
+    corrupt_ident("key")
+    cfg = write_config(tmp_path, HIDDEN_CONFIG, name="hidden.yaml")
+    code, out, err = run(capsys, cfg, "pin", "AB-1", "--json")
+    assert code == 0 and "internal" not in out + err, (out, err)
+
+
+@pytest.mark.parametrize("name", ["invalid_json", "list", "missing_key", "invalid_utf8_blob"])
+def test_a_junk_row_that_is_already_hidden_is_silent_like_a_healthy_hidden_row(
+    name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    clean = outputs(build(tmp_path / "a", monkeypatch, None), capsys, READ_COMMANDS)
+    cfg = build(tmp_path / "b", monkeypatch, JUNK[name])
+    sql("UPDATE tickets SET hidden_at = '2026-12-01T00:00:00Z' WHERE key = ?", JUNK_KEY)
+    assert outputs(cfg, capsys, READ_COMMANDS) == clean  # no pool count and no note either
+    for argv in KEYED:  # a hidden key is refused like any tombstone, never described
+        code, out, err = run(capsys, cfg, *argv, "--json")
+        assert code == 20 and json.loads(out)["error"]["reason"] == "hidden", (argv, out)
+
+
+def test_the_sweep_leaves_a_hidden_junk_row_as_it_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    build(tmp_path, monkeypatch, "{not json")
+    sql("UPDATE tickets SET hidden_at = '2026-12-01T00:00:00Z' WHERE key = ?", JUNK_KEY)
+    cfg = write_config(tmp_path, HIDDEN_CONFIG, name="hidden.yaml")
+    code, out, err = run(capsys, cfg, "boards", "--json")
+    assert code == 0 and not [x for x in err.splitlines() if x.startswith("note:")], err
+    zeta = next(b for b in json.loads(out)["boards"] if b["board"] == "zeta")
+    assert zeta["pool"] == 4
+
+
+def test_hostile_claim_labels_never_crash_a_read_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = build(tmp_path, monkeypatch, None)
+    for value in (f"'{DEEP}'", BAD_TEXT, "'[1, null]'", "'{}'"):
+        sql(f"UPDATE claims SET labels_json = {value} WHERE key = 'AB-2'")
+        for argv in (("list", "--all"), ("list", "--claimed"), ("claims",), ("next",)):
+            code, out, err = run(capsys, cfg, *argv, "--json")
+            assert code == 0 and "internal" not in out + err, (value, argv, err[:300])
+
+
+def test_hostile_claim_labels_never_crash_a_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+) -> None:
+    cfg = refresh_world(tmp_path, monkeypatch, "{}")
+    fakebin.scenario("ticketctl", tickets=[ticket("APP-1"), ticket("APP-2")], account=ACCOUNT)
+    assert run(capsys, cfg, "refresh", "--json")[0] == 0
+    add_claim("APP-1")
+    for value in (f"'{DEEP}'", BAD_TEXT, "'[1]'"):
+        sql(f"UPDATE claims SET labels_json = {value}, last_state = NULL WHERE key = 'APP-1'")
+        code, out, err = run(capsys, cfg, "refresh", "--json")
+        assert code == 0 and "internal" not in out + err, (value, out, err)
+
+
+@pytest.mark.parametrize("value", [f"'{DEEP}'", BAD_TEXT])
+def test_a_hostile_stored_rerank_result_is_ignored(
+    value: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_three()
+    cfg = rerank_config(tmp_path, REVERSE)
+    assert run(capsys, cfg, "rerank", "--json")[0] == 0
+    sql(f"UPDATE rerank_results SET result_json = {value}")
+    for argv in (("list",), ("next",), ("why", "AB-1"), ("rerank", "--dry-run")):
+        code, out, err = run(capsys, cfg, *argv, "--json")
+        assert code == 0 and "internal" not in out + err, (argv, err[:300])
+    code, out, _ = run(capsys, cfg, "list", "--json")
+    assert [t["key"] for t in json.loads(out)["tickets"]] == ["AB-1", "AB-2", "AB-3"]
+
+
+@pytest.mark.parametrize("value", [f"'{DEEP}'", BAD_TEXT])
+def test_the_sweep_and_refresh_survive_a_hostile_stored_rerank_result(
+    value: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg = build(tmp_path, monkeypatch, "{not json")
+    sql(
+        f"INSERT INTO rerank_results(board, input_hash, result_json) VALUES ('zeta', 'h1', {value})"
+    )
+    assert cfg.exists()
+    hidden = write_config(tmp_path, HIDDEN_CONFIG, name="hidden.yaml")
+    code, out, err = run(capsys, hidden, "pin", "AB-1", "--json")  # the sweep tombstones ZZ-9
+    assert code == 0 and "internal" not in out + err, (out, err)
+    assert sql("SELECT count(*) FROM rerank_results") == [(1,)]  # it names nothing: kept
+
+
+def test_a_hostile_rerank_state_never_crashes_a_read(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_three()
+    cfg = rerank_config(tmp_path, REVERSE)
+    sql("INSERT INTO meta(key, value) VALUES ('rerank_state:zeta', ?)", DEEP)
+    for argv in (("rerank", "--dry-run"), ("list",)):
+        code, out, err = run(capsys, cfg, *argv, "--json")
+        assert "internal" not in out + err, (argv, err[:300])
+
+
+def test_an_oversized_ticket_is_never_read_past_the_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    Store.open().close()
+    inject("AB-1", JUNK["oversized"])
+    with Store.open() as store, store.read() as conn:
+        (row,) = conn.execute(f"SELECT {model.TICKET_BLOB_SQL} FROM tickets").fetchall()
+        assert len(row[0]) == model.MAX_ROW_BYTES + 1  # only the cap and one byte are read
+        with pytest.raises(model.UnreadableRow, match="too large"):
+            model.load_ticket(conn, "main", "AB-1")

@@ -638,7 +638,7 @@ def _move(tx: Tx, site: str, key: str, requested: str | None, res: WriteResult) 
         ).fetchone()
         if has_new is None:
             text = c.execute(
-                "SELECT CAST(ticket_json AS BLOB) FROM tickets WHERE site = ? AND key = ?",
+                f"SELECT {model.TICKET_BLOB_SQL} FROM tickets WHERE site = ? AND key = ?",
                 (site, requested),
             ).fetchone()[0]
             try:
@@ -750,7 +750,7 @@ def write_ticket(
         upsert_member(tx, site, key, board, ts)
 
     stored = tx.conn.execute(
-        "SELECT * FROM tickets WHERE site = ? AND key = ?", (site, key)
+        "SELECT 1 FROM tickets WHERE site = ? AND key = ?", (site, key)
     ).fetchone()
     old = None
     if stored is not None:
@@ -910,10 +910,15 @@ def sweep_hidden(tx: Tx, hidden: HiddenRules) -> list[tuple[str, str]]:
     now = _now_ts(tx)
     done: list[tuple[str, str]] = []
     rows = tx.conn.execute(
-        "SELECT site, key, CAST(ticket_json AS BLOB), read_at FROM tickets "
+        f"SELECT CAST(site AS BLOB), CAST(key AS BLOB), {model.TICKET_BLOB_SQL}, read_at "
+        "FROM tickets "
         "WHERE hidden_at IS NULL ORDER BY site, key"
     ).fetchall()
-    for site, key, text, read_at in rows:
+    for raw_site, raw_key, text, read_at in rows:
+        try:
+            site, key = bytes(raw_site).decode("utf-8"), bytes(raw_key).decode("utf-8")
+        except UnicodeDecodeError:
+            continue  # no key names this row: it is unreadable and nothing can show it (D-34)
         try:
             fields = model.decode_fields(text, site, key)
             unknown = "labels" not in fields

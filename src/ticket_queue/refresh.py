@@ -127,11 +127,12 @@ def delete_rerank_naming(tx: Tx, keys: set[str]) -> int:
         return 0
     doomed: list[tuple[str, str]] = []
     for board, input_hash, text in tx.conn.execute(
-        "SELECT board, input_hash, result_json FROM rerank_results ORDER BY board, input_hash"
+        "SELECT board, input_hash, CAST(result_json AS BLOB) FROM rerank_results "
+        "ORDER BY board, input_hash"
     ).fetchall():
         try:
-            names = set(_named_keys(json.loads(text)))
-        except ValueError:
+            names = set(_named_keys(json.loads(bytes(text).decode("utf-8"))))
+        except (ValueError, RecursionError):  # includes bytes that are not UTF-8
             names = set()  # an unreadable result names nothing; the rerank module validates it
         if names & keys:
             doomed.append((board, input_hash))

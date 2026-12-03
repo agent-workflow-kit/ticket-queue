@@ -17,22 +17,53 @@ from typing import Any
 
 from . import render
 
+MAX_ROW_BYTES = 8 << 20  # a stored ticket larger than this is not one this tool wrote
+
 # The two JSON columns are read as BLOBs and decoded here: a value that is not valid UTF-8 (or not
 # even text) must be an unreadable row, not an error of the cursor that reads the rows after it.
+# Only the first ``MAX_ROW_BYTES + 1`` bytes are read, so an oversized value is never materialised.
+TICKET_BLOB = f"substr(CAST({{p}}ticket_json AS BLOB), 1, {MAX_ROW_BYTES + 1})"
+TICKET_BLOB_SQL = TICKET_BLOB.format(p="")
 _COLUMNS = (
-    "CAST({p}ticket_json AS BLOB), CAST({p}description AS BLOB), {p}description_read_at, "
+    TICKET_BLOB + ", substr(CAST({p}description AS BLOB), 1, " + str(MAX_ROW_BYTES + 1) + "), "
+    "{p}description_read_at, "
     "{p}degraded, {p}read_at, {p}gone_at, {p}hidden_at, {p}state_since, {p}first_seen, "
     "{p}last_seen, {p}updated_remote"
 )
-
-MAX_ROW_BYTES = 8 << 20  # a stored ticket larger than this is not one this tool wrote
 
 
 class UnreadableRow(ValueError):
     """A stored ticket row that is not a readable ticket (issue #120, D-34).
 
-    The message never carries stored content: it names the kind of damage only.
+    The message never carries stored content: it names the kind of damage only. ``hidden`` is
+    true when the row's ``hidden_at`` is set: a damaged tombstone is hidden like a healthy one.
     """
+
+    hidden: bool = False
+
+
+def ident_text(raw: Any) -> str:
+    """A ``site`` or ``key`` column read as ``CAST(.. AS BLOB)``, as text that never raises.
+
+    Bytes that are not UTF-8 become backslash escapes: such a value is no key anything can name,
+    its row is unreadable (``decode_fields`` finds the row does not name itself).
+    """
+    if isinstance(raw, (bytes, memoryview)):
+        return bytes(raw).decode("utf-8", "backslashreplace")
+    return str(raw)
+
+
+def decode_labels(raw: Any) -> tuple[str, ...] | None:
+    """The labels of a stored ``labels_json`` (a BLOB, text or None), or None when unreadable."""
+    try:
+        if isinstance(raw, (bytes, memoryview)):
+            raw = bytes(raw).decode("utf-8")
+        value = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if isinstance(value, list) and all(isinstance(x, str) for x in value):
+        return tuple(value)
+    return None
 
 
 @dataclass(frozen=True)
@@ -171,11 +202,17 @@ def has_row(conn: sqlite3.Connection, site: str, key: str) -> bool:
 
 
 def from_row(site: str, key: str, row: Any) -> StoredTicket:
+    try:
+        fields = decode_fields(row[0], site, key)
+        description = decode_description(row[1])
+    except UnreadableRow as err:
+        err.hidden = row[6] is not None
+        raise
     return StoredTicket(
         site=site,
         key=key,
-        fields=decode_fields(row[0], site, key),
-        description=decode_description(row[1]),
+        fields=fields,
+        description=description,
         description_read_at=row[2],
         degraded=bool(row[3]),
         read_at=row[4],
@@ -189,22 +226,29 @@ def from_row(site: str, key: str, row: Any) -> StoredTicket:
 
 
 def load_all(
-    conn: sqlite3.Connection, unreadable: list[tuple[str, str]] | None = None
+    conn: sqlite3.Connection,
+    unreadable: list[tuple[str, str]] | None = None,
+    hidden_junk: list[tuple[str, str]] | None = None,
 ) -> Iterator[StoredTicket]:
     """Every readable stored row, tombstones included, in ``(site, key)`` order.
 
     A row that cannot be read is skipped; its ``(site, key)`` is appended to ``unreadable`` when
-    the caller passes one (the caller decides what to say about it, see ``readview.View``).
+    the caller passes one (the caller decides what to say about it, see ``readview.View``). A row
+    that cannot be read but has ``hidden_at`` set is a damaged tombstone: it goes to ``hidden_junk``
+    instead (silent, hidden like a healthy tombstone).
     """
     rows = conn.execute(
-        f"SELECT site, key, {_COLUMNS.format(p='')} FROM tickets ORDER BY site, key"
+        f"SELECT CAST(site AS BLOB), CAST(key AS BLOB), {_COLUMNS.format(p='')} FROM tickets "
+        "ORDER BY site, key"
     )
     for row in rows:
+        site, key = ident_text(row[0]), ident_text(row[1])
         try:
-            yield from_row(row[0], row[1], row[2:])
-        except UnreadableRow:
-            if unreadable is not None:
-                unreadable.append((row[0], row[1]))
+            yield from_row(site, key, row[2:])
+        except UnreadableRow as err:
+            target = hidden_junk if err.hidden else unreadable
+            if target is not None:
+                target.append((site, key))
 
 
 def load_member_rows(conn: sqlite3.Connection, board: str) -> list[tuple[str, str, Any]]:

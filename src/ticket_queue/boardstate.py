@@ -85,8 +85,9 @@ def visible_members(
             continue
         try:
             ticket = model.from_row(site, key, row)
-        except ValueError:
-            yield UNREADABLE
+        except model.UnreadableRow as err:
+            if not err.hidden:  # a damaged tombstone is hidden like a healthy one
+                yield UNREADABLE
             continue
         if not is_hidden(ticket, hidden):
             yield ticket
@@ -124,7 +125,9 @@ def pool_summary(
             continue
         try:
             ticket: StoredTicket | Unreadable = model.from_row(site, key, row)
-        except ValueError:
+        except model.UnreadableRow as err:
+            if err.hidden:  # a damaged tombstone is hidden like a healthy one
+                continue
             ticket = UNREADABLE
         if verdict is None and not isinstance(ticket, Unreadable) and is_hidden(ticket, hidden):
             continue
