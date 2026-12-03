@@ -187,8 +187,8 @@ def history(
     The log is read from its end and the read stops at ``HISTORY_MAX`` matches (#89: the cost
     follows the ticket's own history, not the log's size, and the lines of other tickets are never
     parsed). A log whose ``seq`` order is not its file order is read whole instead, as it always
-    was. ``should_stop`` is checked per record and per window read: when it answers true the scan ends at once and the
-    result is empty (the caller is quitting; nothing is cached from it).
+    was. ``should_stop`` is checked per record and per window read: when it answers true the
+    scan ends at once and the result is empty (the caller is quitting; nothing is cached from it).
     """
     log = LogFile.from_config(cfg)
     try:
