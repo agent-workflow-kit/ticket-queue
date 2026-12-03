@@ -566,3 +566,22 @@ def test_a_second_cut_never_leaves_a_partial_marker() -> None:
     doc = build([cand("AB-1", description="\x00" * 1000)], description_chars=999)
     text = doc["candidates"][0]["description"]
     assert text.endswith(">") and text.count("<") == text.count(">") == len(text) // 8
+
+
+def _long_key(length: int) -> str:
+    return "A" * (length - 2) + "-1"
+
+
+@pytest.mark.parametrize(("length", "ok"), [(64, True), (65, True), (128, True), (129, False)])
+def test_is_key_bound_is_the_runtime_key_max(length: int, ok: bool) -> None:
+    assert input_doc.is_key(_long_key(length)) is ok
+
+
+@pytest.mark.parametrize(("length", "ok"), [(128, True), (129, False)])
+def test_prioritized_epics_accept_keys_up_to_the_runtime_max(length: int, ok: bool) -> None:
+    key = _long_key(length)
+    if ok:
+        assert build([cand("AB-1")], prioritized_epics=[key])["prioritized_epics"] == [key]
+    else:
+        with pytest.raises(DocumentError):
+            build([cand("AB-1")], prioritized_epics=[key])
