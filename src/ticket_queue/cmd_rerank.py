@@ -27,7 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import boardstate, logs, manual, readview, render
+from . import logs, manual, readview, render, ticketout
 from .cli import Context, Outcome
 from .exitcodes import EXIT_OK, TqError
 from .rerank import execute
@@ -110,11 +110,8 @@ def rerank(ctx: Context) -> Outcome:
         now = _now()
         with open_store() as store, store.read() as conn:
             enabled = [n for n, b in cfg.boards.items() if b.enabled]
-            counts = readview.load(conn, ctx, now, enabled).counts()
-            shown = [
-                boardstate.board_state(conn, cfg, n, now, counts=counts.get(n, boardstate.ZERO))
-                for n in names
-            ]
+            view = readview.load(conn, ctx, now, enabled)
+            shown = ticketout.board_states(conn, ctx, view, names)
     finally:
         if scratch is not None:
             scratch.cleanup()

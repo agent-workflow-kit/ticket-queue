@@ -103,7 +103,7 @@ def claims(ctx: Context) -> Outcome:
                 key=lambda i: (live[i].claimed_at, i),
             )
             view = readview.load(conn, ctx, now, names, extra=chosen)
-            by_ident = {(r.candidate.ticket.site, r.candidate.ticket.key): r for r in view.ranked}
+            by_ident = view.by_ident()
             rules = HiddenRules(projects=cfg.hidden.projects, labels=cfg.hidden.labels)
             for ident in chosen:
                 # a row-less claim is hidden when its project is (no labels are known)
@@ -125,11 +125,7 @@ def claims(ctx: Context) -> Outcome:
                 ):
                     continue
                 entries.append(_entry(conn, view, ident, live[ident], ranked))
-            counts = view.counts()
-            states = [
-                boardstate.board_state(conn, cfg, n, now, counts=counts.get(n, boardstate.ZERO))
-                for n in names
-            ]
+            states = ticketout.board_states(conn, ctx, view, names)
     else:
         states = [boardstate.board_state(None, cfg, n, now) for n in names]
     data: dict[str, Any] = {

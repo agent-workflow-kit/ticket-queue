@@ -31,7 +31,7 @@ already been given its verdicts. The caller that runs a query must let that erro
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -205,6 +205,11 @@ def _done(v: _View) -> Verdict:
 
 
 def _hidden(t: StoredTicket, v: _View, ri: RuleInputs) -> Verdict:
+    return _hidden_by(t, v, ri.hidden)
+
+
+def _hidden_by(t: StoredTicket, v: _View, hidden: HiddenRules) -> Verdict:
+    """The ``hidden`` verdict: the one definition, shared by ``evaluate`` and ``is_hidden``."""
     if t.tombstone:
         return _fail("hidden")
     labels = v.fields.get("labels")
@@ -215,15 +220,15 @@ def _hidden(t: StoredTicket, v: _View, ri: RuleInputs) -> Verdict:
     elif not all(isinstance(x, str) for x in labels):
         labels = None
     if labels is None:
-        if ri.hidden.labels:
+        if hidden.labels:
             return _fail("hidden")
         labels = []
-    return _fail("hidden") if ri.hidden.hides(t.key, labels) else _PASS
+    return _fail("hidden") if hidden.hides(t.key, labels) else _PASS
 
 
 def is_hidden(ticket: StoredTicket, hidden: HiddenRules) -> bool:
     """Whether the ``hidden`` rule fails for ``ticket`` (a tombstone, or the config hides it)."""
-    return _hidden(ticket, _View(ticket), RuleInputs.default(hidden, None)).result != "pass"
+    return _hidden_by(ticket, _View(ticket), hidden).result != "pass"
 
 
 def _status(v: _View, ri: RuleInputs) -> Verdict:
@@ -317,20 +322,20 @@ def _parent(v: _View, ri: RuleInputs) -> Verdict:
 def evaluate(ticket: StoredTicket, inputs: RuleInputs, facts: StoreFacts) -> Eligibility:
     """Every rule's verdict for ``ticket``, and the eligibility they add up to."""
     v = _View(ticket)
-    checks: dict[Rule, Callable[[], Verdict]] = {
-        "done": lambda: _done(v),
-        "gone": lambda: _fail("gone") if ticket.gone_at is not None else _PASS,
-        "hidden": lambda: _hidden(ticket, v, inputs),
-        "claimed": lambda: _fail("claimed") if facts.claimed else _PASS,
-        "skipped": lambda: _fail("skipped") if facts.skipped else _PASS,
-        "status": lambda: _status(v, inputs),
-        "pointed": lambda: _pointed(v, inputs),
-        "sprint": lambda: _sprint(v, inputs),
-        "unblocked": lambda: _unblocked(v, inputs),
-        "assignee": lambda: _assignee(v, inputs),
-        "parent": lambda: _parent(v, inputs),
+    # one verdict per rule, computed in the table order
+    raw: dict[Rule, Verdict] = {
+        "done": _done(v),
+        "gone": _fail("gone") if ticket.gone_at is not None else _PASS,
+        "hidden": _hidden(ticket, v, inputs),
+        "claimed": _fail("claimed") if facts.claimed else _PASS,
+        "skipped": _fail("skipped") if facts.skipped else _PASS,
+        "status": _status(v, inputs),
+        "pointed": _pointed(v, inputs),
+        "sprint": _sprint(v, inputs),
+        "unblocked": _unblocked(v, inputs),
+        "assignee": _assignee(v, inputs),
+        "parent": _parent(v, inputs),
     }
-    raw = {rule: checks[rule]() for rule in RULES}
     overrides = facts.pinned or facts.named_claim
     verdicts: dict[Rule, Verdict] = {}
     overridden: list[Rule] = []
@@ -340,7 +345,9 @@ def evaluate(ticket: StoredTicket, inputs: RuleInputs, facts: StoreFacts) -> Eli
             verdict = Verdict(verdict.result, verdict.reason, True)
             overridden.append(rule)
         verdicts[rule] = verdict
-    blocking = [r for r in RULES if raw[r].result != "pass" and not (overrides and r not in HARD)]
+    blocking: list[Rule] = [
+        r for r in RULES if raw[r].result != "pass" and not (overrides and r not in HARD)
+    ]
     first = raw[blocking[0]] if blocking else None
     return Eligibility(
         verdicts=verdicts,

@@ -32,7 +32,7 @@ A tombstone or degraded row has no readable content: every signal is unknown, ex
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -172,6 +172,42 @@ class Score:
     terms: tuple[Term, ...]  # in ``SIGNALS`` order
     exact: Fraction  # the exact sum of the contributions
     total: Decimal  # ``exact`` rounded half up to two decimals
+
+
+class LazyScore(Score):
+    """A ``Score`` computed on first use: for a ticket whose score nothing may ever read.
+
+    The three fields are properties over one call of ``compute`` (made at most once), so a reader
+    sees exactly the ``Score`` that ``score_ticket`` returns; a view that never reads it (the
+    counts of ``boards``, the head of the order) never pays for it. Not thread-safe in the sense
+    that two first reads may both compute, which gives the same value.
+    """
+
+    _compute: Callable[[], Score]
+    _score: Score | None
+
+    def __init__(self, compute: Callable[[], Score]) -> None:
+        object.__setattr__(self, "_compute", compute)
+        object.__setattr__(self, "_score", None)
+
+    def _get(self) -> Score:
+        score = self._score
+        if score is None:
+            score = self._compute()
+            object.__setattr__(self, "_score", score)
+        return score
+
+    @property
+    def terms(self) -> tuple[Term, ...]:  # pyright: ignore[reportIncompatibleVariableOverride]
+        return self._get().terms
+
+    @property
+    def exact(self) -> Fraction:  # pyright: ignore[reportIncompatibleVariableOverride]
+        return self._get().exact
+
+    @property
+    def total(self) -> Decimal:  # pyright: ignore[reportIncompatibleVariableOverride]
+        return self._get().total
 
 
 # -- reading the stored fields ----------------------------------------------------------------
@@ -332,8 +368,16 @@ def parse_ts(raw: object) -> datetime | None:
     """A strict ``YYYY-MM-DDTHH:MM:SSZ`` timestamp as an aware UTC datetime, else None."""
     if not isinstance(raw, str) or not _TS.fullmatch(raw):
         return None
-    try:
-        return datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    try:  # the same fields strptime reads (the pattern above is digits only); ~10x cheaper
+        return datetime(
+            int(raw[0:4]),
+            int(raw[5:7]),
+            int(raw[8:10]),
+            int(raw[11:13]),
+            int(raw[14:16]),
+            int(raw[17:19]),
+            tzinfo=UTC,
+        )
     except ValueError:
         return None
 

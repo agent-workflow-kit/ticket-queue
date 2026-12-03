@@ -16,8 +16,12 @@ from functools import cached_property
 TEXT_MAX = 256
 
 
+_FOLD = {c: c + 32 for c in range(ord("A"), ord("Z") + 1)}
+
+
 def _fold(text: str) -> str:
-    return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in text)
+    """ASCII letters lowered, every other character kept (not ``str.lower``, which folds more)."""
+    return text.lower() if text.isascii() else text.translate(_FOLD)
 
 
 def glob_match(pattern: str, text: str) -> bool:

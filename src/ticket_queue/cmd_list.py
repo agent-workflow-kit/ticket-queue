@@ -19,7 +19,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from . import boardstate, failures, listquery, readview, render, ticketout
+from . import failures, listquery, readview, render, ticketout
 from .cli import Context, Outcome
 from .store import Store
 
@@ -35,22 +35,17 @@ def _wanted(ctx: Context, view: readview.View) -> list[Any]:
             if (args.skipped and view.of(r).skip is not None)
             or (args.claimed and view.of(r).claim is not None)
         ]
-    return [r for r in view.ranked if r.position is not None]
+    return list(view.head)
 
 
 def list_(ctx: Context) -> Outcome:
-    cfg = ctx.cfg
     args = ctx.args
     names = readview.select_boards(ctx)
     compiled = listquery.compile_query(ctx)
     now = datetime.now(UTC)
     with Store.open(now=now) as store, store.read() as conn:
         view = readview.load(conn, ctx, now, names)
-        counts = view.counts()
-        states = [
-            boardstate.board_state(conn, cfg, n, now, counts=counts.get(n, boardstate.ZERO))
-            for n in names
-        ]
+        states = ticketout.board_states(conn, ctx, view, names)
         matched = listquery.apply(view, _wanted(ctx, view), compiled)
         shown = matched[: args.limit]
         with_reasons = bool(args.all or args.skipped or args.claimed)

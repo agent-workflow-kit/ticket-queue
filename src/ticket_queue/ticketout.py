@@ -208,7 +208,14 @@ def board_states(
     """The ``board_state`` entries of ``names`` with this view's counts (one snapshot)."""
     counts = view.counts()
     return [
-        boardstate.board_state(conn, ctx.cfg, n, view.now, counts=counts.get(n, boardstate.ZERO))
+        boardstate.board_state(
+            conn,
+            ctx.cfg,
+            n,
+            view.now,
+            counts=counts.get(n, boardstate.ZERO),
+            known=view.hidden_of,
+        )
         for n in names
     ]
 

@@ -610,6 +610,50 @@ def _last_seq_in(fd: int) -> int:
     return 0
 
 
+def _end_of_last_line(fd: int) -> int:
+    """The offset just after the last newline of ``fd`` (0 for none): what a crash's partial last
+    line, which no reader returns, leaves out."""
+    pos = os.fstat(fd).st_size
+    while pos > 0:
+        start = max(0, pos - _CHUNK)
+        at = os.pread(fd, pos - start, start).rfind(b"\n")
+        if at >= 0:
+            return start + at + 1
+        pos = start
+    return 0
+
+
+def _reverse_lines(fd: int) -> Iterator[bytes]:
+    """The lines ``_iter_lines`` returns, newest (last) first.
+
+    Reads backward in ``_CHUNK`` windows, carrying the end of a line that began before the window,
+    and drops lines over ``MAX_RECORD_BYTES`` without buffering them (as ``_last_seq_in`` does).
+    """
+    pos = _end_of_last_line(fd)
+    first = True
+    carry = b""  # the end of a line that began before the window, up to its newline
+    overlong = False  # the line that began before the window is too long to be a record
+    while pos > 0:
+        start = max(0, pos - _CHUNK)
+        data = os.pread(fd, pos - start, start)
+        pos = start
+        parts = (data + carry).split(b"\n")
+        carry = b""
+        if first:
+            parts.pop()  # the window ends at a newline: the text after it is empty
+            first = False
+        if overlong:
+            parts.pop()  # the head of the oversized line is not a record
+            if not parts:
+                continue  # the whole window is inside it
+            overlong = False
+        if start > 0:
+            carry = parts.pop(0)  # it may begin before this window
+            if len(carry) > MAX_RECORD_BYTES:
+                carry, overlong = b"", True
+        yield from reversed(parts)
+
+
 # --- lock -----------------------------------------------------------------------------------------
 
 
@@ -810,19 +854,29 @@ class LogFile:
         *,
         as_lines: bool,
     ) -> Iterator[Any]:
+        fds = self._open_files(skipped, newest_first=False)
+        if fds is None:
+            return iter(())
+        return _Reader(fds, since, after_seq, as_lines)
+
+    def _open_files(self, skipped: list[str] | None, *, newest_first: bool) -> list[int] | None:
+        """The descriptors of the log files, oldest file first (or newest first), opened together
+        under a shared lock; ``None`` when there is no log directory."""
         dir_fd = _open_directory(self.directory, create=False)
         if dir_fd is None:
-            return iter(())
+            return None
         fds: list[int] = []
         try:
             with _flock(dir_fd, shared=True, create=False):
-                indices = _rotated_indices(dir_fd)
-                for index in reversed(indices):
+                indices = _rotated_indices(dir_fd)  # ascending: newest rotated file first
+                current = _open_file(dir_fd, LOG_NAME, os.O_RDONLY)
+                if newest_first and current is not None:
+                    fds.append(current)
+                for index in indices if newest_first else reversed(indices):
                     fd = _open_rotated(dir_fd, _rotated_name(index), skipped)
                     if fd is not None:
                         fds.append(fd)
-                current = _open_file(dir_fd, LOG_NAME, os.O_RDONLY)
-                if current is not None:
+                if not newest_first and current is not None:
                     fds.append(current)
         except BaseException:
             for fd in fds:
@@ -830,7 +884,69 @@ class LogFile:
             raise
         finally:
             os.close(dir_fd)
-        return _Reader(fds, since, after_seq, as_lines)
+        return fds
+
+    def records_newest_first(
+        self, *, containing: bytes | None = None, skipped: list[str] | None = None
+    ) -> Iterator[dict[str, Any]]:
+        """Valid records, the newest file first and each file from its end, so a caller that wants
+        the last few of a kind stops reading early. Close the iterator to release the files.
+
+        ``containing`` skips, before it is parsed, every line that does not hold those bytes (the
+        compact ASCII JSON ``append`` writes, so a key is found as ``b'"AB-1"'``; a line written
+        by hand in another spacing or escaping is not seen).
+
+        ``records`` keeps a record only when its ``seq`` is above every earlier one. Read backward
+        that holds exactly when each record has a ``seq`` below the one read before it; the first
+        one that has not raises ``OutOfOrder``, and the caller falls back to ``records``.
+        """
+        fds = self._open_files(skipped, newest_first=True)
+        return _ReverseReader(fds or [], containing)
+
+
+class OutOfOrder(Exception):
+    """A newest-first read met a record whose ``seq`` is not below the one read before it."""
+
+
+class _ReverseReader:
+    """The records of already opened files, newest first; owns the descriptors."""
+
+    def __init__(self, fds: list[int], containing: bytes | None) -> None:
+        self._fds = fds
+        self._gen: Generator[dict[str, Any]] = self._read(containing)
+
+    def __iter__(self) -> _ReverseReader:
+        return self
+
+    def __next__(self) -> dict[str, Any]:
+        try:
+            return next(self._gen)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        self._gen.close()
+        fds, self._fds = self._fds, []
+        for fd in fds:
+            os.close(fd)
+
+    def __del__(self) -> None:
+        self.close()
+
+    def _read(self, containing: bytes | None) -> Generator[dict[str, Any]]:
+        previous: int | None = None
+        for fd in list(self._fds):
+            for line in _reverse_lines(fd):
+                if containing is not None and containing not in line:
+                    continue
+                rec = _parse_line(line)
+                if rec is None:
+                    continue
+                if previous is not None and rec["seq"] >= previous:
+                    raise OutOfOrder
+                previous = rec["seq"]
+                yield rec
 
 
 class _Reader:

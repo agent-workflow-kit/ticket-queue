@@ -98,3 +98,20 @@ def load_all(conn: sqlite3.Connection) -> Iterator[StoredTicket]:
     rows = conn.execute(f"SELECT site, key, {_COLUMNS} FROM tickets ORDER BY site, key")
     for row in rows:
         yield from_row(row[0], row[1], row[2:])
+
+
+def load_member_rows(conn: sqlite3.Connection, board: str) -> list[tuple[str, str, Any]]:
+    """``(site, key, row)`` of each member of ``board`` in ``(site, key)`` order, one query.
+
+    ``row`` is the stored row in the order ``from_row`` reads, or None for a member with no
+    ticket row (the caller decodes each with ``from_row``, so one bad row does not hide the rest).
+    """
+    out: list[tuple[str, str, Any]] = []
+    for r in conn.execute(
+        f"SELECT m.site, m.key, t.key, {', '.join('t.' + c.strip() for c in _COLUMNS.split(','))} "
+        "FROM board_members m LEFT JOIN tickets t ON t.site = m.site AND t.key = m.key "
+        "WHERE m.board = ? ORDER BY m.site, m.key",
+        (board,),
+    ):
+        out.append((r[0], r[1], None if r[2] is None else r[3:]))
+    return out
