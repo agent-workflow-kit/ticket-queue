@@ -30,7 +30,7 @@ No clock, no store, no config: scores and verdicts are computed by the caller or
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
@@ -39,7 +39,7 @@ from .model import StoredTicket
 from .query import Query, TicketFields, ident_key, sort_tickets
 from .rules import Eligibility, RuleInputs, StoreFacts
 from .rules import evaluate as evaluate_rules
-from .scoring import FieldsView, Score, ScoreSettings, parse_ts, score_ticket
+from .scoring import FieldsView, LazyScore, Score, ScoreSettings, parse_ts, score_ticket
 
 _LAST = (1, "")
 _CENT = Decimal("0.01")
@@ -73,7 +73,11 @@ class Candidate:
 @dataclass(frozen=True)
 class Ranked:
     candidate: Candidate
-    order: int  # 0-based index in the full order, the ineligible tail included
+    # 0-based index in the full order, the ineligible tail included, for the entries ``rank``,
+    # ``rank_head`` and ``rank_tail`` make. The entries a view builds for one unpositioned ticket
+    # (a find or lookup by ident) carry a placeholder, the size of the head. Only ``sort_ranked``
+    # reads it, and it never receives those entries.
+    order: int
     position: int | None  # 1-based among the eligible, None for the tail
 
 
@@ -108,18 +112,29 @@ def _sort_key(c: Candidate) -> tuple[object, ...]:
     return (2, 0, -c.score.total, (0, 0), _tail(c))
 
 
+def rank_head(candidates: Sequence[Candidate]) -> tuple[list[Ranked], list[Candidate]]:
+    """The positioned candidates in order (with their positions) and the rest, unsorted.
+
+    The head of the full order of ``rank`` is exactly the positioned candidates (the sort key
+    puts every one of them before the tail), so a reader that wants only the candidates never
+    needs the deterministic score of a ticket that has no position. ``rank_tail`` finishes it.
+    """
+    head = sorted((c for c in candidates if c.positioned), key=_sort_key)
+    rest = [c for c in candidates if not c.positioned]
+    return [Ranked(c, i, i + 1) for i, c in enumerate(head)], rest
+
+
+def rank_tail(start: int, rest: Iterable[Candidate]) -> list[Ranked]:
+    """The tail of the full order (no position), by deterministic score; ``start`` is the index of
+    its first place (the size of the head)."""
+    return [Ranked(c, start + i, None) for i, c in enumerate(sorted(rest, key=_sort_key))]
+
+
 def rank(candidates: Iterable[Candidate]) -> list[Ranked]:
     """Every candidate in the full order, with positions 1..n over the positioned ones."""
-    ordered = sorted(candidates, key=_sort_key)
-    out: list[Ranked] = []
-    place = 0
-    for index, c in enumerate(ordered):
-        position = None
-        if c.positioned:
-            place += 1
-            position = place
-        out.append(Ranked(c, index, position))
-    return out
+    items = list(candidates)
+    head, rest = rank_head(items)
+    return head + rank_tail(len(head), rest)
 
 
 def sort_ranked(
@@ -154,19 +169,28 @@ def make_candidate(
     pin_index: int | None = None,
     effective_score: Decimal | None = None,
     rerank_index: int | None = None,
+    defer_score: bool = False,
 ) -> Candidate:
     """Verdicts and score of ``ticket`` at ``now`` as a ``Candidate``.
 
     ``inputs`` and ``settings`` are the owner board's (the defaults for a ticket in no pool);
-    ``pin_index`` counts only when ``facts.pinned`` (a live pin).
+    ``pin_index`` counts only when ``facts.pinned`` (a live pin). ``defer_score`` computes the
+    score only when something reads it (the value is the same; ordering a set reads the scores
+    of its candidates, its tail reads the rest, a count reads none).
     """
     if now.tzinfo is None:
         raise ValueError("now must be timezone-aware")
+    eligibility = evaluate_rules(ticket, inputs, facts)
+    score: Score
+    if defer_score:
+        score = LazyScore(lambda: score_ticket(ticket, settings, account_id=account_id, now=now))
+    else:
+        score = score_ticket(ticket, settings, account_id=account_id, now=now)
     return Candidate(
         ticket=ticket,
         board=board,
-        eligibility=evaluate_rules(ticket, inputs, facts),
-        score=score_ticket(ticket, settings, account_id=account_id, now=now),
+        eligibility=eligibility,
+        score=score,
         pin_index=pin_index if facts.pinned else None,
         effective_score=effective_score,
         rerank_index=rerank_index,

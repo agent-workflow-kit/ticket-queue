@@ -37,7 +37,6 @@ from typing import Any
 from . import (
     accounts,
     boardrun,
-    boardstate,
     cmd_rerank,
     failures,
     leases,
@@ -46,6 +45,7 @@ from . import (
     readview,
     refreshnotify,
     render,
+    ticketout,
 )
 from .cli import Context, Outcome
 from .exitcodes import EXIT_OK, TqError
@@ -279,13 +279,8 @@ def run_boards(ctx: Context, selected: list[str]) -> Outcome:
         reranked = _rerank_step(ctx, selected, open_store, log)
         with open_store() as store, store.read() as conn:
             enabled = [n for n, b in cfg.boards.items() if b.enabled]
-            counts = readview.load(conn, ctx, now, enabled).counts()
-            shown = [
-                boardstate.board_state(
-                    conn, cfg, r.board, now, counts=counts.get(r.board, boardstate.ZERO)
-                )
-                for r in ran
-            ]
+            view = readview.load(conn, ctx, now, enabled)
+            shown = ticketout.board_states(conn, ctx, view, [r.board for r in ran])
     finally:
         if scratch is not None:
             scratch.cleanup()

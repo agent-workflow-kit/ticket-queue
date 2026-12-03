@@ -89,7 +89,7 @@ def next_(ctx: Context) -> Outcome:
     now = datetime.now(UTC)
     with Store.open(now=now) as store, store.read() as conn:
         view = readview.load(conn, ctx, now, names)
-        candidates = [r for r in view.ranked if r.position is not None]
+        candidates = list(view.head)
         matched = listquery.apply(view, candidates, compiled)
         top = matched[0] if matched else None
         obj = None if top is None else ticketout.ticket_object(conn, ctx, view, top)
@@ -128,7 +128,7 @@ def _claim(
         store.now = now
         with store.read() as conn:
             view = readview.load(conn, ctx, now, names)
-            ranked = [r for r in view.ranked if r.position is not None]
+            ranked = list(view.head)
             matched = listquery.apply(view, ranked, compiled)
             order = [
                 nextclaim.Candidate(

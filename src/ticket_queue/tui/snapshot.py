@@ -91,7 +91,7 @@ def compile_request(request: Request) -> listquery.Compiled:
 def _wanted(view: readview.View, show_all: bool) -> list[Ranked]:
     if show_all:
         return list(view.ranked)
-    return [r for r in view.ranked if r.position is not None]
+    return list(view.head)
 
 
 def _code(state: dict[str, Any]) -> str | None:

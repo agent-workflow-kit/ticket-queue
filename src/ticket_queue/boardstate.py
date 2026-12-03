@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from typing import Any
 
@@ -75,33 +75,71 @@ def visible_members(
     The same predicate as the read commands' (``rules.is_hidden``: a tombstone, or a stored row
     the current ``hidden.*`` lists hide), so a hidden ticket is in no count or warning (#95).
     """
-    for site, key in conn.execute(
-        "SELECT site, key FROM board_members WHERE board = ? ORDER BY site, key", (board,)
-    ).fetchall():
+    for site, key, row in model.load_member_rows(conn, board):
+        if row is None:
+            yield None
+            continue
         try:
-            ticket = model.load_ticket(conn, site, key)
+            ticket = model.from_row(site, key, row)
         except ValueError:
             yield UNREADABLE
             continue
-        if ticket is None or not is_hidden(ticket, hidden):
+        if not is_hidden(ticket, hidden):
             yield ticket
+
+
+def pool_summary(
+    conn: sqlite3.Connection,
+    board: str,
+    hidden: HiddenRules = NO_HIDDEN,
+    known: Mapping[tuple[str, str], bool] | None = None,
+) -> tuple[int, bool]:
+    """``(pool, estimate_ambiguous)`` of the board from one pass over its members.
+
+    ``pool`` counts every visible member (a member with no ticket row or an unreadable row too).
+    ``estimate_ambiguous`` is true when the board has live members and every one names
+    ``estimate`` in ``incomplete``; an unreadable member makes it false.
+
+    ``known`` maps a ``(site, key)`` to the ``hidden`` verdict (True: hidden) the caller already
+    got from ``rules`` for that stored row in this same read transaction (``readview.View``): such
+    a member is not decoded again for that verdict, and not at all once the board is known not
+    to be ambiguous. A member not in ``known`` takes the full path (``rules.is_hidden``).
+    """
+    pool = seen = 0
+    ambiguous = True
+    for site, key, row in model.load_member_rows(conn, board):
+        if row is None:
+            pool += 1
+            continue
+        verdict = None if known is None else known.get((site, key))
+        if verdict is True:
+            continue
+        if verdict is False and not ambiguous:
+            pool += 1
+            seen += 1
+            continue
+        try:
+            ticket: StoredTicket | Unreadable = model.from_row(site, key, row)
+        except ValueError:
+            ticket = UNREADABLE
+        if verdict is None and not isinstance(ticket, Unreadable) and is_hidden(ticket, hidden):
+            continue
+        pool += 1
+        seen += 1
+        if isinstance(ticket, Unreadable):
+            ambiguous = False
+            continue
+        incomplete = ticket.fields.get("incomplete") if isinstance(ticket.fields, dict) else None
+        if not isinstance(incomplete, list) or "estimate" not in incomplete:
+            ambiguous = False
+    return pool, ambiguous and seen > 0
 
 
 def estimate_ambiguous(
     conn: sqlite3.Connection, board: str, hidden: HiddenRules = NO_HIDDEN
 ) -> bool:
     """True when the board has live members and every one names ``estimate`` in ``incomplete``."""
-    seen = 0
-    for ticket in visible_members(conn, board, hidden):
-        if ticket is None:
-            continue
-        seen += 1
-        if isinstance(ticket, Unreadable):
-            return False
-        incomplete = ticket.fields.get("incomplete") if isinstance(ticket.fields, dict) else None
-        if not isinstance(incomplete, list) or "estimate" not in incomplete:
-            return False
-    return seen > 0
+    return pool_summary(conn, board, hidden)[1]
 
 
 def _error(row: dict[str, Any]) -> dict[str, Any] | None:
@@ -134,10 +172,12 @@ def board_state(
     now: datetime,
     *,
     counts: dict[str, int] | None = None,
+    known: Mapping[tuple[str, str], bool] | None = None,
 ) -> dict[str, Any]:
     """The shared members of one configured board's entry (see the module docstring).
 
-    ``counts`` (``ZERO``'s keys) is added for an enabled board when given.
+    ``counts`` (``ZERO``'s keys) is added for an enabled board when given. ``known``: see
+    ``pool_summary`` (``View.hidden_of``).
     """
     board = cfg.boards[name]
     hidden = HiddenRules(projects=cfg.hidden.projects, labels=cfg.hidden.labels)
@@ -153,10 +193,14 @@ def board_state(
         "stale": enabled and _stale(refreshed, cfg.refresh.stale_after, now),
     }
     warnings: list[dict[str, Any]] = []
-    if row is not None:
+    summary: tuple[int, bool] | None = None  # one pass over the members serves both numbers
+    if row is not None or (enabled and conn is not None):
         assert conn is not None
+        summary = pool_summary(conn, name, hidden, known)
+    if row is not None:
+        assert summary is not None
         state["last_full_at"] = row.get("last_full_at")
-        state["pool"] = sum(1 for _ in visible_members(conn, name, hidden))
+        state["pool"] = summary[0]
         state["retry_after"] = retry_remaining(row, now) if enabled else None
         error = _error(row) if enabled else None
         if error is not None:
@@ -176,7 +220,7 @@ def board_state(
             ).fetchone()
         ):
             warnings.append(_warning("me_unknown", name))
-        if estimate_ambiguous(conn, name, hidden):
+        if summary is not None and summary[1]:
             warnings.append(
                 _warning(
                     "estimate_ambiguous",

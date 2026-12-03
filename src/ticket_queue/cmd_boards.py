@@ -17,7 +17,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from . import boardstate, failures, outbox, readview, render
+from . import boardstate, failures, outbox, readview, render, ticketout
 from .cli import Context, Outcome
 from .store import Store
 from .store import exists as store_exists
@@ -41,11 +41,8 @@ def boards(ctx: Context) -> Outcome:
     if store_exists():  # a missing store is not created by a read
         with Store.open(now=now) as store, store.read() as conn:
             enabled = [n for n, b in cfg.boards.items() if b.enabled]
-            counts = readview.load(conn, ctx, now, enabled).counts()
-            states = [
-                boardstate.board_state(conn, cfg, n, now, counts=counts.get(n, boardstate.ZERO))
-                for n in names
-            ]
+            view = readview.load(conn, ctx, now, enabled)
+            states = ticketout.board_states(conn, ctx, view, names)
             undelivered = outbox.undelivered_count(conn)
     else:
         states = [boardstate.board_state(None, cfg, n, now) for n in names]

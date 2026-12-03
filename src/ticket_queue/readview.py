@@ -28,6 +28,7 @@ import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import cached_property
 from typing import Any
 
 from . import accounts, model
@@ -35,7 +36,7 @@ from .cli import Context
 from .exitcodes import TqError
 from .hiddenrows import hidden_among
 from .hiddenrules import HiddenRules
-from .ordering import Candidate, Ranked, make_candidate, rank
+from .ordering import Candidate, Ranked, make_candidate, rank_head, rank_tail
 from .rerank import apply as rerank_apply
 from .rerank import results as rerank_results
 from .rules import RuleInputs, StoreFacts, is_live
@@ -92,11 +93,36 @@ class BoardRerank:
 
 @dataclass
 class View:
+    """The loaded set, ordered.
+
+    ``head`` is the candidates (the tickets that have a ``position``) in their order; ``rest`` is
+    every other ticket of the set, not yet sorted. Both orders need scores (the candidates' for the
+    head, every ticket's deterministic score for the rest), which a reader of the counts or of one
+    ticket never needs, so each is built on first use: ``boards`` scores nothing, ``list`` scores
+    the candidates, ``list --all`` scores everything. ``ranked`` is the head, then the sorted rest.
+    """
+
     now: datetime
-    ranked: list[Ranked]  # the full order of the loaded set, the ineligible tail included
+    candidates: list[Candidate]  # every ticket of the set, in no order
     joined: dict[Ident, Joined]
     hidden: set[Ident]  # requested extra keys that the hidden rule dropped
     rerank: dict[str, BoardRerank] = field(default_factory=dict)  # by owner board
+    # The ``hidden`` verdict (True: hidden) of every ticket this load evaluated, the dropped ones
+    # included: the one ``rules`` answer, so a board's pool count need not decide it again.
+    hidden_of: dict[Ident, bool] = field(default_factory=dict)
+
+    @cached_property
+    def head(self) -> list[Ranked]:
+        return rank_head(self.candidates)[0]
+
+    @cached_property
+    def rest(self) -> list[Candidate]:
+        return [c for c in self.candidates if not c.positioned]
+
+    @cached_property
+    def ranked(self) -> list[Ranked]:
+        """The full order of the loaded set, the ineligible tail included."""
+        return self.head + rank_tail(len(self.head), self.rest)
 
     def rerank_ref(self, r: Ranked) -> tuple[rerank_apply.Ref, rerank_results.Stored] | None:
         """The result's say about this ticket (and the result), when it names it."""
@@ -113,26 +139,38 @@ class View:
         return self.joined[(t.site, t.key)]
 
     def find(self, site: str, key: str) -> Ranked | None:
-        for r in self.ranked:
-            t = r.candidate.ticket
-            if (t.site, t.key) == (site, key):
-                return r
+        """The ticket's place in the order. A ticket that has no position gets its tail entry with
+        ``order`` the size of the head: neither the head nor the tail is sorted to answer this."""
+        for c in self.candidates:
+            if (c.ticket.site, c.ticket.key) != (site, key):
+                continue
+            if not c.positioned:
+                return Ranked(c, len(self.candidates) - len(self.rest), None)
+            for r in self.head:
+                if r.candidate is c:
+                    return r
         return None
+
+    def by_ident(self) -> dict[Ident, Ranked]:
+        """Every ticket of the set by ``(site, key)``, as ``find`` returns it (no tail sort)."""
+        out = {(r.candidate.ticket.site, r.candidate.ticket.key): r for r in self.head}
+        for c in self.rest:
+            out[(c.ticket.site, c.ticket.key)] = Ranked(c, len(self.head), None)
+        return out
 
     def counts(self) -> dict[str, dict[str, int]]:
         """Per owner board: the ``eligible``, ``claimed``, ``pinned``, ``pinned_blocked`` and
         ``skipped`` numbers of ``board_state`` (``pinned``: a live pin no hard rule blocks)."""
         out: dict[str, dict[str, int]] = {}
-        for r in self.ranked:
-            c = r.candidate
+        for c in self.candidates:
             if c.board is None:
                 continue
             n = out.setdefault(
                 c.board,
                 {"eligible": 0, "claimed": 0, "pinned": 0, "pinned_blocked": 0, "skipped": 0},
             )
-            j = self.of(r)
-            n["eligible"] += r.position is not None
+            j = self.joined[(c.ticket.site, c.ticket.key)]
+            n["eligible"] += c.positioned
             n["claimed"] += j.claim is not None
             n["skipped"] += j.skip is not None
             if c.eligibility.pinned_blocked:
@@ -255,6 +293,7 @@ def load(
     candidates = []
     joined: dict[Ident, Joined] = {}
     dropped: set[Ident] = set()
+    hidden_of: dict[Ident, bool] = {}
     for t in model.load_all(conn):
         ident = (t.site, t.key)
         if ident not in wanted:
@@ -281,8 +320,11 @@ def load(
             account_id=account_id,
             now=now,
             pin_index=None if pin is None else pin.position - 1,
+            defer_score=True,
         )
-        if c.eligibility.verdicts["hidden"].result != "pass":
+        is_dropped = c.eligibility.verdicts["hidden"].result != "pass"
+        hidden_of[ident] = is_dropped
+        if is_dropped:
             dropped.add(ident)
             continue
         candidates.append(c)
@@ -292,7 +334,7 @@ def load(
     applied: dict[str, BoardRerank] = {}
     if rerank:
         candidates, applied = _apply_results(conn, ctx, now, chosen, candidates)
-    return View(now, rank(candidates), joined, dropped & extra_keys, applied)
+    return View(now, candidates, joined, dropped & extra_keys, applied, hidden_of)
 
 
 def _apply_results(

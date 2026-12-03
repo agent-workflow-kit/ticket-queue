@@ -120,6 +120,8 @@ def accessor(view: View, r: Ranked) -> StoredTicketFields:
 
 def partition(view: View, items: Iterable[Ranked], compiled: Compiled) -> tuple[list[Ranked], int]:
     """The items the query is true for (in the given order) and how many it leaves unknown."""
+    if compiled.query.where is None:  # no condition: every item is kept (no accessor is built)
+        return list(items), 0
     kept: list[Ranked] = []
     unknown = 0
     for r in items:

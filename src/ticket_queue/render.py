@@ -130,6 +130,10 @@ def sanitize_line(text: str, *, max_chars: int | None = None) -> str:
 
     ``max_chars`` bounds the output (markers are atomic); a longer text ends with an ellipsis.
     """
+    if text.__class__ is str and text.isascii() and text.isprintable():
+        # printable ASCII (0x20-0x7E) is never marked and has width 1: only the cut can change it
+        if max_chars is None or len(text) <= max_chars:
+            return text
     return _render(text, multiline=False, max_chars=max_chars, max_line_width=None)
 
 

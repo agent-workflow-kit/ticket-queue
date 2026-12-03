@@ -15,6 +15,7 @@ Detail pane), the history at ``HISTORY_MAX`` records.
 from __future__ import annotations
 
 import collections
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -23,7 +24,7 @@ from typing import Any
 from .. import cmd_why, gateway, manual, model, render, ticketout, ticketstore
 from ..cli import Context
 from ..exitcodes import TqError
-from ..logs import LogFile
+from ..logs import LogFile, OutOfOrder
 from ..store import Store
 from ..store import exists as store_exists
 
@@ -123,29 +124,79 @@ def history_line(rec: dict[str, Any]) -> str:
     return _line(f"{rec.get('ts')} {event} {rec.get('actor')} {' '.join(extra)}".rstrip())
 
 
+def _is_history_of(rec: dict[str, Any], site: str, key: str) -> bool:
+    return rec.get("event") in HISTORY_EVENTS and rec.get("site") == site and rec.get("key") == key
+
+
+def _history_forward(
+    log: LogFile, site: str, key: str, should_stop: Callable[[], bool] | None
+) -> list[dict[str, Any]] | None:
+    """The last ``HISTORY_MAX`` records of the ticket by reading the whole log (oldest first);
+    ``None`` when ``should_stop`` ended the scan."""
+    kept: collections.deque[dict[str, Any]] = collections.deque(maxlen=HISTORY_MAX)
+    records = log.records()
+    try:
+        for rec in records:
+            if should_stop is not None and should_stop():
+                return None
+            if _is_history_of(rec, site, key):
+                kept.append(rec)
+    finally:
+        close = getattr(records, "close", None)
+        if close is not None:
+            close()
+    return list(kept)
+
+
+def _history_newest_first(
+    log: LogFile, site: str, key: str, should_stop: Callable[[], bool] | None
+) -> list[dict[str, Any]] | None:
+    """The same records, found by reading from the end and stopping at ``HISTORY_MAX`` matches
+    (a line is parsed only when it holds the key's JSON text); ``None`` when ``should_stop`` ended
+    the scan. ``logs.OutOfOrder`` when the log's ``seq`` order is not the file order."""
+    found: list[dict[str, Any]] = []
+    stopped = False
+
+    def stop() -> bool:
+        nonlocal stopped
+        stopped = stopped or (should_stop is not None and should_stop())
+        return stopped
+
+    records = log.records_newest_first(containing=json.dumps(key).encode("ascii"), should_stop=stop)
+    try:
+        for rec in records:
+            if stop():
+                return None
+            if _is_history_of(rec, site, key):
+                found.append(rec)
+                if len(found) == HISTORY_MAX:
+                    break
+        if stopped:  # the reader ended the iteration because the caller is quitting
+            return None
+    finally:
+        records.close()
+    found.reverse()
+    return found
+
+
 def history(
     cfg: Any, site: str, key: str, should_stop: Callable[[], bool] | None = None
 ) -> list[str]:
     """The last ``HISTORY_MAX`` log records of the ticket (claims, pins, moves, skips).
 
-    ``should_stop`` is checked per record: when it answers true the scan ends at once and the
-    result is empty (the caller is quitting; nothing is cached from it).
+    The log is read from its end and the read stops at ``HISTORY_MAX`` matches (#89: the cost
+    follows the ticket's own history, not the log's size, and the lines of other tickets are never
+    parsed). A log whose ``seq`` order is not its file order is read whole instead, as it always
+    was. ``should_stop`` is checked per record and per window read: when it answers true the
+    scan ends at once and the result is empty (the caller is quitting; nothing is cached from it).
     """
-    kept: collections.deque[dict[str, Any]] = collections.deque(maxlen=HISTORY_MAX)
-    records = LogFile.from_config(cfg).records()
+    log = LogFile.from_config(cfg)
     try:
-        # todo(#89): scan newest-to-oldest and stop at 30 matches / index by ticket; do not
-        # rescan the whole log on every open and refresh
-        for rec in records:
-            if should_stop is not None and should_stop():
-                return []
-            if rec.get("event") in HISTORY_EVENTS and rec.get("site") == site:
-                if rec.get("key") == key:
-                    kept.append(rec)
-    finally:
-        close = getattr(records, "close", None)
-        if close is not None:
-            close()
+        kept = _history_newest_first(log, site, key, should_stop)
+    except OutOfOrder:
+        kept = _history_forward(log, site, key, should_stop)
+    if kept is None:
+        return []
     return [history_line(r) for r in kept] or ["(nothing recorded)"]
 
 
