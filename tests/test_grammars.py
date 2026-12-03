@@ -312,5 +312,5 @@ def test_errors_never_echo_unsafe_or_huge_values() -> None:
     ],
 )
 def test_huge_input_rejected_fast(fn: Callable[[str], Any], payload: str) -> None:
-    with cpu_ceiling(10.0, "rejecting a huge input"), pytest.raises(TqError):
+    with cpu_ceiling(2.0, "rejecting a huge input"), pytest.raises(TqError):
         fn(payload)

@@ -16,7 +16,7 @@ from ticket_queue.exitcodes import TqError
 from ticket_queue.store import Store
 
 from .claimhelpers import FakeBins, good, live
-from .helpers import wait_until
+from .helpers import open_paths, wait_until
 from .readhelpers import seed_ok
 from .releasehelpers import (
     claim_keys,
@@ -132,17 +132,6 @@ def log_lock_held() -> int:
     return fd
 
 
-def open_paths(pid: int) -> list[str]:
-    """What the process ``pid`` has open right now (its ``/proc/<pid>/fd`` links)."""
-    out = []
-    for fd in Path(f"/proc/{pid}/fd").iterdir():
-        try:
-            out.append(os.readlink(fd))
-        except OSError:  # the descriptor closed between the listing and the read
-            continue
-    return out
-
-
 def wait_in_transaction(proc: subprocess.Popen[str]) -> None:
     """Poll until ``proc`` holds the store's write lock and is blocked on the log lock.
 
@@ -171,10 +160,11 @@ def wait_in_transaction(proc: subprocess.Popen[str]) -> None:
         probe.close()
 
 
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc/self/fd")
 @pytest.mark.parametrize(
     ("sig", "code"), [(signal.SIGINT, 130), (signal.SIGTERM, 143)], ids=["sigint", "sigterm"]
 )
-@pytest.mark.parametrize("phase", ["store-lock", "log-lock"])
+@pytest.mark.parametrize("phase", ["store-open", "log-lock"])
 def test_a_signal_before_the_commit_leaves_no_partial_change_and_no_orphan_record(
     tmp_path: Path, phase: str, sig: signal.Signals, code: int
 ) -> None:
@@ -187,14 +177,21 @@ def test_a_signal_before_the_commit_leaves_no_partial_change_and_no_orphan_recor
     log_fd = None
     proc = None
     try:
-        if phase == "store-lock":
+        if phase == "store-open":
             with holder.write():
                 proc = start(release_args(cfg, "--failed"))
-                # Past its start-up: the store is open, so its next step is the write lock held
-                # above (the signal lands there whichever instant it arrives; this only picks it).
+                # Past its start-up: the store is open and the write lock is held above, so it is
+                # waiting for that lock or about to. The phase pins "signalled once the store is
+                # open, with no write done", not the exact instant of the lock wait (the signal
+                # lands in the same handler whichever instant it arrives).
                 db = str(statedir.state_directory().resolve() / "state.db")
-                wait_until("the release to open the store", lambda: db in open_paths(proc.pid))
-                assert proc.poll() is None  # waiting for the write lock
+
+                def store_open() -> bool:
+                    assert proc.poll() is None, "the release ended before it opened the store"
+                    return db in open_paths(proc.pid)
+
+                wait_until("the release to open the store", store_open)
+                assert proc.poll() is None  # still running: it cannot finish past the held lock
                 proc.send_signal(sig)
                 got = proc.wait(timeout=60)
         else:

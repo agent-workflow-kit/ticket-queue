@@ -104,7 +104,7 @@ def test_max_chars_zero_or_one() -> None:
 
 
 def test_huge_input_is_cut_without_scanning_everything() -> None:
-    with cpu_ceiling(20.0, "cutting a huge line"):
+    with cpu_ceiling(2.0, "cutting a huge line"):
         out = render.sanitize_line("x" * 50_000_000, max_chars=100)
     assert len(out) == 100
 
@@ -225,5 +225,5 @@ def test_neutralize_is_linear_on_adversarial_input() -> None:
     hostile += ("<\n" * 100_000, "<\u2215" * 100_000, "<" + "\n " * 100_000 + "u" * 100_000)
     hostile += ("<untrusted" * 100_000, "<\U0001d42e" * 100_000)
     for payload in hostile:
-        with cpu_ceiling(20.0, "neutralizing adversarial input"):
+        with cpu_ceiling(3.0, "neutralizing adversarial input"):
             render.neutralize_untrusted(payload)

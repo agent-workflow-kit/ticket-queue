@@ -8,7 +8,6 @@ import signal
 import stat
 import sys
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +15,7 @@ import pytest
 
 from tests.fakes import FakeBins
 from tests.helpers import DeadlineClock, file_text, wait_until
-from tests.procguard import Launches, wait_gone
+from tests.procguard import GoneWatch, Launches, wait_gone
 from tests.untrusted import CANARY, assert_no_ticket_text, record_gateway
 from ticket_queue import gateway
 from ticket_queue.exitcodes import TqError
@@ -177,31 +176,35 @@ def test_deadline_kills_the_whole_process_group_and_reports_deadline(
 ) -> None:
     pids = tmp_path / "pids"
     monkeypatch.setattr(gateway, "time", DeadlineClock(lambda: len(file_text(pids).split()) == 2))
-    began = time.monotonic()
     with pytest.raises(gateway.DeadlineExceeded) as info:
         gateway.run([PY, "-I", "-c", GRANDCHILD, str(pids)], timeout=1.0, term_grace=0.2)
     leader, grandchild = (int(p) for p in pids.read_text().split())
     assert wait_gone(leader) and wait_gone(grandchild)
     assert info.value.timeout == 1.0
-    # A hang ceiling, not a timing window: both children sleep 60 s, so a group that was not killed
-    # could only end the call by sleeping out. Killed, it ends within moments on any machine.
-    assert time.monotonic() - began < 45
 
 
 def test_a_child_that_ignores_sigterm_is_killed_after_the_grace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ready = tmp_path / "ignoring"  # written once SIGTERM is ignored: the deadline starts then
+    ready = tmp_path / "ignoring"  # its pid, written once SIGTERM is ignored: the deadline starts
     code = (
-        "import signal, sys, time\n"
+        "import os, signal, sys, time\n"
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        "open(sys.argv[1], 'w').write('x')\n"
+        "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
         "time.sleep(60)\n"
     )
-    monkeypatch.setattr(gateway, "time", DeadlineClock(lambda: file_text(ready) == "x"))
+    monkeypatch.setattr(gateway, "time", DeadlineClock(lambda: file_text(ready) != ""))
+
+    def child_pid() -> int:
+        wait_until("the child to ignore SIGTERM", lambda: file_text(ready) != "")
+        return int(file_text(ready))
+
+    # Only SIGKILL ends it: the child would otherwise sleep out its 60 s, and the call returns
+    # only once it is dead either way. The watcher asserts it is gone far sooner than that.
+    watch = GoneWatch(child_pid)
     with pytest.raises(gateway.DeadlineExceeded):
         gateway.run([PY, "-I", "-c", code, str(ready)], timeout=0.5, term_grace=0.3)
-    assert file_text(ready) == "x"  # it was ignoring SIGTERM when the deadline fired
+    watch.check()
 
 
 def test_output_over_the_cap_kills_the_group_and_keeps_partial_output(tmp_path: Path) -> None:

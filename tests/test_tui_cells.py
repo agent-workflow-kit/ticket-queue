@@ -71,7 +71,7 @@ def test_width_one_is_an_ellipsis_for_longer_text_and_the_text_when_it_fits() ->
 
 
 def test_a_megabyte_title_costs_the_same_as_a_short_one() -> None:
-    with cpu_ceiling(10.0, "fitting a megabyte title"):
+    with cpu_ceiling(2.0, "fitting a megabyte title"):
         out = cells.fit("x\x1b" * 500_000, 20)
     assert render.display_width(out) <= 20
 

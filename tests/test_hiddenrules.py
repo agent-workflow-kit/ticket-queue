@@ -36,7 +36,7 @@ def test_glob_cases(pattern: str, text: str, expected: bool) -> None:
 
 def test_glob_is_iterative_and_linear_enough_for_pathological_patterns() -> None:
     pattern = "*a" * 60 + "b"
-    with cpu_ceiling(10.0, "matching a pathological glob"):
+    with cpu_ceiling(2.0, "matching a pathological glob"):
         assert glob_match(pattern, "a" * 256) is False
 
 

@@ -37,6 +37,7 @@ from .cmdhelpers import run_json
 from .fakes import FakeBins, assert_no_floor_absent_flags
 from .helpers import DeadlineClock, file_text
 from .manualhelpers import sql
+from .procguard import GoneWatch
 from .readhelpers import seed_ok
 from .refreshhelpers import log_records, rows
 from .rerankhelpers import Clock, config, order, plugin_copy, seed_three
@@ -493,7 +494,11 @@ def test_a_session_that_ignores_sigterm_is_killed_after_the_grace(
     exec_running(fakebin, monkeypatch)
     rule = response(["exec"], ignore_term=True, sleep=60, ready=True)
     fakebin.scenario("claude-session", agent=agent(), responses=[rule])
+    # The session sleeps 60 s and ignores SIGTERM: the run returns only once it is dead, which
+    # sleeping it out also does. The watcher asserts SIGKILL took it down far sooner.
+    watch = GoneWatch(lambda: fakebin.wait_ready("claude-session")[0])
     code, body = rerank(capsys, cfg)
+    watch.check()
     assert code == 12 and zeta(body)["reason"] == "deadline"
     assert tmp_entries() == []
     assert all(s.get("forgotten") for s in fake_sessions(fakebin))

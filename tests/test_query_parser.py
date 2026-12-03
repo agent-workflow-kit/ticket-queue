@@ -367,13 +367,13 @@ def test_error_messages_are_single_line_and_sanitized() -> None:
 
 
 def test_oversized_input_rejected_fast() -> None:
-    with cpu_ceiling(10.0, "rejecting oversized input"):
+    with cpu_ceiling(2.0, "rejecting oversized input"):
         for text in ("a" * 1_000_000, "(" * 1_000_000, "'" * 1_000_000, "NOT " * 250_000):
             bad(text)
 
 
 def test_adversarial_at_cap_is_linear() -> None:
-    with cpu_ceiling(10.0, "parsing adversarial input at the cap"):
+    with cpu_ceiling(2.0, "parsing adversarial input at the cap"):
         for text in (
             "(" * 999,
             "NOT " * 249 + "x",

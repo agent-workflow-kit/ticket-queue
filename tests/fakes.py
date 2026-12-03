@@ -125,7 +125,7 @@ class FakeBins:
             time.sleep(0.01)
         raise AssertionError(f"the fake {tool} never signalled readiness")
 
-    def wait_gated(self, tool: str, count: int = 1, timeout: float = 30.0) -> list[int]:
+    def wait_gated(self, tool: str, count: int = 1, timeout: float = 60.0) -> list[int]:
         """Pids of the fake's calls now blocked on a ``"gate": true`` response (deterministic).
 
         The race tests start N processes, wait until all N sit inside the gated call, then

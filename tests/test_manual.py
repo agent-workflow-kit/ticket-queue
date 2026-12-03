@@ -657,21 +657,38 @@ def slow_read_clock(fakebin: FakeBins, monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+class _GateWorker(threading.Thread):
+    """A thread whose failure is raised by ``join`` (a bare thread would only print it)."""
+
+    def __init__(self, fakebin: FakeBins, action: Callable[[], None]) -> None:
+        super().__init__()
+        self._fakebin = fakebin
+        self._action = action
+        self.error: BaseException | None = None
+
+    def run(self) -> None:
+        try:
+            self._fakebin.wait_gated("ticketctl")
+            self._action()
+        except BaseException as exc:  # re-raised by join, on the test's own thread
+            self.error = exc
+        finally:
+            self._fakebin.open_gate("ticketctl")  # never leave the read blocked
+
+    def join(self, timeout: float | None = None) -> None:
+        super().join(timeout)
+        if self.error is not None:
+            raise self.error
+
+
 def run_during_the_live_read(fakebin: FakeBins, action: Callable[[], None]) -> threading.Thread:
     """Run ``action`` while the fake's gated ``get`` is in flight, then let the read finish.
 
     The skip is issued and blocked in its live read (the gate), ``action`` runs, and only then
-    does the read end: the order of the three is fixed by the gate, not by sleeps.
+    does the read end: the order of the three is fixed by the gate, not by sleeps. The gate is
+    opened whatever happens (the wait for it, ``action``), and a failure is raised by ``join``.
     """
-
-    def worker() -> None:
-        fakebin.wait_gated("ticketctl")
-        try:
-            action()
-        finally:
-            fakebin.open_gate("ticketctl")
-
-    thread = threading.Thread(target=worker)
+    thread = _GateWorker(fakebin, action)
     thread.start()
     return thread
 

@@ -402,7 +402,7 @@ def test_garbage_shaped_stored_fields_never_crash() -> None:
 def test_huge_label_list_with_max_patterns_stays_bounded() -> None:
     ri = inputs(hidden=HiddenRules(labels=["*a" * 60 + "b"] * 100))
     t = stored(labels=["a" * 256] * 5)
-    with cpu_ceiling(30.0, "matching max-size hidden patterns"):
+    with cpu_ceiling(2.0, "matching max-size hidden patterns"):
         assert run(t, ri).verdicts["hidden"].result == "pass"
 
 
