@@ -6,6 +6,9 @@ import json
 import os
 import subprocess
 import sys
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +17,68 @@ from referencing import Registry, Resource
 
 ROOT = Path(__file__).parent.parent
 SCHEMAS = ROOT / "schemas"
+
+
+@contextmanager
+def cpu_ceiling(seconds: float, what: str) -> Iterator[None]:
+    """Fail when the block burns more than ``seconds`` of this process's CPU time.
+
+    For the complexity guards (a pathological input must not blow up). Elapsed wall time varies
+    with machine load, so it cannot back an assertion; CPU time does not wait for other processes.
+    The ceiling is set orders of magnitude above the real cost: it detects a quadratic or
+    exponential regression (minutes of CPU), never a slow machine.
+    """
+    began = time.process_time()
+    yield
+    used = time.process_time() - began
+    assert used < seconds, (
+        f"{what} used {used:.1f}s of CPU, ceiling {seconds}s: a complexity blow-up"
+    )
+
+
+def wait_until(what: str, condition: Callable[[], bool], timeout: float = 60.0) -> None:
+    """Poll ``condition`` until it holds, within a generous ceiling.
+
+    The ceiling is only the end of a hang: a miss fails naming ``what`` was awaited. Use this to
+    wait for an observable fact (a file, a descriptor, a state), never to wait out a guessed delay.
+    """
+    end = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= end:
+            raise AssertionError(f"timed out after {timeout}s waiting for {what}")
+        time.sleep(0.01)
+
+
+def file_text(path: Path) -> str:
+    """The text of ``path``, or ``""`` while it does not exist yet (for ``wait_until``)."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+
+
+class DeadlineClock:
+    """A virtual ``gateway.time`` for the deadline tests: it does not run until the child is ready.
+
+    A real one-second deadline can expire before a loaded machine has even started the child
+    (the child then never records what the test checks). This clock stays at 0 while ``ready()``
+    is false and then moves ``STEP`` seconds per reading, so the deadline expires only after the
+    child has reached the state under test, and always after the same number of readings. Its
+    origin is 0, never the wall clock; ``sleep`` is the real one (the polls still wait).
+    """
+
+    STEP = 0.5
+
+    def __init__(self, ready: Callable[[], bool]) -> None:
+        self.ready = ready
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        if self.ready():
+            self.now += self.STEP
+        return self.now
+
+    sleep = staticmethod(time.sleep)
 
 
 def _registry() -> Registry:

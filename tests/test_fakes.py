@@ -177,13 +177,36 @@ def test_unimplemented_real_commands_fail_loudly(fakebin: FakeBins) -> None:
     assert done.returncode == 1 and json.loads(done.stdout)["error"]["code"] == "internal"
 
 
+def test_a_gated_response_blocks_until_the_test_opens_the_gate(fakebin: FakeBins) -> None:
+    gated = {"match": ["whoami"], "gate": True, "stdout": {"x": 1}, "unchecked": True}
+    fakebin.scenario("ticketctl", responses=[gated])
+    procs = [
+        subprocess.Popen(
+            ["ticketctl", "whoami"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        for _ in range(2)
+    ]
+    try:
+        assert sorted(fakebin.wait_gated("ticketctl", count=2)) == sorted(p.pid for p in procs)
+        assert all(p.poll() is None for p in procs)  # both sit in the gate: neither has answered
+        fakebin.open_gate("ticketctl")
+        results = [p.communicate(timeout=60) for p in procs]
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=30)
+    assert [p.returncode for p in procs] == [0, 0]
+    assert all(json.loads(out) == {"x": 1} for out, _ in results)
+
+
 def test_sigint_exits_130_like_the_real_program(fakebin: FakeBins) -> None:
     fakebin.scenario("ticketctl", responses=[{"match": ["whoami"], "sleep": 30}])
     proc = subprocess.Popen(["ticketctl", "whoami"], stderr=subprocess.PIPE, text=True)
     [pid] = fakebin.wait_ready("ticketctl")
     assert pid == proc.pid
     proc.send_signal(signal.SIGINT)
-    assert proc.wait(timeout=10) == 130
+    assert proc.wait(timeout=60) == 130
     assert proc.stderr is not None and proc.stderr.read() == "ticketctl: interrupted\n"
     proc.stderr.close()
 

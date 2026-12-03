@@ -28,8 +28,10 @@ exits 22 ``invalid_value``), ``page_cap`` (most tickets one call returns, whatev
 says; a cursor and ``truncated`` follow), ``expire_cursors`` (a call with ``--cursor`` exits 22
 ``invalid_request`` / ``cursor_expired``) and
 ``responses``, a list of canned replies ``{"match": [argv tokens that must all be present],
-"exit", "stdout" (object or text), "stderr", "sleep", "flood_bytes", "ignore_term", "times"}``
-used before any built-in handling.
+"exit", "stdout" (object or text), "stderr", "sleep", "gate", "flood_bytes", "ignore_term",
+"times"}`` used before any built-in handling. ``gate`` (true) is the deterministic alternative to
+``sleep``: the call appends its pid to ``gated-ticketctl`` and waits until the test creates
+``gate-open-ticketctl`` (``FakeBins.wait_gated`` / ``open_gate``), so a race needs no guessed delay.
 """
 
 import argparse
@@ -51,6 +53,9 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 SCENARIO = os.path.join(HERE, "fake-ticketctl.json")
 LOG = os.path.join(HERE, "invocations.jsonl")
 READY = os.path.join(HERE, "ready-ticketctl")
+GATED = os.path.join(HERE, "gated-ticketctl")
+GATE_OPEN = os.path.join(HERE, "gate-open-ticketctl")
+GATE_CEILING_S = 120.0
 PROG = "ticketctl"
 VERSION = "0.42.2"
 STATUS_CATEGORIES = ("new", "indeterminate", "done")
@@ -914,6 +919,16 @@ def play(rule):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if rule.get("sleep"):
         time.sleep(rule["sleep"])
+    if rule.get("gate"):
+        with open(GATED, "a", encoding="utf-8") as fh:
+            fh.write(f"{os.getpid()}\n")
+        end = time.monotonic() + GATE_CEILING_S
+        parent = os.getppid()
+        while not os.path.exists(GATE_OPEN):
+            if time.monotonic() >= end or os.getppid() != parent:  # never leave an orphan behind
+                sys.stderr.write("ticketctl: the gate was never opened\n")
+                return 1
+            time.sleep(0.005)
     flood = rule.get("flood_bytes", 0)
     chunk = b"x" * 65536
     while flood > 0:

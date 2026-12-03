@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from ticket_queue.hiddenrules import NO_HIDDEN, HiddenRules, glob_match
+
+from .helpers import cpu_ceiling
 
 
 @pytest.mark.parametrize(
@@ -36,9 +36,8 @@ def test_glob_cases(pattern: str, text: str, expected: bool) -> None:
 
 def test_glob_is_iterative_and_linear_enough_for_pathological_patterns() -> None:
     pattern = "*a" * 60 + "b"
-    start = time.monotonic()
-    assert glob_match(pattern, "a" * 256) is False
-    assert time.monotonic() - start < 1.0
+    with cpu_ceiling(10.0, "matching a pathological glob"):
+        assert glob_match(pattern, "a" * 256) is False
 
 
 def test_glob_text_is_cut_to_256_characters() -> None:

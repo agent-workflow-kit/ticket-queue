@@ -92,7 +92,7 @@ def test_prune_beside_claims_never_leaves_a_claim_without_its_ticket(
     slow = [
         {
             "match": ["get", k],
-            "sleep": 1,
+            "gate": True,
             "stdout": {"tickets": [good(k)], "errors": []},
             "unchecked": True,
             "times": 1,
@@ -101,7 +101,9 @@ def test_prune_beside_claims_never_leaves_a_claim_without_its_ticket(
     ]
     live(fakebin, *[good(k) for k in keys], responses=slow)
     procs = [start(["--config", str(cfg), "claim", k, "--holder", "h", "--json"]) for k in keys]
-    procs += [start(prune_args(cfg)) for _ in range(2)]
+    fakebin.wait_gated("ticketctl", count=len(keys))  # every renewal is mid-read ...
+    procs += [start(prune_args(cfg)) for _ in range(2)]  # ... when the pruners start
+    fakebin.open_gate("ticketctl")
     results = finish(procs)
     assert [c for c, _, _ in results] == [0] * 6, [(c, e[-300:]) for c, _, e in results]
     assert [r["key"] for r in claim_rows()] == keys
@@ -126,13 +128,15 @@ def test_prune_beside_a_renewal_keeps_the_claim_and_its_ticket(
     add_claim("AB-1", holder="h", ttl=timedelta(hours=1))
     slow = {
         "match": ["get"],
-        "sleep": 1,
+        "gate": True,
         "stdout": {"tickets": [good("AB-1")], "errors": []},
         "unchecked": True,
     }
     live(fakebin, good("AB-1"), responses=[{**slow, "times": 1}])
     renew = start(["--config", str(cfg), "claim", "AB-1", "--holder", "h", "--json"])
+    fakebin.wait_gated("ticketctl")  # the renewal is mid-read when the pruners start
     pruners = [start(prune_args(cfg)) for _ in range(2)]
+    fakebin.open_gate("ticketctl")
     results = finish([renew, *pruners])
     assert all(c == 0 for c, _, _ in results), results
     assert json.loads(results[0][1])["renewed"] is True

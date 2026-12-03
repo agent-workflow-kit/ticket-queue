@@ -15,7 +15,7 @@ from ticket_queue import config as config_module
 from .claimhelpers import FakeBins, good, live
 from .cmdhelpers import write_config
 from .helpers import clean_env
-from .outboxhelpers import alive, enqueue_claim, kill_recorded, rows
+from .outboxhelpers import dies, enqueue_claim, kill_recorded, rows
 from .readhelpers import seed_ok
 
 DEADLINE_S = 60
@@ -140,7 +140,7 @@ def test_a_sigint_during_delivery_leaves_the_row_due_and_kills_the_hook_group(
             proc.wait(timeout=30)
         kill_recorded(pidfile)
     assert proc.returncode == 130
-    assert not alive(int(pidfile.read_text()))
+    assert dies(int(pidfile.read_text()))
     (row,) = rows()
     assert row["delivered_at"] is None and row["lease_until"] is None and row["attempts"] == 1
 
@@ -198,7 +198,7 @@ def test_a_sigint_during_a_claims_delivery_kills_the_hook_and_frees_the_lease(
             proc.wait(timeout=30)
         kill_recorded(pidfile)
     assert proc.returncode == 130
-    assert not alive(int(pidfile.read_text()))
+    assert dies(int(pidfile.read_text()))
     (row,) = rows()
     # released at once, not recorded as a failed attempt after the budget ran out
     assert row["delivered_at"] is None and row["lease_until"] is None

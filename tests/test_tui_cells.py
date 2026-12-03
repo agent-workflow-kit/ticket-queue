@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from ticket_queue import render
 from ticket_queue.tui import cells
+
+from .helpers import cpu_ceiling
 
 HOSTILE = [
     "\x1b[2J\x1b]0;owned\x07title",
@@ -71,9 +71,8 @@ def test_width_one_is_an_ellipsis_for_longer_text_and_the_text_when_it_fits() ->
 
 
 def test_a_megabyte_title_costs_the_same_as_a_short_one() -> None:
-    start = time.monotonic()
-    out = cells.fit("x\x1b" * 500_000, 20)
-    assert time.monotonic() - start < 1.0
+    with cpu_ceiling(10.0, "fitting a megabyte title"):
+        out = cells.fit("x\x1b" * 500_000, 20)
     assert render.display_width(out) <= 20
 
 

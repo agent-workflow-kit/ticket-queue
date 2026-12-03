@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
@@ -11,6 +10,8 @@ import pytest
 
 from ticket_queue import grammars as g
 from ticket_queue.exitcodes import TqError
+
+from .helpers import cpu_ceiling
 
 A = "a"
 
@@ -311,7 +312,5 @@ def test_errors_never_echo_unsafe_or_huge_values() -> None:
     ],
 )
 def test_huge_input_rejected_fast(fn: Callable[[str], Any], payload: str) -> None:
-    start = time.monotonic()
-    with pytest.raises(TqError):
+    with cpu_ceiling(10.0, "rejecting a huge input"), pytest.raises(TqError):
         fn(payload)
-    assert time.monotonic() - start < 1

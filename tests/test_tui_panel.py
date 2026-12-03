@@ -448,7 +448,7 @@ def test_an_older_answer_never_replaces_a_newer_request(
         if request.quick == "login":  # the old request: answers late
             calls.append("old-read")
             gate.set()
-            release.wait(10)
+            release.wait(60)
         return snap
 
     monkeypatch.setattr(snapshot, "load", slow)

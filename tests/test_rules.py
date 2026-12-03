@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -18,7 +17,7 @@ from ticket_queue.hiddenrules import HiddenRules
 from ticket_queue.rules import RuleInputs, StoreFacts, evaluate, is_live
 
 from .fakes import ticket
-from .helpers import _registry
+from .helpers import _registry, cpu_ceiling
 
 NOW = datetime(2026, 11, 29, 12, 0, 0, tzinfo=UTC)
 ME = "acct-me"
@@ -403,9 +402,8 @@ def test_garbage_shaped_stored_fields_never_crash() -> None:
 def test_huge_label_list_with_max_patterns_stays_bounded() -> None:
     ri = inputs(hidden=HiddenRules(labels=["*a" * 60 + "b"] * 100))
     t = stored(labels=["a" * 256] * 5)
-    start = time.monotonic()
-    assert run(t, ri).verdicts["hidden"].result == "pass"
-    assert time.monotonic() - start < 5
+    with cpu_ceiling(30.0, "matching max-size hidden patterns"):
+        assert run(t, ri).verdicts["hidden"].result == "pass"
 
 
 def test_evaluation_is_deterministic_and_pure() -> None:

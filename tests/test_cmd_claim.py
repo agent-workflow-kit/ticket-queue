@@ -135,13 +135,14 @@ def test_the_same_holder_renews_with_a_new_expiry_ttl_and_labels(
     add_claim("AB-1", holder="h", labels=["a=1"], ttl=timedelta(minutes=10))
     first = claim_rows()[0]
     live(fakebin, good("AB-1"))
+    before = datetime.now(UTC).replace(microsecond=0)
     body = claim(
         capsys, cfg, "AB-1", "--holder", "h", "--ttl", "5h", "--label", "b=2", "--label", "a=1"
     )
     assert body["renewed"] is True
     row = claim_rows()[0]
     assert row["claimed_at"] == first["claimed_at"] and row["ttl_s"] == 5 * 3600
-    assert when(row["expires_at"]) >= datetime.now(UTC) + timedelta(hours=4, minutes=59)
+    assert when(row["expires_at"]) >= before + timedelta(hours=5)  # the renewal's own clock
     assert json.loads(row["labels_json"]) == ["a=1", "b=2"]  # an identical pair is a no-op
     assert events("claim")[-1]["renewed"] is True
 
@@ -152,10 +153,15 @@ def test_a_renewal_without_ttl_uses_the_stored_ttl(
     seed_ok("AB-1")
     add_claim("AB-1", holder="h", ttl=timedelta(minutes=30))
     live(fakebin, good("AB-1"))
+    before = datetime.now(UTC).replace(microsecond=0)
     claim(capsys, cfg, "AB-1", "--holder", "h", "--renew")
+    after = datetime.now(UTC)
     row = claim_rows()[0]
     assert row["ttl_s"] == 1800
-    assert abs((when(row["expires_at"]) - datetime.now(UTC)).total_seconds() - 1800) < 5
+    # bracketed by the clock before and after the call (the stored second is rounded up), not by a
+    # distance from "now" that a slow machine could stretch
+    expires = when(row["expires_at"])
+    assert before + timedelta(seconds=1800) <= expires <= after + timedelta(seconds=1801)
 
 
 def test_renew_needs_a_live_claim_of_this_holder(
@@ -252,9 +258,10 @@ def test_the_same_holder_on_a_lapsed_claim_makes_a_new_claim(
     seed_ok("AB-1")
     add_claim("AB-1", holder="h", ttl=timedelta(minutes=-5))
     live(fakebin, good("AB-1"))
+    before = datetime.now(UTC).replace(microsecond=0)
     body = claim(capsys, cfg, "AB-1", "--holder", "h")
     assert body["renewed"] is False
-    assert when(claim_rows()[0]["claimed_at"]) >= datetime.now(UTC) - timedelta(seconds=30)
+    assert when(claim_rows()[0]["claimed_at"]) >= before  # a new claim, stamped by this call
 
 
 def test_a_holders_renewal_survives_done_and_skipped_with_warnings(
@@ -704,29 +711,44 @@ def test_a_real_sigterm_after_the_claim_log_line_leaves_no_claim_row(
 
 
 def test_a_claim_waits_for_a_concurrent_writer_instead_of_failing(
-    capsys: pytest.CaptureFixture[str], cfg: Path, fakebin: FakeBins
+    capsys: pytest.CaptureFixture[str],
+    cfg: Path,
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import threading
     import time
 
     seed_ok("AB-1")
     live(fakebin, good("AB-1"))
-    held = threading.Event()
+    real = liveread.get_ticket
+    released: list[float] = []
+    threads: list[threading.Thread] = []
 
-    def writer() -> None:
+    def writer(held: threading.Event) -> None:
         with store.Store.open() as s, s.write():
             held.set()
-            time.sleep(1.5)
+            time.sleep(0.3)  # only how long the lock is held: the claim cannot pass it either way
+            released.append(time.monotonic())
 
-    t = threading.Thread(target=writer)
-    t.start()
-    assert held.wait(10)
-    started = time.monotonic()
+    def lock_after_read(cfg_: Any, site: str, key: str) -> dict[str, Any]:
+        got = real(cfg_, site, key)  # the claim's next step is the write lock: take it first
+        held = threading.Event()
+        t = threading.Thread(target=writer, args=(held,))
+        t.start()
+        threads.append(t)
+        assert held.wait(60)
+        return got
+
+    monkeypatch.setattr(liveread, "get_ticket", lock_after_read)
     try:
         body = claim(capsys, cfg, "AB-1", "--holder", "h")
     finally:
-        t.join()
-    assert time.monotonic() - started >= 1.0 and body["renewed"] is False
+        for t in threads:
+            t.join()
+    assert body["renewed"] is False
+    assert released and time.monotonic() >= released[0]  # it got the lock after the writer's commit
+    assert [r["key"] for r in claim_rows()] == ["AB-1"]
 
 
 def test_a_second_claim_after_the_first_sees_the_arbiter_row(
@@ -1053,7 +1075,7 @@ def test_a_lock_taken_after_the_live_read_does_not_eat_the_ttl(
     def writer(held: threading.Event) -> None:
         with store.Store.open() as s, s.write():
             held.set()
-            time.sleep(1.5)
+            time.sleep(0.3)  # only how long the lock is held
             released.append(datetime.now(UTC))
 
     def lock_after_read(cfg_: Any, site: str, key: str) -> dict[str, Any]:
@@ -1062,7 +1084,7 @@ def test_a_lock_taken_after_the_live_read_does_not_eat_the_ttl(
         t = threading.Thread(target=writer, args=(held,))
         t.start()
         threads.append(t)
-        assert held.wait(10)
+        assert held.wait(60)
         return got
 
     monkeypatch.setattr(liveread, "get_ticket", lock_after_read)

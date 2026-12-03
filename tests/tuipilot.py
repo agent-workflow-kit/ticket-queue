@@ -18,7 +18,7 @@ from textual.worker import WorkerCancelled, WorkerState
 from ticket_queue.cli import Context
 from ticket_queue.tui.app import BrowseApp
 
-DEADLINE_S = 20.0
+DEADLINE_S = 60.0
 
 
 async def idle(app: BrowseApp, pilot: Pilot[Any]) -> None:

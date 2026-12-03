@@ -409,7 +409,7 @@ def _kill_exact(pid: int, start: int) -> bool:
             os.close(fd)
 
 
-def wait_gone(pid: int, timeout: float = 5.0) -> bool:
+def wait_gone(pid: int, timeout: float = 30.0) -> bool:
     """Whether ``pid`` is gone (or a zombie) within ``timeout`` seconds."""
     end = time.monotonic() + timeout
     while time.monotonic() < end:

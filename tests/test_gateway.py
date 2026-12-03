@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from tests.fakes import FakeBins
+from tests.helpers import DeadlineClock, file_text, wait_until
 from tests.procguard import Launches, wait_gone
 from tests.untrusted import CANARY, assert_no_ticket_text, record_gateway
 from ticket_queue import gateway
@@ -171,19 +172,36 @@ time.sleep(60)
 """
 
 
-def test_deadline_kills_the_whole_process_group_and_reports_deadline(tmp_path: Path) -> None:
+def test_deadline_kills_the_whole_process_group_and_reports_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     pids = tmp_path / "pids"
+    monkeypatch.setattr(gateway, "time", DeadlineClock(lambda: len(file_text(pids).split()) == 2))
+    began = time.monotonic()
     with pytest.raises(gateway.DeadlineExceeded) as info:
         gateway.run([PY, "-I", "-c", GRANDCHILD, str(pids)], timeout=1.0, term_grace=0.2)
     leader, grandchild = (int(p) for p in pids.read_text().split())
     assert wait_gone(leader) and wait_gone(grandchild)
     assert info.value.timeout == 1.0
+    # A hang ceiling, not a timing window: both children sleep 60 s, so a group that was not killed
+    # could only end the call by sleeping out. Killed, it ends within moments on any machine.
+    assert time.monotonic() - began < 45
 
 
-def test_a_child_that_ignores_sigterm_is_killed_after_the_grace() -> None:
-    code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+def test_a_child_that_ignores_sigterm_is_killed_after_the_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ready = tmp_path / "ignoring"  # written once SIGTERM is ignored: the deadline starts then
+    code = (
+        "import signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "open(sys.argv[1], 'w').write('x')\n"
+        "time.sleep(60)\n"
+    )
+    monkeypatch.setattr(gateway, "time", DeadlineClock(lambda: file_text(ready) == "x"))
     with pytest.raises(gateway.DeadlineExceeded):
-        gateway.run(py(code), timeout=0.5, term_grace=0.3)
+        gateway.run([PY, "-I", "-c", code, str(ready)], timeout=0.5, term_grace=0.3)
+    assert file_text(ready) == "x"  # it was ignoring SIGTERM when the deadline fired
 
 
 def test_output_over_the_cap_kills_the_group_and_keeps_partial_output(tmp_path: Path) -> None:
@@ -238,32 +256,45 @@ def test_an_orphan_is_killed_when_the_leader_can_only_be_polled_not_peeked(
         "g = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(60)'])\n"
         "open(sys.argv[1], 'w').write(str(g.pid)); print('hello')\n"
     )
-    started = time.monotonic()
-    done = gateway.run([PY, "-I", "-c", code, str(pids)], timeout=20)
-    assert time.monotonic() - started < 10
+    # No elapsed-time window: an orphan left alive would hold the pipe for 60 s, past this deadline,
+    # and run would raise DeadlineExceeded instead of returning.
+    done = gateway.run([PY, "-I", "-c", code, str(pids)], timeout=30)
     assert done.stdout == "hello\n" and done.returncode == 0
     assert wait_gone(int(pids.read_text()))
 
 
-def test_a_child_that_closes_its_pipes_but_keeps_running_hits_the_deadline() -> None:
-    code = "import os, time; os.close(1); os.close(2); time.sleep(60)"
+def test_a_child_that_closes_its_pipes_but_keeps_running_hits_the_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ready = tmp_path / "closed"  # written after both pipes are closed
+    code = (
+        "import os, sys, time\n"
+        "os.close(1); os.close(2)\n"
+        "open(sys.argv[1], 'w').write('x')\n"
+        "time.sleep(60)\n"
+    )
+    monkeypatch.setattr(gateway, "time", DeadlineClock(lambda: file_text(ready) == "x"))
     with pytest.raises(gateway.DeadlineExceeded):
-        gateway.run(py(code), timeout=0.5, term_grace=0.2)
+        gateway.run([PY, "-I", "-c", code, str(ready)], timeout=0.5, term_grace=0.2)
+    assert file_text(ready) == "x"  # the pipes were already closed when the deadline fired
 
 
-def test_stop_tracked_kills_running_children_and_run_returns_the_signal_exit() -> None:
-    started = threading.Event()
+def test_stop_tracked_kills_running_children_and_run_returns_the_signal_exit(
+    tmp_path: Path,
+) -> None:
+    running = tmp_path / "running"  # written by the child once it is up
+    code = "import sys, time\nopen(sys.argv[1], 'w').write('x')\ntime.sleep(60)\n"
 
     def stopper() -> None:
-        started.wait(10)
-        threading.Event().wait(0.5)
+        wait_until("the child to be running", lambda: file_text(running) == "x")
         gateway.stop_tracked()
 
     thread = threading.Thread(target=stopper)
     thread.start()
-    started.set()
-    done = gateway.run(py("import time; time.sleep(60)"), timeout=30)
-    thread.join()
+    try:
+        done = gateway.run([PY, "-I", "-c", code, str(running)], timeout=120)
+    finally:
+        thread.join(70)
     assert done.returncode == -9
 
 
