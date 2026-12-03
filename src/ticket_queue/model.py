@@ -42,6 +42,38 @@ class UnreadableRow(ValueError):
     hidden: bool = False
 
 
+UNDECODABLE_PREFIX = "\x00"
+
+
+def tolerant_text(raw: bytes) -> str:
+    """Decode a stored TEXT value; one that is not valid UTF-8 never raises (D-35).
+
+    Valid UTF-8 decodes as SQLite's default does. Anything else becomes the value's bytes as
+    backslash escapes behind a NUL: no key, board, timestamp or JSON text can equal or parse as it
+    (a leading NUL is not JSON, not a timestamp, and no stored identifier starts with one), so a
+    reader that cannot make sense of a damaged value treats it as it treats any other value it
+    cannot make sense of, instead of dying on ``sqlite3.OperationalError``.
+    """
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return UNDECODABLE_PREFIX + raw.decode("utf-8", "backslashreplace")
+
+
+def is_undecodable(*values: object) -> bool:
+    """Whether any of ``values`` is text ``tolerant_text`` made of bytes that were not UTF-8.
+
+    Such a site, key or board names nothing: a row that holds one is damaged, never shown, and
+    handled like a row of a hidden ticket (silent, fail closed, D-35).
+    """
+    return any(isinstance(v, str) and v.startswith(UNDECODABLE_PREFIX) for v in values)
+
+
+def printable_ident(text: str) -> str:
+    """``text`` without the ``tolerant_text`` marker, for the one place a damaged claim is named."""
+    return text.removeprefix(UNDECODABLE_PREFIX)
+
+
 def ident_text(raw: Any) -> str:
     """A ``site`` or ``key`` column read as ``CAST(.. AS BLOB)``, as text that never raises.
 

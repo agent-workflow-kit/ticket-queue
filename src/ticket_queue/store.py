@@ -38,7 +38,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import logs, render, statedir
+from . import logs, model, render, statedir
 from .exitcodes import TqError
 
 DB_NAME = "state.db"
@@ -381,7 +381,12 @@ class Tx:
         )
 
     def _counter(self) -> int:
-        return int(self.get_meta(META_SEQ) or 0)
+        """The stored counter; a value that is not a number (damaged) counts as 0, and the log's
+        tail keeps ``next_seq`` and ``append_log`` above every number already used (D-35)."""
+        try:
+            return int(self.get_meta(META_SEQ) or 0)
+        except ValueError:
+            return 0
 
     def next_seq(self) -> int:
         """Allocate the next number of the counter shared by the log and the outbox events.
@@ -459,6 +464,7 @@ class Store:
                     isolation_level=None,
                     check_same_thread=True,
                 )
+                conn.text_factory = model.tolerant_text
                 # SQLite opens by path: before it writes anything, the file it opened must be
                 # the one just checked
                 _recheck(directory, dir_fd, file_fd)

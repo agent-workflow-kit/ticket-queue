@@ -178,7 +178,7 @@ def boards(tx: Tx, st: State, now: datetime, limit: int) -> bool:
     foreign = ticketstore.foreign_members(conn, enabled, limit)
     ticketstore.delete_member_rows(tx, foreign)
     st.counts.member_rows += sum(
-        not sweep.hidden_ident(conn, rules, site, key) for site, key, _board in foreign
+        not sweep.hidden_ident(conn, rules, row.site, row.key) for row in foreign
     )
     marks = ",".join("?" * len(enabled))
     conn.execute(f"DELETE FROM boards WHERE name NOT IN ({marks})", sorted(enabled))  # noqa: S608
@@ -204,7 +204,9 @@ def orphans(tx: Tx, st: State, now: datetime, limit: int) -> bool:
     conn, rules = tx.conn, st.rules()
     rows = ticketstore.orphan_members(conn, limit)
     ticketstore.delete_member_rows(tx, rows)
-    st.counts.member_rows += sum(not rules.hides(key, ()) for _site, key, _board in rows)
+    st.counts.member_rows += sum(
+        not model.is_undecodable(row.site, row.key) and not rules.hides(row.key, ()) for row in rows
+    )
     counters = conn.execute(
         "DELETE FROM ticket_state WHERE rowid IN (SELECT s.rowid FROM ticket_state s WHERE "
         "NOT EXISTS (SELECT 1 FROM tickets t WHERE t.site = s.site AND t.key = s.key) "

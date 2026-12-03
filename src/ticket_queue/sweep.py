@@ -57,7 +57,10 @@ def dead_state(ticket: model.StoredTicket) -> str | None:
 
 def hidden_ident(conn: sqlite3.Connection, rules: HiddenRules, site: str, key: str) -> bool:
     """Whether ``(site, key)`` is hidden. A key with no row is hidden when its project is; a row
-    that cannot be read fails closed (hidden), so nothing about it is ever printed."""
+    that cannot be read, or whose site or key is not UTF-8, fails closed (hidden), so nothing about
+    it is ever printed."""
+    if model.is_undecodable(site, key):
+        return True
     try:
         stored = model.load_ticket(conn, site, key)
     except ValueError:

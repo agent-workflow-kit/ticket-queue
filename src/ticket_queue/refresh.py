@@ -149,13 +149,17 @@ def _remove_unseen(tx: Tx, board: str, seen: set[tuple[str, str]], hidden: Hidde
     The count leaves out the rows of hidden tickets (#95): it never tells that one was a member.
     """
     stored = tx.conn.execute(
-        "SELECT site, key FROM board_members WHERE board = ? ORDER BY site, key", (board,)
+        "SELECT site, key, rowid FROM board_members WHERE board = ? ORDER BY site, key", (board,)
     ).fetchall()
     gone: dict[str, list[str]] = {}
-    for site, key in stored:
-        if (site, key) not in seen:
-            gone.setdefault(site, []).append(key)
     shown = 0
+    for site, key, rowid in stored:
+        if model.is_undecodable(site, key):
+            # no key names the row, so no fetch can return it: it goes by its rowid, uncounted
+            # (hidden status unknown, D-35)
+            ticketstore.delete_member_rows(tx, [ticketstore.MemberRow(site, key, board, rowid)])
+        elif (site, key) not in seen:
+            gone.setdefault(site, []).append(key)
     for site, keys in gone.items():
         for key in keys:
             try:
