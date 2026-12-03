@@ -1015,3 +1015,21 @@ def test_a_rerank_start_removes_stale_scratch_directories_and_keeps_young_ones(
     assert code == 0
     assert not old.exists() and young.exists()
     assert list(root.glob("tq-rerank-*")) == []  # the run's own directory is gone as well
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory modes")
+def test_a_scratch_directory_that_cannot_be_swept_is_no_note_in_the_rerank_result(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = config(tmp_path)
+    seed_three()
+    stuck = Path(os.environ["TMPDIR"]) / "tq-rerank-dead0000"
+    stuck.mkdir(mode=0o700)
+    os.utime(stuck, (946684800, 946684800))  # the year 2000
+    stuck.chmod(0)  # the sweep cannot open it: a prune note, ignored in a re-rank
+    try:
+        code, out, err = run(capsys, cfg, "rerank", "--json")
+    finally:
+        stuck.chmod(0o700)
+    assert code == 0
+    assert "tq-rerank-dead0000" not in out + err

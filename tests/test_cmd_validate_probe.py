@@ -463,7 +463,9 @@ def test_a_disabled_rerank_is_still_probed_when_asked(
 def start_cli(*args: str, tmpdir: str | None = None) -> subprocess.Popen[str]:
     env = clean_env(Path(os.environ["HOME"]))
     if tmpdir is not None:
-        env["TMPDIR"] = tmpdir  # clean_env drops it; the probe's directory must land here
+        env["TMPDIR"] = (
+            tmpdir  # the probe's directory must land here (overrides what clean_env passes through)
+        )
     return subprocess.Popen(
         [sys.executable, "-m", "ticket_queue", *args],
         env=env,

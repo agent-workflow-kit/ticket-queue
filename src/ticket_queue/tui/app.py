@@ -906,14 +906,14 @@ def run(
 
     With ``result_file`` the document is written after a normal end only: a crash or a signal
     leaves no file (the signals stay held while it is written; one that arrives meanwhile removes
-    the file again before the exit 130 or 143).
+    the file again before the exit 130, 143 or 129).
     """
     app = BrowseApp(
         ctx, board=board, focus=focus, interval=interval, has_result_file=result_file is not None
     )
     cli.hold_signals(
         sticky=True
-    )  # SIGINT and SIGTERM are remembered; ``on_mount`` wakes the loop for them
+    )  # SIGINT, SIGTERM and SIGHUP are remembered; ``on_mount`` wakes the loop for them
     try:
         app.run()
         if result_file is not None and app.crash is None and not cli.signal_pending():
@@ -923,6 +923,6 @@ def run(
     finally:
         cli.release_signals(
             final=True
-        )  # raises the remembered signal: exit 130 or 143, terminal restored
+        )  # raises the remembered signal: exit 130, 143 or 129, terminal restored
     if app.crash is not None:
         raise app.crash

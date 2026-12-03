@@ -171,35 +171,106 @@ def test_nested_symlinks_inside_a_stale_directory_are_unlinked_not_followed(
     assert tmpdir_.is_dir()
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory modes")
-def test_a_removal_that_fails_is_a_note_and_never_raises(tmpdir_: Path) -> None:
+NOT_ROOT = pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory modes")
+
+
+def test_a_removal_that_fails_is_a_note_and_never_raises(
+    tmpdir_: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     locked = made(tmpdir_, "tq-rerank-ab12_xyz")
-    inner = locked / "inner"
-    inner.mkdir()
-    (inner / "f").write_text("x")
     other = made(tmpdir_, "tq-probe-ab12_xyz")
-    inner.chmod(0)
-    try:
-        count, notes = scratch.sweep(NOW)
-        assert count == 1  # the other directory still went
-        assert not other.exists() and locked.exists()
-        assert len(notes) == 1 and "tq-rerank-ab12_xyz" in notes[0]
-        assert stat.S_IMODE(inner.stat().st_mode) == 0  # nothing was chmodded
-    finally:
-        inner.chmod(0o700)
+    (other / "file").unlink()  # nothing to unlink there
+
+    def refuse(path: str, *args: object, **kwargs: object) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(os, "unlink", refuse)
+    count, notes = scratch.sweep(NOW, root=str(tmpdir_))  # gettempdir itself unlinks a probe file
+    assert count == 1  # the empty directory still went
+    assert not other.exists() and locked.exists()
+    assert notes == ["could not remove the scratch directory tq-rerank-ab12_xyz: Permission denied"]
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory modes")
-def test_a_directory_that_cannot_be_opened_is_skipped_quietly(tmpdir_: Path) -> None:
+@NOT_ROOT
+def test_a_read_only_subtree_is_made_writable_and_removed(tmpdir_: Path) -> None:
+    a = made(tmpdir_, "tq-probe-ab12_xyz")
+    deep = a / "one" / "two"
+    deep.mkdir(parents=True)
+    (deep / "f").write_text("x")
+    for d in (deep, a / "one"):
+        d.chmod(0o500)
+    (a / "locked").mkdir()
+    (a / "locked" / "g").write_text("x")
+    (a / "locked").chmod(0)
+    assert scratch.sweep(NOW) == (1, [])
+    assert not a.exists()
+
+
+@NOT_ROOT
+def test_a_read_only_root_is_removed(tmpdir_: Path) -> None:
+    a = made(tmpdir_, "tq-probe-ab12_xyz")
+    when = (NOW - OLD).timestamp()
+    a.chmod(0o500)
+    os.utime(a, (when, when))
+    assert scratch.sweep(NOW) == (1, [])
+    assert not a.exists()
+
+
+@NOT_ROOT
+def test_a_root_that_cannot_be_opened_is_a_note_and_stays(tmpdir_: Path) -> None:
     a = made(tmpdir_, "tq-probe-ab12_xyz")
     when = (NOW - OLD).timestamp()
     a.chmod(0)
     try:
-        assert scratch.sweep(NOW) == (0, [])
+        assert scratch.sweep(NOW) == (
+            0,
+            ["could not remove the scratch directory tq-probe-ab12_xyz: Permission denied"],
+        )
     finally:
         a.chmod(0o700)
         os.utime(a, (when, when))
     assert a.exists()
+
+
+@NOT_ROOT
+def test_a_link_inside_a_read_only_tree_is_not_followed_or_chmodded(
+    tmpdir_: Path, tmp_path: Path
+) -> None:
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "precious").write_text("keep")
+    victim.chmod(0o500)
+    a = made(tmpdir_, "tq-probe-ab12_xyz")
+    sub = a / "sub"
+    sub.mkdir()
+    (sub / "dirlink").symlink_to(victim, target_is_directory=True)
+    sub.chmod(0o500)
+    try:
+        assert scratch.sweep(NOW) == (1, [])
+        assert not a.exists()
+        assert stat.S_IMODE(victim.stat().st_mode) == 0o500
+        assert (victim / "precious").read_text() == "keep"
+    finally:
+        victim.chmod(0o700)
+
+
+def test_a_directory_replaced_after_the_check_is_kept(
+    tmpdir_: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a = made(tmpdir_, "tq-probe-ab12_xyz")
+    real = os.lstat
+
+    def stale(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        result = real(path, *args, **kwargs)  # type: ignore[arg-type]
+        if path == "tq-probe-ab12_xyz":
+            fields = list(result)
+            fields[1] += 1  # st_ino
+            return os.stat_result(fields)
+        return result
+
+    monkeypatch.setattr(os, "lstat", stale)
+    assert scratch.sweep(NOW) == (0, [])
+    assert a.exists() and (a / "file").exists()
 
 
 def test_a_missing_or_unlistable_root_is_not_an_error(tmp_path: Path) -> None:

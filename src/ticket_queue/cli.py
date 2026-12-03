@@ -549,11 +549,11 @@ def notify_on_signal(notify: Callable[[], None] | None) -> None:
 
 
 def hold_signals(*, sticky: bool = False) -> None:
-    """From now on a SIGINT or SIGTERM is remembered, not raised, until the output is written.
+    """From now on a signal is remembered, not raised, until the output is written.
 
     A claim command calls this once its claim transaction is about to commit: the signal then
-    exits 130 or 143 only after the result was printed (docs/interface.md, signals). Without the
-    ``_signal_exits`` handlers installed (a thread) it does nothing.
+    exits 130, 143 or 129 only after the result was printed (docs/interface.md, signals).
+    Without the ``_signal_exits`` handlers installed (a thread) it does nothing.
 
     ``sticky`` (``browse`` only) makes the hold survive ``release_signals()`` calls of the commands
     it runs in process, until ``release_signals(final=True)``.
@@ -564,7 +564,7 @@ def hold_signals(*, sticky: bool = False) -> None:
 
 
 def signal_pending() -> bool:
-    """True when a SIGINT or SIGTERM arrived while signals were held (the exit will be 130/143)."""
+    """True when a signal arrived while signals were held (the exit will be 130, 143 or 129)."""
     return _held["pending"] is not None
 
 
@@ -587,7 +587,7 @@ def release_signals(*, final: bool = False) -> None:
 
 
 def _raise_signalled(code: int, name: str) -> None:
-    """Ignore both signals from now on (the exit path is not interruptible), then raise."""
+    """Ignore all three signals from now on (the exit path is not interruptible), then raise."""
     for other in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         try:
             signal.signal(other, signal.SIG_IGN)

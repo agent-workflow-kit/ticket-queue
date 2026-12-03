@@ -85,7 +85,9 @@ def test_an_opened_ticket_makes_quit_write_open(
     assert read(out)["intent"] == "open" and read(out)["selected"][0]["key"] == "AB-1"
 
 
-@pytest.mark.parametrize(("signum", "code"), [(signal.SIGINT, 130), (signal.SIGTERM, 143)])
+@pytest.mark.parametrize(
+    ("signum", "code"), [(signal.SIGINT, 130), (signal.SIGTERM, 143), (signal.SIGHUP, 129)]
+)
 def test_a_signal_exit_leaves_no_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signum: signal.Signals, code: int
 ) -> None:
