@@ -17,10 +17,12 @@ a directory only when all of these hold:
 
 Removal is descriptor based (``_empty``, relative to the locked directory): links inside are
 unlinked, never followed. A directory reached that way from the locked one (opened with
-``O_NOFOLLOW``, checked to be ours) gets owner access (0700) restored, relative to its parent
-descriptor and without following links, so a read-only tree can be emptied (what
-``rerank.runner`` does for its own run directory); nothing else is ever ``chmod``-ed. A failure is
-a note, never an exception.
+``O_NOFOLLOW``, checked to be ours) gets owner access (0700) restored with ``fchmod`` on the open
+descriptor, so a read-only tree can be emptied (what ``rerank.runner`` does for its own run
+directory). Only a directory that cannot be opened for lack of permission is ``chmod``-ed by name,
+after an ``lstat`` proving it a directory of ours; a link is never followed or ``chmod``-ed. The
+walk is iterative (a tree deeper than 256 levels is a note). Any ``Exception`` while removing one
+directory is a note for it and the sweep goes on; a signal's ``BaseException`` propagates.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 STALE_AFTER = timedelta(hours=24)
+_MAX_DEPTH = 256  # open descriptors held while emptying; far below the usual 1024 limit
 _NAME = re.compile(r"tq-(?:probe|rerank)-[a-z0-9_]{8}")
 
 
@@ -85,33 +88,83 @@ def _lock(root_fd: int, name: str, seen: os.stat_result, notes: list[str]) -> in
     return fd
 
 
+def _open_dir(parent: int, name: str, seen: os.stat_result) -> int:
+    """Open the subdirectory ``name`` of ``parent`` (``seen`` is its ``lstat``) and return the fd.
+
+    Opened with ``O_NOFOLLOW | O_DIRECTORY``, then it must be the same inode and ours; owner
+    access is restored with ``fchmod`` on the open descriptor. Only when the open is refused for
+    lack of permission is the mode changed by name, after an ``lstat`` that proves a directory of
+    ours; any failure there is an ``OSError``. A link is never followed or chmod-ed.
+    """
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(name, flags, dir_fd=parent)
+    except OSError as exc:
+        if exc.errno != errno.EACCES:
+            raise
+        again = os.lstat(name, dir_fd=parent)
+        if (
+            not stat.S_ISDIR(again.st_mode)
+            or again.st_uid != _my_uid()
+            or (again.st_dev, again.st_ino) != (seen.st_dev, seen.st_ino)
+        ):
+            raise
+        try:
+            os.chmod(name, 0o700, dir_fd=parent, follow_symlinks=False)
+        except (ValueError, NotImplementedError, OSError) as chmod_exc:
+            raise PermissionError(
+                errno.EACCES, f"cannot restore owner access: {chmod_exc}"
+            ) from chmod_exc
+        fd = os.open(name, flags, dir_fd=parent)
+    try:
+        held = os.fstat(fd)
+        if (held.st_dev, held.st_ino) != (seen.st_dev, seen.st_ino):
+            raise OSError(errno.ESTALE, "Stale file handle")
+        if not stat.S_ISDIR(held.st_mode) or held.st_uid != _my_uid():
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        if stat.S_IMODE(held.st_mode) & 0o700 != 0o700:
+            os.fchmod(fd, 0o700)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _empty(fd: int) -> None:
     """Remove everything inside the open directory ``fd`` (ours, not followed), restoring 0700.
 
-    Every subdirectory gets owner access back relative to its parent without following links, is
-    then opened with ``O_NOFOLLOW`` and must be the same directory and ours.
+    Iterative, with one open descriptor per level of depth; a tree deeper than ``_MAX_DEPTH`` is
+    an ``OSError`` (a note), never a ``RecursionError``. Descriptors opened here are closed on
+    every exit.
     """
     os.fchmod(fd, 0o700)
-    for entry in os.listdir(fd):
-        seen = os.lstat(entry, dir_fd=fd)
-        if not stat.S_ISDIR(seen.st_mode):
-            os.unlink(entry, dir_fd=fd)
-            continue
-        # not following: a link swapped in after the lstat is refused, never chmod-ed
-        os.chmod(entry, 0o700, dir_fd=fd, follow_symlinks=False)
-        child = os.open(
-            entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd
-        )
-        try:
-            held = os.fstat(child)
-            if (held.st_dev, held.st_ino) != (seen.st_dev, seen.st_ino):
-                raise OSError(errno.ESTALE, "Stale file handle")
-            if held.st_uid != _my_uid():
-                raise PermissionError(errno.EPERM, "Operation not permitted")
-            _empty(child)
-        finally:
-            os.close(child)
-        os.rmdir(entry, dir_fd=fd)
+    # frames: (descriptor, remaining entries, name in the parent); the root fd belongs to the caller
+    stack: list[tuple[int, Iterator[str], str]] = [(fd, iter(os.listdir(fd)), "")]
+    try:
+        while stack:
+            top, entries, _ = stack[-1]
+            entry = next(entries, None)
+            if entry is None:
+                _, _, name = stack.pop()
+                if stack:
+                    os.close(top)
+                    os.rmdir(name, dir_fd=stack[-1][0])
+                continue
+            seen = os.lstat(entry, dir_fd=top)
+            if not stat.S_ISDIR(seen.st_mode):
+                os.unlink(entry, dir_fd=top)
+                continue
+            if len(stack) >= _MAX_DEPTH:
+                raise OSError(errno.ELOOP, "Directory tree too deep")
+            child = _open_dir(top, entry, seen)
+            try:
+                stack.append((child, iter(os.listdir(child)), entry))
+            except BaseException:
+                os.close(child)
+                raise
+    finally:
+        for open_fd, _, _ in stack[1:]:
+            os.close(open_fd)
 
 
 def sweep(
@@ -153,8 +206,9 @@ def sweep(
                     _empty(fd)
                     os.rmdir(name, dir_fd=root_fd)
                     total += 1
-                except OSError as exc:
-                    notes.append(f"could not remove the scratch directory {name}: {exc.strerror}")
+                except Exception as exc:  # BaseException (a signal) still propagates
+                    reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc
+                    notes.append(f"could not remove the scratch directory {name}: {reason}")
             finally:
                 os.close(fd)
     finally:

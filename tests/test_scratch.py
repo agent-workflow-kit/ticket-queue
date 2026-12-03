@@ -7,6 +7,7 @@ no test reads the wall clock as an origin.
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -287,3 +288,95 @@ def test_the_hold_survives_the_directory_being_removed_by_its_owner(tmpdir_: Pat
             child.unlink()
         a.rmdir()
     assert not a.exists()
+
+
+def _scratch_with_link_to(tmpdir_: Path, tmp_path: Path) -> tuple[Path, Path]:
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "precious").write_text("keep")
+    victim.chmod(0o500)
+    a = made(tmpdir_, "tq-probe-ab12_xyz")
+    (a / "dirlink").symlink_to(victim, target_is_directory=True)
+    return a, victim
+
+
+@NOT_ROOT
+def test_a_link_that_looks_like_a_directory_is_never_followed_or_chmodded(
+    tmpdir_: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, victim = _scratch_with_link_to(tmpdir_, tmp_path)
+    real = os.lstat
+
+    def lying(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        if path == "dirlink":
+            return real(victim)
+        return real(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "lstat", lying)
+    try:
+        total, notes = scratch.sweep(NOW)
+        assert total == 0 and len(notes) == 1
+        assert a.exists()
+        assert stat.S_IMODE(victim.stat().st_mode) == 0o500
+        assert (victim / "precious").read_text() == "keep"
+    finally:
+        victim.chmod(0o700)
+
+
+@NOT_ROOT
+def test_a_very_deep_tree_does_not_raise(tmpdir_: Path) -> None:
+    a = made(tmpdir_, "tq-probe-ab12_xyz")
+    fd = os.open(a, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for _ in range(1500):
+            os.mkdir("d", dir_fd=fd)
+            nxt = os.open("d", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+    finally:
+        os.close(fd)
+    when = (NOW - OLD).timestamp()
+    os.utime(a, (when, when))
+    total, notes = scratch.sweep(NOW)
+    assert (total, notes) == (1, []) or (total == 0 and len(notes) == 1)
+    assert (not a.exists()) == (total == 1)
+    # clean the remainder, if any, without recursion limits
+    if a.exists():
+        shutil.rmtree(a, ignore_errors=True)
+
+
+@NOT_ROOT
+def test_an_unexpected_exception_is_a_note_and_the_next_directory_is_swept(
+    tmpdir_: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = made(tmpdir_, "tq-probe-aaaaaaaa")
+    second = made(tmpdir_, "tq-probe-bbbbbbbb")
+    real = scratch._empty
+    calls: list[int] = []
+
+    def flaky(fd: int) -> None:
+        calls.append(fd)
+        if len(calls) == 1:
+            raise RuntimeError("boom")
+        real(fd)
+
+    monkeypatch.setattr(scratch, "_empty", flaky)
+    assert scratch.sweep(NOW) == (
+        1,
+        ["could not remove the scratch directory tq-probe-aaaaaaaa: boom"],
+    )
+    assert first.exists() and not second.exists()
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, SystemExit])
+def test_a_signal_style_base_exception_still_propagates(
+    tmpdir_: Path, monkeypatch: pytest.MonkeyPatch, exc: type[BaseException]
+) -> None:
+    made(tmpdir_, "tq-probe-ab12_xyz")
+
+    def interrupted(fd: int) -> None:
+        raise exc()
+
+    monkeypatch.setattr(scratch, "_empty", interrupted)
+    with pytest.raises(exc):
+        scratch.sweep(NOW)
