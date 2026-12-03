@@ -182,7 +182,8 @@ def test_a_truncated_fetch_counts_only_the_visible_tickets_that_fit_the_window(
 
     Four visible tickets, one 4-ticket page and ``max_pages: 1``: with no hidden ticket the fetch
     is complete; with ``h`` hidden ones ahead of them it is truncated and shows ``4 - h`` of the
-    visible tickets (D-31). Only a complete fetch prints numbers identical to the no-hidden case.
+    visible tickets (D-31). The store starts empty, so ``pool`` is lowered too (a truncated fetch
+    removes no stored member). Only a complete fetch prints numbers identical to the no-hidden case.
     """
     visible = [ticket(f"APP-{i}") for i in range(1, 5)]
     hidden = [ticket(f"SECRET-{i}") for i in range(1, h + 1)]
