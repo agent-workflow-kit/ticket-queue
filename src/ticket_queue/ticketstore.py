@@ -473,6 +473,18 @@ def delete_member_rows(tx: Tx, rows: Iterable[tuple[str, str, str]]) -> int:
     return total
 
 
+def delete_unnamable_rows(tx: Tx, raw_site: bytes, raw_key: bytes) -> None:
+    """Delete a ticket row whose ``site`` or ``key`` is not UTF-8, and what hangs on it (prune).
+
+    Matched by the stored bytes, since no string names the row.
+    """
+    for table in ("board_members", "tickets", "ticket_state"):
+        tx.conn.execute(
+            f"DELETE FROM {table} WHERE CAST(site AS BLOB) = ? AND CAST(key AS BLOB) = ?",  # noqa: S608
+            (raw_site, raw_key),
+        )
+
+
 def prune_aliases(tx: Tx) -> int:
     """Delete aliases whose target row is gone."""
     return tx.conn.execute(

@@ -216,15 +216,6 @@ def orphans(tx: Tx, st: State, now: datetime, limit: int) -> bool:
     return len(rows) == limit or counters == limit
 
 
-def _delete_unnamable(conn: sqlite3.Connection, raw_site: bytes, raw_key: bytes) -> None:
-    """Delete a ticket row whose ``site`` or ``key`` is not UTF-8, and what hangs on it."""
-    for table in ("board_members", "tickets", "ticket_state"):
-        conn.execute(
-            f"DELETE FROM {table} WHERE CAST(site AS BLOB) = ? AND CAST(key AS BLOB) = ?",  # noqa: S608
-            (raw_site, raw_key),
-        )
-
-
 def tickets(tx: Tx, st: State, now: datetime, limit: int) -> bool:
     """Tombstones nothing keeps, and tickets in no pool since ``retention.tickets``.
 
@@ -256,7 +247,7 @@ def tickets(tx: Tx, st: State, now: datetime, limit: int) -> bool:
         except UnicodeDecodeError:
             # No key names this row (D-34): nothing can pin or claim it by name, and nothing can
             # show it, so it goes by its stored bytes once it is old enough, like any other.
-            _delete_unnamable(conn, raw_site, raw_key)
+            ticketstore.delete_unnamable_rows(tx, raw_site, raw_key)
             continue
         by_site.setdefault(site, []).append(key)
         members = conn.execute(
