@@ -86,11 +86,13 @@ def decode(text: object) -> tuple[tuple[Entry, ...], tuple[Entry, ...]] | None:
 
     A key may appear once in the two lists together; anything else is unreadable.
     """
-    if not isinstance(text, str):
-        return None
     try:
+        if isinstance(text, (bytes, memoryview)):
+            text = bytes(text).decode("utf-8")
+        if not isinstance(text, str):
+            return None
         doc = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):  # not UTF-8, not JSON, or nested past the parser
         return None
     if not isinstance(doc, dict):
         return None
@@ -107,8 +109,8 @@ def decode(text: object) -> tuple[tuple[Entry, ...], tuple[Entry, ...]] | None:
 def latest(conn: sqlite3.Connection, board: str) -> Stored | None:
     """The newest readable result of ``board`` (an expired one is returned: ``expired`` says so)."""
     rows = conn.execute(
-        "SELECT input_hash, run_id, result_json, validated_at, sandbox_active, duration_ms, "
-        "cost_usd, expires_at FROM rerank_results WHERE board = ? "
+        "SELECT input_hash, run_id, CAST(result_json AS BLOB), validated_at, sandbox_active, "
+        "duration_ms, cost_usd, expires_at FROM rerank_results WHERE board = ? "
         "ORDER BY validated_at DESC, input_hash",
         (board,),
     ).fetchall()
@@ -194,7 +196,7 @@ def get_state(conn: sqlite3.Connection, board: str) -> State:
         return State()
     try:
         doc = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return State()
     if not isinstance(doc, dict):
         return State()

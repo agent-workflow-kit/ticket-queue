@@ -48,6 +48,10 @@ def locate(
     if not found:
         raise _not_found(ctx, key)
     view = readview.load(conn, ctx, now, enabled, extra=found)
+    # a row that cannot be read is no ticket: as for a key nothing stores (D-34)
+    found = [f for f in found if f not in view.unreadable]
+    if not found:
+        raise _not_found(ctx, key)
     visible = [f for f in found if f not in view.hidden]  # a hidden candidate is never named
     if not visible:
         raise TqError(
@@ -73,4 +77,8 @@ def show(ctx: Context) -> Outcome:
         obj = ticketout.ticket_object(conn, ctx, view, ranked, full=True)
         states = ticketout.board_states(conn, ctx, view, names)
     data: dict[str, Any] = {"ticket": obj, "warnings": [], **ticketout.freshness(states)}
-    return Outcome(data=data, text=ticketout.show_text(obj, data["refreshed_at"]))
+    return Outcome(
+        data=data,
+        text=ticketout.show_text(obj, data["refreshed_at"]),
+        notes=readview.unreadable_note(view),
+    )

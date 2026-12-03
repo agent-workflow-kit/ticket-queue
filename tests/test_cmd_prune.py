@@ -555,3 +555,31 @@ def test_a_locked_store_exits_12_unavailable(
     finally:
         db.execute("ROLLBACK")
         db.close()
+
+
+@pytest.mark.parametrize("column", ["key", "site"])
+def test_a_ticket_whose_site_or_key_is_not_utf8_is_pruned_when_old_and_never_crashes(
+    column: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = config_file(tmp_path)
+    for key in ("AB-1", "AB-2", "AB-3"):
+        seed_ok(key, board=None)
+    age("AB-1", 31)
+    age("AB-2", 31)
+    age("AB-3", 1)
+    sql(f"UPDATE tickets SET {column} = CAST(x'ff41' AS TEXT) WHERE key = 'AB-2'")
+    assert removed(prune(capsys, cfg)) == {"tickets": 1}  # the junk row is not counted or named
+    assert sql("SELECT count(*) FROM tickets")[0][0] == 1
+    assert ticket_keys() == ["AB-3"]
+
+
+@pytest.mark.parametrize("column", ["key", "site"])
+def test_a_recent_ticket_whose_site_or_key_is_not_utf8_is_left_alone(
+    column: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = config_file(tmp_path)
+    seed_ok("AB-1", board=None)
+    age("AB-1", 1)
+    sql(f"UPDATE tickets SET {column} = CAST(x'ff41' AS TEXT) WHERE key = 'AB-1'")
+    assert removed(prune(capsys, cfg)) == {}
+    assert sql("SELECT count(*) FROM tickets")[0][0] == 1

@@ -27,7 +27,7 @@ from typing import Any
 from . import failures, grammars, outbox, readview, ticketout
 from .config import Config
 from .fetch import parse_ts
-from .model import load_ticket
+from .model import decode_labels, load_readable
 from .rules import is_hidden
 from .store import Store, format_ts
 
@@ -124,20 +124,17 @@ def _changed_claims(
     silent: list[tuple[str, str, str]] = []
     reportable: list[tuple[tuple[str, str, str], dict[str, Any]]] = []
     rows = store_conn.execute(
-        "SELECT site, key, claimed_key, holder, labels_json, claimed_at, renewed_at, expires_at, "
-        "ttl_s, last_state FROM claims ORDER BY site, key"
+        "SELECT site, key, claimed_key, holder, CAST(labels_json AS BLOB), claimed_at, renewed_at, "
+        "expires_at, ttl_s, last_state FROM claims ORDER BY site, key"
     ).fetchall()
     for site, key, claimed_key, holder, labels_json, c_at, r_at, e_at, ttl, last in rows:
         end = parse_ts(e_at)
         if end is None or end <= now:
             continue  # a lapsed claim's ticket is not news
-        ticket = load_ticket(store_conn, site, key)
+        ticket = load_readable(store_conn, site, key)  # an unreadable row is not news (D-34)
         if ticket is None or is_hidden(ticket, hidden):
             continue
-        try:
-            labels = tuple(json.loads(labels_json))
-        except ValueError:
-            labels = ()
+        labels = decode_labels(labels_json) or ()
         claim = readview.ClaimRow(claimed_key, holder, labels, c_at, r_at, e_at, ttl)
         state = ticketout.claim_state(store_conn, ticket, claim, _account(store_conn, site))
         if state == last:

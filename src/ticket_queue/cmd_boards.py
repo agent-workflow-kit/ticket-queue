@@ -38,11 +38,13 @@ def boards(ctx: Context) -> Outcome:
     names = [n for n, b in cfg.boards.items() if ctx.site is None or b.site == ctx.site]
     now = datetime.now(UTC)
     undelivered = 0
+    notes: list[str] = []
     if store_exists():  # a missing store is not created by a read
         with Store.open(now=now) as store, store.read() as conn:
             enabled = [n for n, b in cfg.boards.items() if b.enabled]
             view = readview.load(conn, ctx, now, enabled)
             states = ticketout.board_states(conn, ctx, view, names)
+            notes = readview.unreadable_note(view)
             undelivered = outbox.undelivered_count(conn)
     else:
         states = [boardstate.board_state(None, cfg, n, now) for n in names]
@@ -56,4 +58,4 @@ def boards(ctx: Context) -> Outcome:
         "errors": [],
         "boards": states,
     }
-    return Outcome(data=data, text=_text(states))
+    return Outcome(data=data, text=_text(states), notes=notes)

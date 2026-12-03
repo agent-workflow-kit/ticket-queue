@@ -95,6 +95,7 @@ def claims(ctx: Context) -> Outcome:
     names = readview.select_boards(ctx)
     now = datetime.now(UTC)
     entries: list[dict[str, Any]] = []
+    notes: list[str] = []
     if store_exists():  # a missing store is not created by a read
         with Store.open(now=now) as store, store.read() as conn:
             live = readview.live_claims(conn, now)
@@ -103,11 +104,16 @@ def claims(ctx: Context) -> Outcome:
                 key=lambda i: (live[i].claimed_at, i),
             )
             view = readview.load(conn, ctx, now, names, extra=chosen)
+            notes = readview.unreadable_note(view)
             by_ident = view.by_ident()
             rules = HiddenRules(projects=cfg.hidden.projects, labels=cfg.hidden.labels)
             for ident in chosen:
                 # a row-less claim is hidden when its project is (no labels are known)
-                if ident in view.hidden or (ident not in by_ident and rules.hides(ident[1], ())):
+                if (
+                    ident in view.hidden
+                    or ident in view.unreadable  # hidden status unknown: fail closed (D-34)
+                    or (ident not in by_ident and rules.hides(ident[1], ()))
+                ):
                     if ctx.args.board is None:
                         # a hidden claim's aliases stay unlisted: it is never described
                         entries.append(
@@ -138,4 +144,8 @@ def claims(ctx: Context) -> Outcome:
         "errors": [],
         "boards": states,
     }
-    return Outcome(data=data, text="".join(_line(e) for e in entries) or "no claims\n")
+    return Outcome(
+        data=data,
+        text="".join(_line(e) for e in entries) or "no claims\n",
+        notes=notes,
+    )

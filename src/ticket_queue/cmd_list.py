@@ -68,4 +68,4 @@ def list_(ctx: Context) -> Outcome:
         "boards": states,
     }
     text = "".join(f"{ticketout.list_line(t)}\n" for t in tickets) or "no tickets\n"
-    return Outcome(data=data, text=text)
+    return Outcome(data=data, text=text, notes=readview.unreadable_note(view))

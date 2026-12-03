@@ -56,6 +56,7 @@ class Cursor:
     """Where a keyset scan stopped, so a row a phase keeps is not looked at again."""
 
     after: tuple[str, str] = ("", "")
+    raw_after: tuple[bytes, bytes] = (b"", b"")  # the ticket scan's position, as stored bytes
 
 
 @dataclass
@@ -224,7 +225,8 @@ def tickets(tx: Tx, st: State, now: datetime, limit: int) -> bool:
     ctx, conn, cur = st.ctx, tx.conn, st.cursor("tickets")
     cutoff = _cutoff(now, ctx.cfg.retention.tickets, "retention.tickets")
     rows = conn.execute(
-        "SELECT t.site, t.key FROM tickets t WHERE (t.site, t.key) > (?, ?) "
+        "SELECT CAST(t.site AS BLOB), CAST(t.key AS BLOB) FROM tickets t "
+        "WHERE (CAST(t.site AS BLOB), CAST(t.key AS BLOB)) > (?, ?) "
         "AND (t.hidden_at IS NOT NULL OR (t.last_seen <= ? AND NOT EXISTS "
         "(SELECT 1 FROM board_members m WHERE m.site = t.site AND m.key = t.key))) "
         "AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.site = t.site AND c.key = t.key) "
@@ -233,12 +235,20 @@ def tickets(tx: Tx, st: State, now: datetime, limit: int) -> bool:
         '(s."until" IS NULL OR s."until" NOT GLOB ? OR s."until" > ?)) '
         "AND NOT EXISTS (SELECT 1 FROM ticket_state z WHERE z.site = t.site AND z.key = t.key "
         "AND z.consecutive_failures > 0 AND t.hidden_at IS NULL) ORDER BY t.site, t.key LIMIT ?",
-        (*cur.after, cutoff, _WELL_FORMED, format_ts(now), limit),
+        (*cur.raw_after, cutoff, _WELL_FORMED, format_ts(now), limit),
     ).fetchall()
     rules = st.rules()
     by_site: dict[str, list[str]] = {}
-    for site, key in rows:
-        cur.after = (site, key)
+    for raw_site, raw_key in rows:
+        raw_site, raw_key = bytes(raw_site), bytes(raw_key)
+        cur.raw_after = (raw_site, raw_key)
+        try:
+            site, key = raw_site.decode("utf-8"), raw_key.decode("utf-8")
+        except UnicodeDecodeError:
+            # No key names this row (D-34): nothing can pin or claim it by name, and nothing can
+            # show it, so it goes by its stored bytes once it is old enough, like any other.
+            ticketstore.delete_unnamable_rows(tx, raw_site, raw_key)
+            continue
         by_site.setdefault(site, []).append(key)
         members = conn.execute(
             "SELECT count(*) FROM board_members WHERE site = ? AND key = ?", (site, key)

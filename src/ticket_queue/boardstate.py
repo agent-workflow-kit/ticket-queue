@@ -61,7 +61,11 @@ def _stale(refreshed_at: str | None, stale_after: str, now: datetime) -> bool:
 
 
 class Unreadable:
-    """A member whose stored row cannot be read (a corrupt ``ticket_json``): never hidden."""
+    """A member whose stored row cannot be read (``model.UnreadableRow``, D-34): only counted.
+
+    Its hidden status is unknown, so it is counted in ``pool`` whatever it would be (the count
+    cannot tell a hidden ticket from a visible one) and describes nothing.
+    """
 
 
 UNREADABLE = Unreadable()
@@ -81,8 +85,9 @@ def visible_members(
             continue
         try:
             ticket = model.from_row(site, key, row)
-        except ValueError:
-            yield UNREADABLE
+        except model.UnreadableRow as err:
+            if not err.hidden:  # a damaged tombstone is hidden like a healthy one
+                yield UNREADABLE
             continue
         if not is_hidden(ticket, hidden):
             yield ticket
@@ -120,7 +125,9 @@ def pool_summary(
             continue
         try:
             ticket: StoredTicket | Unreadable = model.from_row(site, key, row)
-        except ValueError:
+        except model.UnreadableRow as err:
+            if err.hidden:  # a damaged tombstone is hidden like a healthy one
+                continue
             ticket = UNREADABLE
         if verdict is None and not isinstance(ticket, Unreadable) and is_hidden(ticket, hidden):
             continue

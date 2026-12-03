@@ -127,11 +127,12 @@ def delete_rerank_naming(tx: Tx, keys: set[str]) -> int:
         return 0
     doomed: list[tuple[str, str]] = []
     for board, input_hash, text in tx.conn.execute(
-        "SELECT board, input_hash, result_json FROM rerank_results ORDER BY board, input_hash"
+        "SELECT board, input_hash, CAST(result_json AS BLOB) FROM rerank_results "
+        "ORDER BY board, input_hash"
     ).fetchall():
         try:
-            names = set(_named_keys(json.loads(text)))
-        except ValueError:
+            names = set(_named_keys(json.loads(bytes(text).decode("utf-8"))))
+        except (ValueError, RecursionError):  # includes bytes that are not UTF-8
             names = set()  # an unreadable result names nothing; the rerank module validates it
         if names & keys:
             doomed.append((board, input_hash))
@@ -157,9 +158,15 @@ def _remove_unseen(tx: Tx, board: str, seen: set[tuple[str, str]], hidden: Hidde
     shown = 0
     for site, keys in gone.items():
         for key in keys:
-            ticket = model.load_ticket(tx.conn, site, key)
+            try:
+                ticket = model.load_ticket(tx.conn, site, key)
+            except model.UnreadableRow:
+                ticket = None
+                unreadable = True  # hidden status unknown: not counted (D-34)
+            else:
+                unreadable = False
             removed = ticketstore.delete_members(tx, board, site=site, keys=[key])
-            if ticket is None or not is_hidden(ticket, hidden):
+            if not unreadable and (ticket is None or not is_hidden(ticket, hidden)):
                 shown += removed
     return shown
 
@@ -402,7 +409,10 @@ def _planned_event(
         )
     }
     for name in names:
-        ticket = model.load_ticket(tx.conn, site, name)
+        try:
+            ticket = model.load_ticket(tx.conn, site, name)
+        except model.UnreadableRow:
+            return None  # hidden status unknown: no event (D-34)
         if ticket is not None and is_hidden(ticket, hidden):
             return None
     return outbox.new_event_id()

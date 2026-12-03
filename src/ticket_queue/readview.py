@@ -23,7 +23,6 @@ the order is computed, so ``list``, ``show``, ``why``, ``next`` and ``claim`` al
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -110,6 +109,10 @@ class View:
     # The ``hidden`` verdict (True: hidden) of every ticket this load evaluated, the dropped ones
     # included: the one ``rules`` answer, so a board's pool count need not decide it again.
     hidden_of: dict[Ident, bool] = field(default_factory=dict)
+    # The loaded set's stored rows that cannot be read (D-34): never listed, ranked or counted as
+    # tickets (a claim or pin on one is treated like a hidden ticket's); the commands say so once,
+    # generically (``unreadable_note``).
+    unreadable: set[Ident] = field(default_factory=set)
 
     @cached_property
     def head(self) -> list[Ranked]:
@@ -199,11 +202,7 @@ def select_boards(ctx: Context) -> list[str]:
 
 
 def _labels(raw: Any) -> tuple[str, ...]:
-    try:
-        items = json.loads(raw)
-    except (TypeError, ValueError):
-        return ()
-    return tuple(i for i in items if isinstance(i, str)) if isinstance(items, list) else ()
+    return model.decode_labels(raw) or ()
 
 
 def _owners(conn: sqlite3.Connection, order: Sequence[str]) -> dict[Ident, str]:
@@ -240,8 +239,8 @@ def live_claims(conn: sqlite3.Connection, now: datetime) -> dict[Ident, ClaimRow
     """The claims live at ``now`` (a lapsed row is simply not live; nothing is written)."""
     claims: dict[Ident, ClaimRow] = {}
     for r in conn.execute(
-        "SELECT site, key, claimed_key, holder, labels_json, claimed_at, renewed_at, expires_at, "
-        "ttl_s FROM claims"
+        "SELECT site, key, claimed_key, holder, CAST(labels_json AS BLOB), claimed_at, renewed_at, "
+        "expires_at, ttl_s FROM claims"
     ):
         if is_live(r[7], now):
             claims[(r[0], r[1])] = ClaimRow(r[2], r[3], _labels(r[4]), r[5], r[6], r[7], r[8])
@@ -294,7 +293,9 @@ def load(
     joined: dict[Ident, Joined] = {}
     dropped: set[Ident] = set()
     hidden_of: dict[Ident, bool] = {}
-    for t in model.load_all(conn):
+    junk: list[Ident] = []
+    hidden_junk: list[Ident] = []
+    for t in model.load_all(conn, junk, hidden_junk):
         ident = (t.site, t.key)
         if ident not in wanted:
             continue
@@ -331,10 +332,30 @@ def load(
         joined[ident] = Joined(
             claims.get(ident), pin, skips.get(ident), failures.get(ident, 0), account_id
         )
+    for ident in hidden_junk:  # a damaged tombstone is hidden like a healthy one, and silent
+        if ident in wanted:
+            dropped.add(ident)
+            hidden_of[ident] = True
     applied: dict[str, BoardRerank] = {}
     if rerank:
         candidates, applied = _apply_results(conn, ctx, now, chosen, candidates)
-    return View(now, candidates, joined, dropped & extra_keys, applied, hidden_of)
+    unreadable = {ident for ident in junk if ident in wanted}
+    return View(now, candidates, joined, dropped & extra_keys, applied, hidden_of, unreadable)
+
+
+def unreadable_note(view: View) -> list[str]:
+    """The one stderr note of a command whose view skipped unreadable rows (empty otherwise).
+
+    Generic on purpose (D-34): no key, title, project or hidden-ness, only how many rows.
+    """
+    n = len(view.unreadable)
+    if n == 0:
+        return []
+    return [
+        f"note: {n} stored ticket row{'s' if n != 1 else ''} cannot be read and "
+        f"{'are' if n != 1 else 'is'} ignored; a refresh rewrites a row when its ticket is read "
+        "again"
+    ]
 
 
 def _apply_results(
