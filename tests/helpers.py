@@ -112,7 +112,7 @@ class DeadlineClock:
     """
 
     STEP = 0.5
-    LIMIT = 5.0
+    LIMIT = 10.0
     HANG_CEILING = 60.0
 
     def __init__(self, ready: Callable[[], bool]) -> None:

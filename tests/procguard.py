@@ -448,6 +448,7 @@ class GoneWatch:
 
     def check(self) -> None:
         self._thread.join(self.within + 90)
+        assert not self._thread.is_alive(), "the watcher never got a pid / never finished"
         if self.error is not None:
             raise self.error
         assert self.gone, (

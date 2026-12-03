@@ -42,11 +42,13 @@ def prune_args(cfg: Path, *extra: str) -> list[str]:
 
 
 def wait_started(procs: list[subprocess.Popen[str]]) -> None:
-    """Wait until every process has begun its work: it holds ``state.db`` open, or already ended.
+    """Wait until every process has opened ``state.db`` (or already ended). Overlap is probable.
 
-    The gated renewal is then guaranteed to still be mid-read while each pruner runs, instead of
-    the gate opening in the same instant the pruners are spawned. A pruner that finished already
-    has run its whole prune inside the renewal's read, which is the overlap under test. Without
+    Opening the store is start-up, not prune work, and the prune has no cheaper marker to watch
+    (waiting for its own writes could deadlock if a pruner legitimately blocks on the renewal).
+    So this only makes the overlap with the gated renewal probable, not forced: the gate no longer
+    opens in the same instant the pruners are spawned, but a pruner may still do its prune after
+    the gate opens. The invariant assertions of the callers hold in either order. Without
     ``/proc`` (macOS) there is nothing to observe and this returns at once.
     """
     if not os.path.isdir("/proc/self/fd"):

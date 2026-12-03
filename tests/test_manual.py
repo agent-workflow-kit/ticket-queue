@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -675,10 +676,45 @@ class _GateWorker(threading.Thread):
         finally:
             self._fakebin.open_gate("ticketctl")  # never leave the read blocked
 
-    def join(self, timeout: float | None = None) -> None:
+    def join(self, timeout: float | None = 30.0) -> None:
+        """Wait (bounded), then raise the worker's failure, unless the body already failed.
+
+        Called from a ``finally``, a primary exception is in flight: it must reach the test
+        unmasked, so the worker's failure is attached to it as a note instead of replacing it.
+        """
         super().join(timeout)
-        if self.error is not None:
-            raise self.error
+        primary = sys.exc_info()[1]
+        problem = self.error
+        if problem is None and self.is_alive():
+            problem = AssertionError(f"the gate worker did not finish within {timeout}s")
+        if problem is None:
+            return
+        if primary is not None:
+            primary.add_note(f"the gate worker also failed: {problem!r}")
+            return
+        raise problem
+
+
+def test_gate_worker_join_keeps_the_primary_failure_and_raises_its_own_otherwise(
+    fakebin: FakeBins,
+) -> None:
+    def boom() -> None:
+        raise ValueError("worker")
+
+    class Ready(_GateWorker):
+        def run(self) -> None:  # no gate: only the failure path is under test
+            self.error = ValueError("worker")
+
+    worker = Ready(fakebin, boom)
+    worker.start()
+    with pytest.raises(KeyError) as info:
+        try:
+            raise KeyError("primary")
+        finally:
+            worker.join()
+    assert any("worker" in n for n in info.value.__notes__)
+    with pytest.raises(ValueError, match="worker"):
+        worker.join()
 
 
 def run_during_the_live_read(fakebin: FakeBins, action: Callable[[], None]) -> threading.Thread:

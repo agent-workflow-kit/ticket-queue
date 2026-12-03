@@ -40,9 +40,14 @@ def test_the_deadline_clock_runs_at_real_speed_after_its_limit_without_a_jump() 
     assert last == DeadlineClock.LIMIT
     after = clock.monotonic()
     assert after >= last
+    real_before = time.monotonic()
     time.sleep(0.2)
-    # Real speed: 0.2 s real passes as about 0.2 s, not 5x that (a virtual step is 0.5 s).
-    assert 0.2 <= clock.monotonic() - after < 0.45
+    delta = clock.monotonic() - after
+    real_delta = time.monotonic() - real_before
+    # Real speed: the clock advances by what really passed (at least the sleep, never more than
+    # the real time measured around the call), not by a virtual step; holds under oversleep.
+    assert delta >= 0.2
+    assert delta <= real_delta + 0.05
 
 
 def test_the_deadline_clock_raises_when_the_child_never_becomes_ready(
