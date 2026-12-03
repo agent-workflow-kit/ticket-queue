@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import sys
 import threading
-import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -644,37 +645,131 @@ def test_skip_live_read_must_return_the_requested_ticket(
     assert sql("SELECT count(*) FROM tickets") == [(0,)]
 
 
+T_ISSUED = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
+READ_TAKES = timedelta(seconds=60)
+
+
+def slow_read_clock(fakebin: FakeBins, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``manual._now`` as a virtual clock: ``T_ISSUED`` until the gated read is let through, and
+    ``READ_TAKES`` later after. No real time is involved, so the read "takes a minute" exactly."""
+    gate_open = fakebin.path / "gate-open-ticketctl"
+    monkeypatch.setattr(
+        manual, "_now", lambda: T_ISSUED + (READ_TAKES if gate_open.exists() else timedelta(0))
+    )
+
+
+class _GateWorker(threading.Thread):
+    """A thread whose failure is raised by ``join`` (a bare thread would only print it)."""
+
+    def __init__(self, fakebin: FakeBins, action: Callable[[], None]) -> None:
+        super().__init__()
+        self._fakebin = fakebin
+        self._action = action
+        self.error: BaseException | None = None
+
+    def run(self) -> None:
+        try:
+            self._fakebin.wait_gated("ticketctl")
+            self._action()
+        except BaseException as exc:  # re-raised by join, on the test's own thread
+            self.error = exc
+        finally:
+            self._fakebin.open_gate("ticketctl")  # never leave the read blocked
+
+    def join(self, timeout: float | None = 30.0) -> None:
+        """Wait (bounded), then raise the worker's failure, unless the body already failed.
+
+        Called from a ``finally``, a primary exception is in flight: it must reach the test
+        unmasked, so the worker's failure is attached to it as a note instead of replacing it.
+        """
+        super().join(timeout)
+        primary = sys.exc_info()[1]
+        problem = self.error
+        if problem is None and self.is_alive():
+            problem = AssertionError(f"the gate worker did not finish within {timeout}s")
+        if problem is None:
+            return
+        if primary is not None:
+            primary.add_note(f"the gate worker also failed: {problem!r}")
+            return
+        raise problem
+
+
+def test_gate_worker_join_keeps_the_primary_failure_and_raises_its_own_otherwise(
+    fakebin: FakeBins,
+) -> None:
+    def boom() -> None:
+        raise ValueError("worker")
+
+    class Ready(_GateWorker):
+        def run(self) -> None:  # no gate: only the failure path is under test
+            self.error = ValueError("worker")
+
+    worker = Ready(fakebin, boom)
+    worker.start()
+    with pytest.raises(KeyError) as info:
+        try:
+            raise KeyError("primary")
+        finally:
+            worker.join()
+    assert any("worker" in n for n in info.value.__notes__)
+    with pytest.raises(ValueError, match="worker"):
+        worker.join()
+
+
+def run_during_the_live_read(fakebin: FakeBins, action: Callable[[], None]) -> threading.Thread:
+    """Run ``action`` while the fake's gated ``get`` is in flight, then let the read finish.
+
+    The skip is issued and blocked in its live read (the gate), ``action`` runs, and only then
+    does the read end: the order of the three is fixed by the gate, not by sleeps. The gate is
+    opened whatever happens (the wait for it, ``action``), and a failure is raised by ``join``.
+    """
+    thread = _GateWorker(fakebin, action)
+    thread.start()
+    return thread
+
+
 def test_skip_after_a_slow_live_read_counts_from_the_end_of_the_read(
-    capsys: pytest.CaptureFixture[str], cfg: Path, fakebin: FakeBins
+    capsys: pytest.CaptureFixture[str],
+    cfg: Path,
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     slow = reply(ticket("NEW-1"))
-    slow["sleep"] = 2
+    slow["gate"] = True
     fakebin.scenario("ticketctl", sites=["main"], default_site="main", tickets=[], responses=[slow])
-    started = datetime.now(UTC).replace(microsecond=0)
-    body = skip(capsys, cfg, "NEW-1", "--for", "10s")
+    slow_read_clock(fakebin, monkeypatch)
+    worker = run_during_the_live_read(fakebin, lambda: None)
+    try:
+        body = skip(capsys, cfg, "NEW-1", "--for", "10s")
+    finally:
+        worker.join()
     end = datetime.strptime(body["skip"]["until"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
-    assert end >= started + timedelta(seconds=12)
+    assert end == T_ISSUED + READ_TAKES + timedelta(seconds=10)  # counted from the end of the read
     read_at = sql("SELECT read_at FROM tickets")[0][0]
     stored = datetime.strptime(read_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
-    # read_at is when the read was issued, so it is before the read finished
-    assert started - timedelta(seconds=1) <= stored < started + timedelta(seconds=2)
+    assert stored == T_ISSUED  # read_at is when the read was issued, not when it ended
 
 
 def test_skip_live_read_does_not_overwrite_a_newer_concurrent_read(
-    capsys: pytest.CaptureFixture[str], cfg: Path, fakebin: FakeBins
+    capsys: pytest.CaptureFixture[str],
+    cfg: Path,
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     slow = reply(ticket("NEW-1", title="from skip"))
-    slow["sleep"] = 3
+    slow["gate"] = True
     fakebin.scenario("ticketctl", sites=["main"], default_site="main", tickets=[], responses=[slow])
+    slow_read_clock(fakebin, monkeypatch)
 
     def concurrent_refresh() -> None:
-        time.sleep(1.5)  # between the issue and the end of the skip's read
         raw = ticket("NEW-1", title="from refresh")
-        with Store.open() as store, store.write() as tx:
-            ticketstore.write_ticket(tx, raw, read_at=datetime.now(UTC), board="zeta")
+        with Store.open() as store, store.write() as tx:  # a read issued after the skip's
+            ticketstore.write_ticket(
+                tx, raw, read_at=T_ISSUED + timedelta(seconds=30), board="zeta"
+            )
 
-    worker = threading.Thread(target=concurrent_refresh)
-    worker.start()
+    worker = run_during_the_live_read(fakebin, concurrent_refresh)
     try:
         skip(capsys, cfg, "NEW-1")
     finally:

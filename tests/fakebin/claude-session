@@ -27,7 +27,8 @@ required`` then fails and ``preferred`` warns), ``exec_hold`` (seconds an adopte
 running, so a test can signal it: SIGTERM, SIGHUP and SIGINT end it ``killed`` with
 ``forwarded_term``, ``forwarded_hup`` and ``forwarded_int``, exit 15, as the real supervisor does)
 and ``responses`` (canned replies ``{"match", "exit", "stdout", "stderr", "sleep", "flood_bytes",
-"ignore_term", "fork_holder", "times"}``; ``fork_holder`` leaves a background child that holds the
+"ignore_term", "fork_holder", "ready", "times"}``; ``ready`` appends the pid to ``ready-claude-session``
+once ``ignore_term`` is in effect; ``fork_holder`` leaves a background child that holds the
 inherited stdout and stderr open after the process exits).
 
 ``agent`` models the model run that the real tool supervises (test instrumentation, not a claude-session
@@ -899,6 +900,8 @@ def canned(argv, sc):
 def play(rule):
     if rule.get("ignore_term"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if rule.get("ready"):  # a test waits for this: the handlers above are now in place
+        mark_ready()
     if rule.get("fork_holder"):  # a descendant that keeps the inherited pipes open
         subprocess.Popen(["sleep", "30"], stdin=subprocess.DEVNULL)
     if rule.get("sleep"):

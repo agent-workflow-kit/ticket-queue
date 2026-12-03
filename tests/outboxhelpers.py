@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +67,17 @@ def alive(pid: int) -> bool:
     except OSError:
         return False
     return text.rsplit(")", 1)[1].split()[0] != "Z"
+
+
+def dies(pid: int, seconds: float = 30.0) -> bool:
+    """Whether ``pid`` exits (or is a zombie) within ``seconds``: a kill is asynchronous, so a check
+    right after the call that sent it would race the process's death."""
+    end = time.monotonic() + seconds
+    while alive(pid):
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.01)
+    return True
 
 
 def kill_recorded(path: Path) -> None:

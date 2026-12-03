@@ -15,6 +15,8 @@ import pytest
 
 from ticket_queue import gateway
 
+from .helpers import file_text, wait_until
+
 PY = sys.executable
 
 
@@ -34,16 +36,18 @@ def test_a_set_event_refuses_to_start_a_child(process_launches: object) -> None:
     assert process_launches.items == []  # type: ignore[attr-defined]
 
 
-def test_an_event_set_while_a_child_runs_kills_it_and_raises() -> None:
+def test_an_event_set_while_a_child_runs_kills_it_and_raises(tmp_path: Path) -> None:
     event = threading.Event()
     outcome: list[BaseException | None] = []
-    started = threading.Event()
+    running = tmp_path / "running"  # written by the child once it is up
+    # The child outlives every ceiling here: only the kill on cancel can end the call before its
+    # 120 s deadline, which would be a DeadlineExceeded (not Cancelled) and fail below.
+    code = "import sys, time\nopen(sys.argv[1], 'w').write('x')\ntime.sleep(600)\n"
 
     def work() -> None:
         gateway.bind_cancel(event)
         try:
-            started.set()
-            gateway.run(py("import time; time.sleep(60)"), timeout=120)
+            gateway.run([PY, "-I", "-c", code, str(running)], timeout=120)
             outcome.append(None)
         except BaseException as exc:  # noqa: BLE001 - the test inspects what ended the call
             outcome.append(exc)
@@ -52,9 +56,12 @@ def test_an_event_set_while_a_child_runs_kills_it_and_raises() -> None:
 
     thread = threading.Thread(target=work)
     thread.start()
-    assert started.wait(10)
-    event.set()
-    thread.join(20)
+    try:
+        wait_until("the child to be running", lambda: file_text(running) == "x")
+        event.set()
+    finally:
+        event.set()  # a failed wait must not leave the child running for its 120 s deadline
+        thread.join(60)
     assert not thread.is_alive()
     assert len(outcome) == 1 and isinstance(outcome[0], gateway.Cancelled)
 
@@ -101,7 +108,7 @@ def test_an_event_set_after_the_pipes_closed_still_kills_the_child(
         "import os, time\n"
         "os.close(1); os.close(2)\n"
         f"open({marker!r}, 'w').write(str(os.getpid()))\n"
-        "time.sleep(300)\n"
+        "time.sleep(600)\n"
     )
     event = threading.Event()
     in_wait = threading.Event()
@@ -134,9 +141,11 @@ def test_an_event_set_after_the_pipes_closed_still_kills_the_child(
     thread = threading.Thread(target=work)
     thread.start()
     try:
-        assert in_wait.wait(20)
+        assert in_wait.wait(60)
+        # the pid is recorded after the pipes closed: cancel only once it is, or there is no pid
+        wait_until("the child to record its pid", lambda: file_text(Path(marker)) != "")
         event.set()
-        thread.join(20)
+        thread.join(60)
         assert not thread.is_alive()
         assert len(outcome) == 1 and isinstance(outcome[0], gateway.Cancelled)
         pid = int(open(marker).read())
@@ -144,4 +153,4 @@ def test_an_event_set_after_the_pipes_closed_still_kills_the_child(
             os.kill(pid, 0)
     finally:
         event.set()
-        thread.join(20)
+        thread.join(60)

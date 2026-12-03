@@ -39,6 +39,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -409,7 +410,7 @@ def _kill_exact(pid: int, start: int) -> bool:
             os.close(fd)
 
 
-def wait_gone(pid: int, timeout: float = 5.0) -> bool:
+def wait_gone(pid: int, timeout: float = 30.0) -> bool:
     """Whether ``pid`` is gone (or a zombie) within ``timeout`` seconds."""
     end = time.monotonic() + timeout
     while time.monotonic() < end:
@@ -418,6 +419,41 @@ def wait_gone(pid: int, timeout: float = 5.0) -> bool:
             return True
         select.select([], [], [], 0.02)
     return False
+
+
+class GoneWatch:
+    """Watch, from a thread, that a child dies well before its own long sleep would have ended.
+
+    For the tests of a SIGKILL that follows an ignored SIGTERM. The blocking call under test only
+    returns once the child is dead, which a child that sleeps out its 60 s also satisfies, so the
+    call's return proves nothing. The watcher takes the child's pid from ``get_pid`` (it may
+    block until the child reports), then waits at most ``within`` seconds, far below the sleep,
+    for it to be gone. Call ``check()`` after the blocking call returned.
+    """
+
+    def __init__(self, get_pid: Callable[[], int], within: float = 30.0) -> None:
+        self.within = within
+        self.pid: int | None = None
+        self.gone: bool | None = None
+        self.error: BaseException | None = None
+        self._thread = threading.Thread(target=self._run, args=(get_pid,), daemon=True)
+        self._thread.start()
+
+    def _run(self, get_pid: Callable[[], int]) -> None:
+        try:
+            self.pid = get_pid()
+            self.gone = wait_gone(self.pid, self.within)
+        except BaseException as exc:  # reported by check(), on the test's own thread
+            self.error = exc
+
+    def check(self) -> None:
+        self._thread.join(self.within + 90)
+        assert not self._thread.is_alive(), "the watcher never got a pid / never finished"
+        if self.error is not None:
+            raise self.error
+        assert self.gone, (
+            f"pid {self.pid} was still alive {self.within}s after the deadline: no SIGKILL"
+        )
 
 
 def install(launches: Launches, poison: str | None = None) -> Callable[[], None]:

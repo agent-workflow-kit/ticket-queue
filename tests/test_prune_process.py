@@ -14,8 +14,10 @@ import textwrap
 from datetime import timedelta
 from pathlib import Path
 
+from ticket_queue import statedir
+
 from .claimhelpers import FakeBins, claim_rows, good, live
-from .helpers import clean_env
+from .helpers import clean_env, open_paths, wait_until
 from .prunehelpers import (
     add_claim,
     add_member,
@@ -37,6 +39,27 @@ from .test_cmd_claim_process import finish, start
 
 def prune_args(cfg: Path, *extra: str) -> list[str]:
     return ["--config", str(cfg), "prune", "--json", *extra]
+
+
+def wait_started(procs: list[subprocess.Popen[str]]) -> None:
+    """Wait until every process has opened ``state.db`` (or already ended). Overlap is probable.
+
+    Opening the store is start-up, not prune work, and the prune has no cheaper marker to watch
+    (waiting for its own writes could deadlock if a pruner legitimately blocks on the renewal).
+    So this only makes the overlap with the gated renewal probable, not forced: the gate no longer
+    opens in the same instant the pruners are spawned, but a pruner may still do its prune after
+    the gate opens. The invariant assertions of the callers hold in either order. Without
+    ``/proc`` (macOS) there is nothing to observe and this returns at once.
+    """
+    if not os.path.isdir("/proc/self/fd"):
+        return
+    db = str(statedir.state_directory().resolve() / "state.db")
+
+    def begun(proc: subprocess.Popen[str]) -> bool:
+        return proc.poll() is not None or db in open_paths(proc.pid)
+
+    for proc in procs:
+        wait_until("the pruner to open the store or end", lambda proc=proc: begun(proc))
 
 
 def test_two_concurrent_prunes_remove_every_row_exactly_once(tmp_path: Path) -> None:
@@ -92,7 +115,7 @@ def test_prune_beside_claims_never_leaves_a_claim_without_its_ticket(
     slow = [
         {
             "match": ["get", k],
-            "sleep": 1,
+            "gate": True,
             "stdout": {"tickets": [good(k)], "errors": []},
             "unchecked": True,
             "times": 1,
@@ -101,7 +124,11 @@ def test_prune_beside_claims_never_leaves_a_claim_without_its_ticket(
     ]
     live(fakebin, *[good(k) for k in keys], responses=slow)
     procs = [start(["--config", str(cfg), "claim", k, "--holder", "h", "--json"]) for k in keys]
-    procs += [start(prune_args(cfg)) for _ in range(2)]
+    fakebin.wait_gated("ticketctl", count=len(keys))  # every renewal is mid-read ...
+    pruners = [start(prune_args(cfg)) for _ in range(2)]  # ... when the pruners start
+    procs += pruners
+    wait_started(pruners)  # each pruner is at work (or done) while every renewal is still mid-read
+    fakebin.open_gate("ticketctl")
     results = finish(procs)
     assert [c for c, _, _ in results] == [0] * 6, [(c, e[-300:]) for c, _, e in results]
     assert [r["key"] for r in claim_rows()] == keys
@@ -126,13 +153,16 @@ def test_prune_beside_a_renewal_keeps_the_claim_and_its_ticket(
     add_claim("AB-1", holder="h", ttl=timedelta(hours=1))
     slow = {
         "match": ["get"],
-        "sleep": 1,
+        "gate": True,
         "stdout": {"tickets": [good("AB-1")], "errors": []},
         "unchecked": True,
     }
     live(fakebin, good("AB-1"), responses=[{**slow, "times": 1}])
     renew = start(["--config", str(cfg), "claim", "AB-1", "--holder", "h", "--json"])
+    fakebin.wait_gated("ticketctl")  # the renewal is mid-read when the pruners start
     pruners = [start(prune_args(cfg)) for _ in range(2)]
+    wait_started(pruners)  # each pruner is at work (or done) while the renewal is still mid-read
+    fakebin.open_gate("ticketctl")
     results = finish([renew, *pruners])
     assert all(c == 0 for c, _, _ in results), results
     assert json.loads(results[0][1])["renewed"] is True

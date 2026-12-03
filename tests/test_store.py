@@ -729,11 +729,11 @@ def test_a_second_writer_gets_contended_and_readers_never_wait(tmp_path: Path) -
     try:
         wait_for(marker)
         with Store.open(d, now=NOW, busy_timeout_ms=200) as s:
-            started = time.monotonic()
-            with s.read() as conn:  # WAL: the reader does not wait for the writer
+            # WAL: the reader does not wait for the writer. (No elapsed-time window: a reader that
+            # did wait would hit the 200 ms busy timeout and raise, which fails this test.)
+            with s.read() as conn:
                 assert store.get_meta(conn, "k") == "v"
                 assert store.get_meta(conn, "held") is None  # uncommitted
-            assert time.monotonic() - started < 2
             with pytest.raises(TqError) as e, s.write():
                 pass
             assert (e.value.code, e.value.reason, e.value.exit_code) == (
@@ -757,7 +757,8 @@ from pathlib import Path
 from typing import Any
 from ticket_queue.store import Store
 from ticket_queue.logs import LogFile
-d, n, go = Path(sys.argv[1]), int(sys.argv[2]), Path(sys.argv[3])
+d, n, go, ready = Path(sys.argv[1]), int(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4])
+ready.write_text("ready")
 while not go.exists():
     time.sleep(0.005)
 log = LogFile(d, 10**9, 5)
@@ -776,8 +777,11 @@ def test_concurrent_processes_open_a_fresh_store_and_share_one_seq_counter(
 ) -> None:
     d = state(tmp_path)  # no directory yet: the processes race to create and migrate it
     go = tmp_path / "go"
-    kids = [run_child(STRESS, str(d), "10", str(go), home=tmp_path) for _ in range(4)]
+    readies = [tmp_path / f"ready-{i}" for i in range(4)]
+    kids = [run_child(STRESS, str(d), "10", str(go), str(r), home=tmp_path) for r in readies]
     try:
+        for r in readies:  # all four are up and waiting before any starts: they really overlap
+            wait_for(r)
         go.write_text("go")
         results = [(k.communicate(timeout=300), k.returncode) for k in kids]
     finally:

@@ -35,7 +35,9 @@ from .bundledhelpers import (
 )
 from .cmdhelpers import run_json
 from .fakes import FakeBins, assert_no_floor_absent_flags
+from .helpers import DeadlineClock, file_text
 from .manualhelpers import sql
+from .procguard import GoneWatch
 from .readhelpers import seed_ok
 from .refreshhelpers import log_records, rows
 from .rerankhelpers import Clock, config, order, plugin_copy, seed_three
@@ -455,11 +457,22 @@ def test_a_misbehaving_claude_session_is_a_clean_failure(
     assert tmp_entries() == []
 
 
+def exec_running(fakebin: FakeBins, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start the gateway's deadline clock only once an ``exec`` of the fake is up (see
+    ``DeadlineClock``): a 1 s guard cannot then expire before the session it must kill exists."""
+    marker = fakebin.path / "ready-claude-session"  # a line per exec, once its handlers are in
+    monkeypatch.setattr(gateway, "time", DeadlineClock(lambda: file_text(marker) != ""))
+
+
 @FAST
 def test_a_session_that_hangs_is_killed_at_the_guard_and_reported_deadline(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg = rig(tmp_path, fakebin, timeout="1s")
+    exec_running(fakebin, monkeypatch)
     fakebin.scenario("claude-session", agent=agent(), exec_hold=60)
     code, body = rerank(capsys, cfg)
     assert code == 12 and zeta(body)["reason"] == "deadline"
@@ -472,12 +485,20 @@ def test_a_session_that_hangs_is_killed_at_the_guard_and_reported_deadline(
 
 @FAST
 def test_a_session_that_ignores_sigterm_is_killed_after_the_grace(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], fakebin: FakeBins
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg = rig(tmp_path, fakebin, timeout="1s")
-    rule = response(["exec"], ignore_term=True, sleep=60)
+    exec_running(fakebin, monkeypatch)
+    rule = response(["exec"], ignore_term=True, sleep=60, ready=True)
     fakebin.scenario("claude-session", agent=agent(), responses=[rule])
+    # The session sleeps 60 s and ignores SIGTERM: the run returns only once it is dead, which
+    # sleeping it out also does. The watcher asserts SIGKILL took it down far sooner.
+    watch = GoneWatch(lambda: fakebin.wait_ready("claude-session")[0])
     code, body = rerank(capsys, cfg)
+    watch.check()
     assert code == 12 and zeta(body)["reason"] == "deadline"
     assert tmp_entries() == []
     assert all(s.get("forgotten") for s in fake_sessions(fakebin))

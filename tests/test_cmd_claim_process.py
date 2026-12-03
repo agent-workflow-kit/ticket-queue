@@ -7,7 +7,6 @@ import os
 import signal
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 from .claimhelpers import FakeBins, claim_rows, config_file, good, live, sql
@@ -45,17 +44,21 @@ def finish(procs: list[subprocess.Popen[str]]) -> list[tuple[int, str, str]]:
 def test_two_claimers_of_one_ticket_exactly_one_wins(tmp_path: Path, fakebin: FakeBins) -> None:
     cfg = config_file(tmp_path)
     seed_ok("AB-1")
-    slow = {
+    # The live read is gated: every claimer sits in it before any is let through, so all four
+    # overlap by construction (a fixed sleep only made that likely).
+    gated = {
         "match": ["get"],
-        "sleep": 1,
+        "gate": True,
         "stdout": {"tickets": [good("AB-1")], "errors": []},
         "unchecked": True,
     }
-    live(fakebin, good("AB-1"), responses=[{**slow, "times": 4}])
+    live(fakebin, good("AB-1"), responses=[{**gated, "times": 4}])
     holders = ["h1", "h2", "h3", "h4"]
     procs = [
         start(["--config", str(cfg), "claim", "AB-1", "--holder", h, "--json"]) for h in holders
     ]
+    fakebin.wait_gated("ticketctl", count=4)
+    fakebin.open_gate("ticketctl")
     results = finish(procs)
     codes = sorted(c for c, _, _ in results)
     assert codes == [0, 20, 20, 20], results  # no spurious contended
@@ -70,19 +73,19 @@ def test_two_processes_of_one_holder_make_one_claim_and_one_renewal(
 ) -> None:
     cfg = config_file(tmp_path)
     seed_ok("AB-1")
-    slow = {
+    gated = {
         "match": ["get"],
-        "sleep": 1,
+        "gate": True,
         "stdout": {"tickets": [good("AB-1")], "errors": []},
         "unchecked": True,
     }
-    live(fakebin, good("AB-1"), responses=[{**slow, "times": 2}])
-    results = finish(
-        [
-            start(["--config", str(cfg), "claim", "AB-1", "--holder", "h", "--json"])
-            for _ in range(2)
-        ]
-    )
+    live(fakebin, good("AB-1"), responses=[{**gated, "times": 2}])
+    procs = [
+        start(["--config", str(cfg), "claim", "AB-1", "--holder", "h", "--json"]) for _ in range(2)
+    ]
+    fakebin.wait_gated("ticketctl", count=2)
+    fakebin.open_gate("ticketctl")
+    results = finish(procs)
     assert [c for c, _, _ in results] == [0, 0], results
     renewed = sorted(json.loads(o)["renewed"] for _, o, _ in results)
     assert renewed == [False, True]
@@ -93,24 +96,26 @@ def test_a_claim_does_not_wait_for_a_refresh_in_its_fetch_phase(
     tmp_path: Path, fakebin: FakeBins
 ) -> None:
     cfg = config_file(tmp_path, REFRESH_CONFIG)
-    slow_search = {
+    # The refresh's search is gated and stays gated until the claim has finished: if the claim
+    # waited for the refresh (a write lock held across the fetch), it could not finish (it would
+    # hit its busy timeout and fail) while the refresh is still blocked. No elapsed-time window.
+    blocked_search = {
         "match": ["search"],
-        "sleep": 6,
+        "gate": True,
         "stdout": {"tickets": [], "errors": []},
         "unchecked": True,
     }
-    seed_pool(fakebin, responses=[slow_search])
+    seed_pool(fakebin, responses=[blocked_search])
     refresh = start(["--config", str(cfg), "refresh", "--json"])
     try:
-        fakebin.wait_ready("ticketctl")
-        began = time.monotonic()
+        fakebin.wait_gated("ticketctl")
         claimer = start(["--config", str(cfg), "claim", "APP-1", "--holder", "h", "--json"])
         ((code, out, err),) = finish([claimer])
-        took = time.monotonic() - began
         assert code == 0, err
-        assert took < 5.5 and refresh.poll() is None, took  # the fetch phase holds no write lock
+        assert refresh.poll() is None  # still in its fetch phase: the claim did not need it
         assert json.loads(out)["claim"]["ref"] == "main:APP-1"
     finally:
+        fakebin.open_gate("ticketctl")
         finish([refresh])
     assert [r["key"] for r in claim_rows()] == ["APP-1"]  # a refresh never releases a claim
 
@@ -122,14 +127,14 @@ def test_sigint_during_the_live_read_exits_130_and_writes_no_claim(
     seed_ok("AB-1")
     hang = {
         "match": ["get"],
-        "sleep": 30,
+        "gate": True,  # blocked in the live read until signalled (the gate is never opened)
         "stdout": {"tickets": [], "errors": []},
         "unchecked": True,
     }
     live(fakebin, responses=[hang])
     proc = start(["--config", str(cfg), "claim", "AB-1", "--holder", "h"])
     try:
-        fakebin.wait_ready("ticketctl")
+        fakebin.wait_gated("ticketctl")
         proc.send_signal(signal.SIGINT)
         code = proc.wait(timeout=60)
     finally:

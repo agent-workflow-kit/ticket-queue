@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 
+from tests.helpers import DeadlineClock, file_text
 from tests.test_rerank_input import RUN, build, cand
 from ticket_queue import gateway
 from ticket_queue.config_model import Rerank
@@ -50,7 +51,7 @@ def cat(*parts: str) -> str:
 
 
 def cfg(command: list[str], **over: Any) -> Rerank:
-    over.setdefault("timeout", "5s")
+    over.setdefault("timeout", "60s")  # a ceiling for a hang; the deadline tests choose their own
     return Rerank(enabled=True, command=command, **over)
 
 
@@ -69,7 +70,7 @@ def alive(pid: int) -> bool:
 
 
 def wait_dead(pid: int) -> bool:
-    end = time.monotonic() + 3
+    end = time.monotonic() + 30
     while time.monotonic() < end:
         if not alive(pid):
             return True
@@ -276,11 +277,12 @@ def test_a_hang_is_a_deadline_and_the_whole_group_dies(
         open(os.environ["PID_FILE"], "w").write(f"{os.getpid()} {g.pid}")
         time.sleep(60)
     """
-    started = time.monotonic()
+    # The deadline clock starts when both pids are recorded (see DeadlineClock): a slow start
+    # of the interpreter cannot expire it before the group exists.
+    monkeypatch.setattr(gateway, "time", DeadlineClock(lambda: len(file_text(pids).split()) == 2))
     with pytest.raises(CommandFailure) as exc:
         run_command(cfg(script(tmp_path, body), timeout="5s", env_allowlist=["PID_FILE"]), doc2())
     assert exc.value.reason == "deadline"
-    assert time.monotonic() - started < 40
     leader, grandchild = read_pids(pids)
     assert wait_dead(leader) and wait_dead(grandchild)
 
@@ -297,6 +299,7 @@ def test_a_command_that_ignores_sigterm_is_still_killed(
         while True:
             time.sleep(0.05)
     """
+    monkeypatch.setattr(gateway, "time", DeadlineClock(lambda: file_text(pids) != ""))
     with pytest.raises(CommandFailure) as exc:
         run_command(cfg(script(tmp_path, body), timeout="5s", env_allowlist=["PID_FILE"]), doc2())
     assert exc.value.reason == "deadline"
@@ -322,11 +325,10 @@ def test_an_endless_stdout_flood_is_stopped_and_the_group_dies(
         while True:
             os.write(1, chunk)
     """
-    started = time.monotonic()
     with pytest.raises(CommandFailure) as exc:
         run_command(cfg(script(tmp_path, body), timeout="60s", env_allowlist=["PID_FILE"]), doc2())
+    # killed by the cap, not left to run on: a flood left running would end as a "deadline" at 60 s
     assert exc.value.reason == "output_invalid"
-    assert time.monotonic() - started < 20  # killed by the cap, not left to run on
     assert wait_dead(read_pids(pids)[0])
 
 
@@ -412,11 +414,9 @@ def test_a_command_that_closes_stdin_without_reading_it_is_not_a_hang(tmp_path: 
         os.close(0)
         sys.stdout.write("not a document")
     """
-    started = time.monotonic()
     with pytest.raises(DocumentError) as exc:
-        run_command(cfg(script(tmp_path, body)), big_doc())
-    assert exc.value.reason == "output_invalid"
-    assert time.monotonic() - started < 20
+        run_command(cfg(script(tmp_path, body), timeout="60s"), big_doc())
+    assert exc.value.reason == "output_invalid"  # a hang would end as a "deadline" instead
 
 
 def test_large_input_is_written_while_output_is_read(tmp_path: Path) -> None:

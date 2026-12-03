@@ -7,7 +7,6 @@ import json
 import os
 import signal
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -17,6 +16,7 @@ from ticket_queue.exitcodes import TqError
 from ticket_queue.store import Store
 
 from .claimhelpers import FakeBins, good, live
+from .helpers import open_paths, wait_until
 from .readhelpers import seed_ok
 from .releasehelpers import (
     claim_keys,
@@ -74,34 +74,54 @@ def test_a_holder_and_a_non_holder_racing_end_with_the_claim_released(tmp_path: 
     assert claim_keys() == [] and failures() == 0 and skip_rows() == []
 
 
-def test_a_release_racing_a_slow_renewal_leaves_one_consistent_state(
-    tmp_path: Path, fakebin: FakeBins
-) -> None:
-    # The renewal reads live for a second and the release does not, so the release commits first
-    # in practice (the renewed-first branch below is kept as a guard; forcing it would need a
-    # production hook, which is deliberately absent).
-    cfg = config_file(tmp_path)
+def gated_renewal(fakebin: FakeBins, cfg: Path) -> subprocess.Popen[str]:
+    """A ``claim`` renewing the held claim, blocked in its live read (outside every lock)."""
     seed_ok("AB-1")
     hold("AB-1")
-    slow = {
+    gated = {
         "match": ["get"],
-        "sleep": 1,
+        "gate": True,
         "stdout": {"tickets": [good("AB-1")], "errors": []},
         "unchecked": True,
     }
-    live(fakebin, good("AB-1"), responses=[{**slow, "times": 2}])
+    live(fakebin, good("AB-1"), responses=[{**gated, "times": 1}])
     renew = start(["--config", str(cfg), "claim", "AB-1", "--holder", "h", "--json"])
-    time.sleep(0.2)
-    rel = start(release_args(cfg))
-    ((rc, ro, _), (lc, lo, _)) = finish([renew, rel])
+    fakebin.wait_gated("ticketctl")
+    return renew
+
+
+def test_a_release_committing_during_a_slow_renewal_leaves_a_new_claim(
+    tmp_path: Path, fakebin: FakeBins
+) -> None:
+    # The renewal is held in its live read while the release runs to completion (the order is
+    # forced by the gate, not by a sleep); the renewal then finds the claim gone and makes a new
+    # one.
+    cfg = config_file(tmp_path)
+    renew = gated_renewal(fakebin, cfg)
+    try:
+        ((lc, lo, _),) = finish([start(release_args(cfg))])
+    finally:
+        fakebin.open_gate("ticketctl")
+    ((rc, ro, _),) = finish([renew])
     assert (rc, lc) == (0, 0)
-    renewed = json.loads(ro)["renewed"]
-    released = json.loads(lo)
-    if renewed:  # the renewal committed first: the release then ended it
-        assert released["released"] is True and claim_keys() == []
-    else:  # the release came first: the claim is a new one
-        assert released["released"] is True and claim_keys() == [("main", "AB-1")]
-        assert len(events("release")) == 1
+    assert json.loads(ro)["renewed"] is False  # the claim it would renew was released first
+    assert json.loads(lo)["released"] is True
+    assert claim_keys() == [("main", "AB-1")]
+    assert len(events("release")) == 1
+    assert failures() == 0
+
+
+def test_a_release_after_a_renewal_ends_the_renewed_claim(
+    tmp_path: Path, fakebin: FakeBins
+) -> None:
+    cfg = config_file(tmp_path)
+    renew = gated_renewal(fakebin, cfg)
+    fakebin.open_gate("ticketctl")
+    ((rc, ro, _),) = finish([renew])  # the renewal commits first
+    ((lc, lo, _),) = finish([start(release_args(cfg))])
+    assert (rc, lc) == (0, 0)
+    assert json.loads(ro)["renewed"] is True
+    assert json.loads(lo)["released"] is True and claim_keys() == []
     assert failures() == 0
 
 
@@ -113,27 +133,38 @@ def log_lock_held() -> int:
 
 
 def wait_in_transaction(proc: subprocess.Popen[str]) -> None:
-    """Poll until ``proc`` holds the store's write lock (it is then past its reads)."""
+    """Poll until ``proc`` holds the store's write lock and is blocked on the log lock.
+
+    The test holds the log lock exclusively, and the log append opens ``log.lock`` right before it
+    waits for the flock, so an open ``log.lock`` descriptor of ``proc`` taken while the store's
+    write lock is held is the observable "every write is done; the append is blocked".
+    """
     probe = Store.open(busy_timeout_ms=50)
+    log_lock = str(statedir.state_directory().resolve() / "log.lock")
+
+    def blocked_in_the_log_append() -> bool:
+        assert proc.poll() is None, "the release ended before it reached the log append"
+        if log_lock not in open_paths(proc.pid):
+            return False
+        try:
+            with probe.write():
+                return False  # nobody holds the write lock: not (yet) in the transaction
+        except TqError:
+            return True
+
     try:
-        for _ in range(160):  # at most about 8 seconds, inside the log lock's 10 second wait
-            assert proc.poll() is None, "the release ended before it reached the log append"
-            try:
-                with probe.write():
-                    pass
-            except TqError:
-                time.sleep(0.5)  # in the transaction; let it reach the blocked log append
-                return
-            time.sleep(0.05)
+        wait_until(
+            "the release to block on the log lock inside its transaction", blocked_in_the_log_append
+        )
     finally:
         probe.close()
-    raise AssertionError("the release never took the write lock")
 
 
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc/self/fd")
 @pytest.mark.parametrize(
     ("sig", "code"), [(signal.SIGINT, 130), (signal.SIGTERM, 143)], ids=["sigint", "sigterm"]
 )
-@pytest.mark.parametrize("phase", ["store-lock", "log-lock"])
+@pytest.mark.parametrize("phase", ["store-open", "log-lock"])
 def test_a_signal_before_the_commit_leaves_no_partial_change_and_no_orphan_record(
     tmp_path: Path, phase: str, sig: signal.Signals, code: int
 ) -> None:
@@ -146,11 +177,21 @@ def test_a_signal_before_the_commit_leaves_no_partial_change_and_no_orphan_recor
     log_fd = None
     proc = None
     try:
-        if phase == "store-lock":
+        if phase == "store-open":
             with holder.write():
                 proc = start(release_args(cfg, "--failed"))
-                time.sleep(2.0)
-                assert proc.poll() is None  # waiting for the write lock
+                # Past its start-up: the store is open and the write lock is held above, so it is
+                # waiting for that lock or about to. The phase pins "signalled once the store is
+                # open, with no write done", not the exact instant of the lock wait (the signal
+                # lands in the same handler whichever instant it arrives).
+                db = str(statedir.state_directory().resolve() / "state.db")
+
+                def store_open() -> bool:
+                    assert proc.poll() is None, "the release ended before it opened the store"
+                    return db in open_paths(proc.pid)
+
+                wait_until("the release to open the store", store_open)
+                assert proc.poll() is None  # still running: it cannot finish past the held lock
                 proc.send_signal(sig)
                 got = proc.wait(timeout=60)
         else:

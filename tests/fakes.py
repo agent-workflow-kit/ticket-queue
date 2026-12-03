@@ -109,7 +109,7 @@ class FakeBins:
 
     # --- readiness ---
 
-    def wait_ready(self, tool: str, count: int = 1, timeout: float = 15.0) -> list[int]:
+    def wait_ready(self, tool: str, count: int = 1, timeout: float = 60.0) -> list[int]:
         """Pids of the fake's runs that have installed their signal handlers (deterministic).
 
         A fake appends its pid to ``ready-<tool>`` once its handlers are in place, so a test
@@ -124,6 +124,28 @@ class FakeBins:
                     return pids
             time.sleep(0.01)
         raise AssertionError(f"the fake {tool} never signalled readiness")
+
+    def wait_gated(self, tool: str, count: int = 1, timeout: float = 60.0) -> list[int]:
+        """Pids of the fake's calls now blocked on a ``"gate": true`` response (deterministic).
+
+        The race tests start N processes, wait until all N sit inside the gated call, then
+        ``open_gate``: the overlap is guaranteed by the gate, not by a sleep that load can outlast.
+        """
+        marker = self.path / f"gated-{tool}"
+        end = time.monotonic() + timeout
+        seen = 0
+        while time.monotonic() < end:
+            if marker.exists():
+                pids = [int(x) for x in marker.read_text().split()]
+                seen = len(pids)
+                if seen >= count:
+                    return pids
+            time.sleep(0.01)
+        raise AssertionError(f"only {seen} of {count} calls of the fake {tool} reached the gate")
+
+    def open_gate(self, tool: str) -> None:
+        """Release every call blocked (now or later) on the gate of ``tool``."""
+        (self.path / f"gate-open-{tool}").write_text("open\n", encoding="utf-8")
 
     # --- the invocation log ---
 

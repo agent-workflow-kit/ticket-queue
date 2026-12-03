@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,6 +12,7 @@ import pytest
 
 from tests import procguard
 from tests.fakes import FakeBins
+from tests.helpers import file_text, wait_until
 
 REAL_STUB = "#!/bin/sh\nexit 0\n"
 
@@ -209,12 +209,8 @@ def test_reap_kills_a_leaked_leader_and_its_group(
         "open(sys.argv[1], 'w').write(f'{os.getpid()} {g.pid}')\n"
         "time.sleep(60)\n"
     )
-    child = subprocess.Popen([sys.executable, "-I", "-c", code, str(pids)], start_new_session=True)
-    for _ in range(200):
-        if pids.exists() and pids.read_text().count(" "):
-            break
-        procguard.wait_gone(child.pid, 0.05)
-    leader, grandchild = (int(p) for p in pids.read_text().split())
+    subprocess.Popen([sys.executable, "-I", "-c", code, str(pids)], start_new_session=True)
+    leader, grandchild = (int(p) for p in _wait_for_text(pids, parts=2))
     killed = process_launches.reap()
     assert leader in killed
     assert procguard.wait_gone(leader) and procguard.wait_gone(grandchild)
@@ -225,11 +221,11 @@ def test_reap_kills_a_leaked_leader_and_its_group(
 
 
 def _wait_for_text(path: Path, parts: int = 1) -> list[str]:
-    for _ in range(400):
-        if path.exists() and len(path.read_text().split()) >= parts:
-            break
-        time.sleep(0.02)
-    return path.read_text().split()
+    wait_until(
+        f"{path.name} to hold {parts} value(s)",
+        lambda: len(file_text(path).split()) >= parts,
+    )
+    return file_text(path).split()
 
 
 def test_reap_kills_a_grandchild_that_left_the_session_and_lost_its_parent(
@@ -263,7 +259,7 @@ def test_reap_kills_a_background_job_of_a_shell_in_the_test_s_own_group(
 
 
 def _reap_finished_launch_with_reused_pid(
-    process_launches: procguard.Launches, tmp_path: Path
+    process_launches: procguard.Launches, tmp_path: Path, *, expect_kill: bool = False
 ) -> tuple[list[int], int, int]:
     """Reap a finished launch whose pid now belongs to an unrelated live group leader.
 
@@ -292,7 +288,9 @@ def _reap_finished_launch_with_reused_pid(
             procguard.Launch(finished, other.pid, other.pid, st_other.sid, other_start - 1000)  # type: ignore[arg-type]
         )
         killed = fresh.reap()
-        procguard.wait_gone(member, timeout=0.5)  # give a wrongful kill time to land
+        # Give a wrongful kill time to land. When none is expected the short wait can only turn a
+        # real wrongful kill into a false pass (never a failure); when one is, wait for it fully.
+        procguard.wait_gone(member, timeout=30.0 if expect_kill else 0.5)
         for pid in (member, other.pid):
             now = procguard._stat(pid)
             if now is None or now.state == "Z":
@@ -318,7 +316,9 @@ def test_without_the_start_time_check_the_same_reap_kills_the_unrelated_member(
 ) -> None:
     """Sensitivity: the test above would fail were ``_ours`` to trust a reused pid."""
     monkeypatch.setattr(procguard.Launches, "_ours", staticmethod(lambda item, alive: True))
-    killed, _other_pid, member = _reap_finished_launch_with_reused_pid(process_launches, tmp_path)
+    killed, _other_pid, member = _reap_finished_launch_with_reused_pid(
+        process_launches, tmp_path, expect_kill=True
+    )
     assert member in killed
 
 
@@ -326,11 +326,12 @@ def test_reap_leaves_a_zombie_child_owned_by_an_earlier_fixture_waitable(
     process_launches: procguard.Launches,
 ) -> None:
     owned = subprocess.Popen(["sh", "-c", "exit 7"])  # an owner older than the guarded test body
-    for _ in range(400):
+
+    def is_zombie() -> bool:
         st = procguard._stat(owned.pid)
-        if st is not None and st.state == "Z":
-            break
-        time.sleep(0.02)
+        return st is not None and st.state == "Z"
+
+    wait_until("the short-lived child to become a zombie", is_zombie)
     guard = procguard.Launches()  # installed after the child exists: it is in the baseline
     guard.reap()
     assert owned.wait(timeout=10) == 7  # the owner still sees the real status

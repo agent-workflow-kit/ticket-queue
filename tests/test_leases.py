@@ -19,7 +19,7 @@ from ticket_queue import leases, store
 from ticket_queue.exitcodes import TqError
 from ticket_queue.store import Store, format_ts
 
-from .helpers import clean_env
+from .helpers import clean_env, wait_until
 
 NOW = datetime(2026, 11, 29, 12, 0, 0, tzinfo=UTC)
 OBJ = "refresh:main"
@@ -41,6 +41,13 @@ def row(d: Path, obj: str = OBJ) -> tuple[object, ...] | None:
             (obj,),
         ).fetchone()
     return None if found is None else tuple(found)
+
+
+def recorded_expiry(d: Path) -> datetime:
+    """The ``expires_at`` of the refresh lease row, as an aware datetime."""
+    found = row(d)
+    assert found is not None
+    return datetime.strptime(str(found[3]), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
 
 
 def acquire(d: Path, when: datetime, **kw: object) -> leases.Lease | None:
@@ -65,7 +72,7 @@ def _no_leaked_heartbeats() -> Iterator[None]:
     """A failing test must not leave a heartbeat thread running into the next test."""
     yield
     leases._stop_all()
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + 30.0
     while time.monotonic() < deadline and _lease_threads():
         time.sleep(0.01)
     leftovers = _lease_threads()
@@ -148,13 +155,12 @@ def test_a_reused_pid_with_another_start_time_is_dead() -> None:
 def test_a_zombie_is_dead(tmp_path: Path) -> None:
     child = subprocess.Popen([sys.executable, "-c", "pass"], env=clean_env(tmp_path))
     try:
-        deadline = time.monotonic() + 30
-        start = leases.process_start(child.pid)
-        while start is not None and time.monotonic() < deadline:  # exited, not yet reaped
+
+        def zombie() -> bool:  # exited, not yet reaped
             stat = Path(f"/proc/{child.pid}/stat").read_bytes()
-            if stat.rsplit(b")", 1)[1].split()[0] == b"Z":
-                break
-            time.sleep(0.01)
+            return stat.rsplit(b")", 1)[1].split()[0] == b"Z"
+
+        wait_until("the child to exit", zombie)
         assert leases.process_start(child.pid) is None
     finally:
         child.wait(timeout=30)
@@ -438,13 +444,6 @@ class Ticker:
             return self._now
 
 
-def wait_until(check, seconds: float = 20.0) -> None:  # type: ignore[no-untyped-def]
-    deadline = time.monotonic() + seconds
-    while not check():
-        assert time.monotonic() < deadline, "condition never held"
-        time.sleep(0.01)
-
-
 def test_the_heartbeat_thread_renews_and_stops_cleanly(tmp_path: Path) -> None:
     d = state(tmp_path)
     clock = Ticker()
@@ -452,7 +451,7 @@ def test_the_heartbeat_thread_renews_and_stops_cleanly(tmp_path: Path) -> None:
     assert lease is not None
     assert lease.heartbeat_running
     first = row(d)[4]  # type: ignore[index]
-    wait_until(lambda: row(d)[4] != first)  # type: ignore[index]
+    wait_until("the heartbeat to renew", lambda: row(d)[4] != first)  # type: ignore[index]
     # no write lock is held between beats: a second writer is never refused
     with Store.open(d, now=NOW, busy_timeout_ms=5000) as s:
         for _ in range(10):
@@ -469,8 +468,8 @@ def test_the_heartbeat_stops_when_the_lease_is_lost(tmp_path: Path) -> None:
     lease = acquire(d, NOW, heartbeat=True, heartbeat_s=0.02, clock=Ticker())
     assert lease is not None
     simulate_takeover(d)
-    wait_until(lambda: lease.lost)
-    wait_until(lambda: not lease.heartbeat_running)
+    wait_until("the lease to be marked lost", lambda: lease.lost)
+    wait_until("the heartbeat to stop", lambda: not lease.heartbeat_running)
     lease.release()
 
 
@@ -500,9 +499,9 @@ def test_release_stops_a_heartbeat_that_is_mid_wait(tmp_path: Path) -> None:
     d = state(tmp_path)
     lease = acquire(d, NOW, heartbeat=True, heartbeat_s=100)
     assert lease is not None
-    started = time.monotonic()
-    assert lease.release() is True
-    assert time.monotonic() - started < 10
+    assert lease.release() is True  # not after the 100 s beat: the wait is interrupted
+    assert not lease.heartbeat_running
+    assert _lease_threads() == []
 
 
 def test_invalid_timings_are_refused(tmp_path: Path) -> None:
@@ -639,7 +638,7 @@ def spawn(script: str, *args: str, home: Path) -> subprocess.Popen[str]:
 
 
 def wait_file(path: Path, seconds: float = 60.0) -> None:
-    wait_until(path.exists, seconds)
+    wait_until(f"{path.name} to appear", path.exists, seconds)
 
 
 def finish(child: subprocess.Popen[str], timeout: float = 60.0) -> tuple[int, str]:
@@ -661,16 +660,22 @@ def test_kill_9_of_the_holder_then_takeover(tmp_path: Path) -> None:
     try:
         wait_file(marker)
         assert int(marker.read_text()) == child.pid
-        t0 = datetime.now(UTC)
+        # Every instant below derives from the expiry the holder recorded (never from this
+        # process's wall clock), so a slow machine cannot move a probe across a boundary.
+        alive_expiry = recorded_expiry(d)
         # alive: expired by the clock, never taken over
-        with Store.open(d, now=t0 + timedelta(hours=1)) as s:
+        with Store.open(d, now=alive_expiry + timedelta(hours=1)) as s:
             assert leases.try_acquire(s, "refresh", "main", heartbeat=False) is None
         child.kill()  # exactly the process this test started
         child.wait(timeout=30)
-        # dead but not yet expired plus grace: still held
-        with Store.open(d, now=t0 + timedelta(seconds=60)) as s:
+        expiry = recorded_expiry(d)  # fixed now: nothing renews it any more
+        # dead, but the lease has not expired yet: still held
+        with Store.open(d, now=expiry - timedelta(seconds=1)) as s:
             assert leases.try_acquire(s, "refresh", "main", heartbeat=False) is None
-        later = t0 + timedelta(seconds=120 + leases.TAKEOVER_GRACE_S + 5)
+        # dead, expired, but inside the takeover grace: still held
+        with Store.open(d, now=expiry + timedelta(seconds=leases.TAKEOVER_GRACE_S - 1)) as s:
+            assert leases.try_acquire(s, "refresh", "main", heartbeat=False) is None
+        later = expiry + timedelta(seconds=leases.TAKEOVER_GRACE_S + 5)
         with Store.open(d, now=later) as s:
             lease = leases.try_acquire(s, "refresh", "main", heartbeat=False)
         assert lease is not None and lease.took_over
@@ -821,7 +826,8 @@ def test_an_interrupt_after_the_heartbeat_starts_releases_the_row(
             pytest.fail("the block must not run")
     assert row(d) is None
     wait_until(
-        lambda: not [t for t in threading.enumerate() if t.name.startswith("ticket-queue-lease")]
+        "the heartbeat thread to end",
+        lambda: not [t for t in threading.enumerate() if t.name.startswith("ticket-queue-lease")],
     )
 
 

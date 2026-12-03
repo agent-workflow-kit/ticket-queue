@@ -723,13 +723,16 @@ def _start(cfg: Path, home: Path, *args: str) -> subprocess.Popen[str]:
 def test_two_concurrent_refreshes_of_one_board_the_second_says_already_running(
     tmp_path: Path, fakebin: FakeBins
 ) -> None:
-    seed_pool(fakebin, responses=[{"match": ["search"], "sleep": 4, "times": 1}])
+    seed_pool(fakebin, responses=[{"match": ["search"], "gate": True, "times": 1}])
     cfg = config(tmp_path)
     home = Path(os.environ["HOME"])
     first = _start(cfg, home, "--board", "main")
-    fakebin.wait_ready("ticketctl", count=2)  # whoami, then the slow search
+    fakebin.wait_gated("ticketctl")  # the first holds the lease, blocked in its search
     second = _start(cfg, home, "--board", "main")
-    out2, err2 = second.communicate(timeout=60)
+    try:
+        out2, err2 = second.communicate(timeout=60)
+    finally:
+        fakebin.open_gate("ticketctl")
     assert second.returncode == 0, err2
     assert json.loads(out2)["boards"][0]["already_running"] is True
     first.communicate(timeout=60)
@@ -737,10 +740,10 @@ def test_two_concurrent_refreshes_of_one_board_the_second_says_already_running(
 
 
 def test_sigint_mid_refresh_releases_the_lease(tmp_path: Path, fakebin: FakeBins) -> None:
-    seed_pool(fakebin, responses=[{"match": ["search"], "sleep": 20}])
+    seed_pool(fakebin, responses=[{"match": ["search"], "gate": True}])
     cfg = config(tmp_path)
     proc = _start(cfg, Path(os.environ["HOME"]), "--board", "main")
-    fakebin.wait_ready("ticketctl", count=2)
+    fakebin.wait_gated("ticketctl")
     assert rows("SELECT object FROM leases") == [("refresh:main",)]
     proc.send_signal(signal.SIGINT)  # the exact process this test started
     _, stderr = proc.communicate(timeout=60)

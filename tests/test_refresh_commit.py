@@ -831,12 +831,12 @@ def test_a_claim_style_write_does_not_wait_during_another_processs_fetch_phase(
     )
     try:
         _wait_for(ready, proc)
-        started = time.monotonic()
+        # The child holds its connection for 600 s: a write that had to wait for it would end in
+        # the store's busy timeout (a TqError), so completing is the proof; no elapsed window.
         with st.write() as tx:
             ticketstore.write_ticket(
                 tx, ticket("APP-5"), read_at=START, hidden=NO_HIDDEN, board="main"
             )
-        assert time.monotonic() - started < 5.0
     finally:
         proc.kill()
         proc.wait(timeout=30)

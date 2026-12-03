@@ -21,10 +21,10 @@ import pytest
 from tests.bundledhelpers import agent, calls, fake_sessions, rig, tmp_entries
 from tests.cmdhelpers import run_json
 from tests.fakes import FakeBins
-from tests.helpers import ROOT, clean_env, validate_against
+from tests.helpers import ROOT, DeadlineClock, clean_env, file_text, validate_against
 from tests.refreshhelpers import log_records, rows
 from tests.rerankhelpers import config, seed_three
-from ticket_queue import probe, render, statedir
+from ticket_queue import gateway, probe, render, statedir
 
 
 def probe_run(
@@ -156,9 +156,11 @@ def test_a_rejected_output_still_reports_the_time_the_command_took(
 
 
 def test_a_hanging_command_is_a_deadline(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pidfile = tmp_path / "pid"
+    # The 1 s deadline starts once the command has recorded its pid (see DeadlineClock).
+    monkeypatch.setattr(gateway, "time", DeadlineClock(lambda: file_text(pidfile) != ""))
     src = f"import os,time\nopen({str(pidfile)!r},'w').write(str(os.getpid()))\ntime.sleep(300)"
     cfg = config(tmp_path, src, timeout="1s")
     code, body, _ = probe_run(capsys, cfg)
@@ -193,7 +195,7 @@ def test_a_command_that_leaves_a_child_holding_the_pipes_is_killed_with_its_grou
         "import subprocess\n"
         f"c = subprocess.Popen(['sleep','300'])\nopen({str(pidfile)!r},'w').write(str(c.pid))"
     )
-    cfg = config(tmp_path, recorder(tmp_path, tail.replace("\n", "\n    ")), timeout="5s")
+    cfg = config(tmp_path, recorder(tmp_path, tail.replace("\n", "\n    ")), timeout="60s")
     code, body, _ = probe_run(capsys, cfg)
     assert body["probe"]["probe_ok"] is True  # the output was valid; the group kill ended it
     pid = int(pidfile.read_text())

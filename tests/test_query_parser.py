@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from datetime import timedelta
 
 import pytest
@@ -20,6 +19,8 @@ from ticket_queue.query import (
     parse,
 )
 from ticket_queue.query.ast import ME
+
+from .helpers import cpu_ceiling
 
 
 def bad(text: str, reason: str = "bad_query") -> TqError:
@@ -366,30 +367,28 @@ def test_error_messages_are_single_line_and_sanitized() -> None:
 
 
 def test_oversized_input_rejected_fast() -> None:
-    start = time.monotonic()
-    for text in ("a" * 1_000_000, "(" * 1_000_000, "'" * 1_000_000, "NOT " * 250_000):
-        bad(text)
-    assert time.monotonic() - start < 1.0
+    with cpu_ceiling(2.0, "rejecting oversized input"):
+        for text in ("a" * 1_000_000, "(" * 1_000_000, "'" * 1_000_000, "NOT " * 250_000):
+            bad(text)
 
 
 def test_adversarial_at_cap_is_linear() -> None:
-    start = time.monotonic()
-    for text in (
-        "(" * 999,
-        "NOT " * 249 + "x",
-        "'" * 1000,
-        "title LIKE '" + "%" * 987,
-        "key IN (" + "'a'," * 249,
-        "1" * 1000,
-        "title = '" + "''" * 495,
-        "0" * 500 + "d" + "1" * 400,
-        ("blocked OR " * 91)[:1000],
-    ):
-        try:
-            parse(text)
-        except TqError:
-            pass
-    assert time.monotonic() - start < 1.0
+    with cpu_ceiling(2.0, "parsing adversarial input at the cap"):
+        for text in (
+            "(" * 999,
+            "NOT " * 249 + "x",
+            "'" * 1000,
+            "title LIKE '" + "%" * 987,
+            "key IN (" + "'a'," * 249,
+            "1" * 1000,
+            "title = '" + "''" * 495,
+            "0" * 500 + "d" + "1" * 400,
+            ("blocked OR " * 91)[:1000],
+        ):
+            try:
+                parse(text)
+            except TqError:
+                pass
 
 
 def test_quoted_doubled_quote_run_at_cap() -> None:

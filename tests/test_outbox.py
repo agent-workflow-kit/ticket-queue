@@ -4,19 +4,19 @@
 from __future__ import annotations
 
 import json
-import time
 from pathlib import Path
 
 import pytest
 
-from ticket_queue import logs, outbox
+from ticket_queue import gateway, logs, outbox
 from ticket_queue.store import Store
 
-from .helpers import validate_against
+from .helpers import DeadlineClock, file_text, validate_against, wait_until
 from .manualhelpers import events
 from .outboxhelpers import (
     CLAIM_EXTRA,
     alive,
+    dies,
     enqueue_claim,
     hooks_cfg,
     kill_recorded,
@@ -203,43 +203,47 @@ def test_one_command_makes_at_most_ten_deliveries_in_seq_order(tmp_path: Path) -
     assert len((out / "log").read_text().splitlines()) == 10
 
 
-def test_a_hanging_hook_is_cut_by_its_timeout_and_the_group_dies(tmp_path: Path) -> None:
+def test_a_hanging_hook_is_cut_by_its_timeout_and_the_group_dies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     pidfile = tmp_path / "pid"
+    # The 1 s hook timeout starts once the hook has recorded its pid (see DeadlineClock).
+    monkeypatch.setattr(gateway, "time", DeadlineClock(lambda: file_text(pidfile) != ""))
     cfg = hooks_cfg(post_claim=[{"cmd": f"sleep 60 & echo $! > {pidfile}; wait", "timeout": 1}])
     enqueue_claim(cfg)
-    started = time.monotonic()
     try:
-        report = outbox.deliver(cfg)
-    finally:
+        report = outbox.deliver(cfg)  # no elapsed-time window: the hook sleeps 60 s, so only its
+    finally:  # timeout can end it, and the record below says the timeout did
         kill_recorded(pidfile)
-    assert time.monotonic() - started < 6
     assert report.failed == 1
     (rec,) = records()
     assert rec["timed_out"] is True and rec["exit"] is None
-    assert not alive(int(pidfile.read_text()))
+    assert dies(int(pidfile.read_text()))
 
 
-def test_a_hook_that_ignores_sigterm_is_killed_after_the_grace(tmp_path: Path) -> None:
+def test_a_hook_that_ignores_sigterm_is_killed_after_the_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     pidfile = tmp_path / "pid"
+    # The pid is recorded after the trap is set, and the 1 s timeout starts then.
+    monkeypatch.setattr(gateway, "time", DeadlineClock(lambda: file_text(pidfile) != ""))
     cmd = f"trap '' TERM; echo $$ > {pidfile}; while :; do sleep 1; done"
     cfg = hooks_cfg(post_claim=[{"cmd": cmd, "timeout": 1}])
     enqueue_claim(cfg)
-    started = time.monotonic()
     try:
-        outbox.deliver(cfg)
+        outbox.deliver(cfg)  # the hook never ends by itself: only the SIGKILL after the grace can
     finally:
         kill_recorded(pidfile)
-    assert time.monotonic() - started < 7
-    assert not alive(int(pidfile.read_text()))
+    assert dies(int(pidfile.read_text()))
     assert records()[0]["timed_out"] is True
 
 
 def test_the_budget_bounds_the_phase_and_a_late_start_is_refused() -> None:
     cfg = hooks_cfg(post_claim=[{"cmd": "sleep 60", "timeout": 600}])
     enqueue_claim(cfg, n=2)
-    started = time.monotonic()
+    # The hook sleeps 60 s and its own timeout is 600 s: only the 2 s budget can end it, and a
+    # failed (not delivered) first attempt with the second refused says the budget did.
     report = outbox.deliver(cfg, budget_s=2.0)
-    assert time.monotonic() - started < 5
     assert report.attempted == 1 and report.failed == 1
     again = outbox.deliver(cfg, budget_s=0.5)  # under a second left: nothing starts
     assert again.attempted == 0 and again.stopped in ("budget", "limit", None)
@@ -269,13 +273,14 @@ def test_a_child_that_outlives_the_hook_does_not_fail_it(tmp_path: Path) -> None
     cmd = f"(sleep 30 >/dev/null 2>&1 & echo $! > {pidfile})"
     cfg = hooks_cfg(post_claim=[{"cmd": cmd}])
     enqueue_claim(cfg)
-    started = time.monotonic()
     try:
         report = outbox.deliver(cfg)
         survived = alive(int(pidfile.read_text()))
     finally:
         kill_recorded(pidfile)
-    assert report.delivered == 1 and time.monotonic() - started < 6
+    # No elapsed-time window: had delivery waited for the child, the child (sleep 30) would have
+    # ended first and ``survived`` would be false.
+    assert report.delivered == 1
     assert survived  # a backgrounded hook that redirected its output keeps running
 
 
@@ -285,7 +290,7 @@ def test_a_child_holding_the_pipes_is_killed_with_the_group(tmp_path: Path) -> N
     enqueue_claim(cfg)
     try:
         report = outbox.deliver(cfg)
-        dead = not alive(int(pidfile.read_text()))
+        dead = dies(int(pidfile.read_text()))
     finally:
         kill_recorded(pidfile)
     assert report.delivered == 1 and dead
@@ -297,9 +302,7 @@ def test_an_async_entry_counts_as_delivered_once_started_and_is_not_retried(tmp_
     enqueue_claim(cfg)
     report = outbox.deliver(cfg)
     assert report.delivered == 1 and rows()[0]["delivered_at"]
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline and not (gate.exists() and gate.stat().st_size):
-        time.sleep(0.05)
+    wait_until("the async hook to write its payload", lambda: file_text(gate) != "")
     assert json.loads(gate.read_text())["hook"] == "post-claim"
     assert outbox.deliver(cfg).attempted == 0 and records() == []
 
@@ -398,26 +401,46 @@ def test_a_failing_entry_with_many_due_rows_does_not_starve_another_entry(tmp_pa
     assert [p["event_id"] for p in payloads(out)] == [healthy]
 
 
-def test_the_busy_timeout_of_each_transaction_is_bounded_by_the_budget(tmp_path: Path) -> None:
+def test_the_busy_timeout_of_each_transaction_is_bounded_by_the_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import sqlite3
     import threading
+    from types import SimpleNamespace
 
     from ticket_queue import statedir
 
     started = tmp_path / "started"
-    cfg = hooks_cfg(post_claim=[{"cmd": f"echo x > {started}; sleep 1.5"}])
+    held = tmp_path / "held"  # the test holds the store's write lock before the hook may finish
+    cmd = f"echo x > {started}; n=0; while [ ! -f {held} ] && [ $n -lt 6000 ]; do n=$((n+1)); sleep 0.01; done"
+    cfg = hooks_cfg(post_claim=[{"cmd": cmd}])
     enqueue_claim(cfg)
+    # A virtual budget clock (origin 0, not the wall clock): no time has passed until the hook has
+    # started, and 1.5 s have passed after. The transaction that records the attempt must then
+    # wait at most the 1.5 s left of the 3 s budget, whatever the real elapsed time was.
+    monkeypatch.setattr(
+        outbox,
+        "time",
+        SimpleNamespace(monotonic=lambda: 1.5 if file_text(started) != "" else 0.0),
+    )
+    busy_ms: list[int] = []
+    real_set = Store.set_busy_timeout
+
+    def spy(self: Store, ms: int) -> None:
+        busy_ms.append(ms)
+        real_set(self, ms)
+
+    monkeypatch.setattr(Store, "set_busy_timeout", spy)
     release = threading.Event()
     holding = threading.Event()
 
     def hold_the_lock() -> None:
-        end = time.monotonic() + 60
-        while not (started.exists() and started.stat().st_size) and time.monotonic() < end:
-            time.sleep(0.01)
+        wait_until("the hook to start", lambda: file_text(started) != "")
         db = sqlite3.connect(statedir.state_directory() / "state.db", isolation_level=None)
         try:
             db.execute("BEGIN IMMEDIATE")
             holding.set()
+            held.write_text("held")
             release.wait(60)
             db.execute("ROLLBACK")
         finally:
@@ -425,15 +448,14 @@ def test_the_busy_timeout_of_each_transaction_is_bounded_by_the_budget(tmp_path:
 
     thread = threading.Thread(target=hold_the_lock)
     thread.start()
-    begin = time.monotonic()
     try:
         report = outbox.deliver(cfg, budget_s=3.0)
-        elapsed = time.monotonic() - begin
     finally:
         release.set()
         thread.join(timeout=60)
     assert holding.is_set() and report.attempted == 1
-    assert elapsed < 3.0 + 0.7  # the second transaction waited at most what was left
+    assert report.stopped == "store"  # the recording transaction gave up on the held lock
+    assert busy_ms[0] == 3000 and busy_ms[-1] == 1500  # what was left, not the 5 s default
 
 
 def test_an_interrupt_while_recording_releases_the_lease(monkeypatch: pytest.MonkeyPatch) -> None:
