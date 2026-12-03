@@ -800,7 +800,7 @@
     "key_input": {
       "type": "string",
       "pattern": "^[A-Za-z][A-Za-z0-9_]*-[0-9]+$",
-      "maxLength": 64,
+      "maxLength": 128,
       "description": "A ticket key as typed in config: any letter case, stored upper-case."
     },
     "duration": {
