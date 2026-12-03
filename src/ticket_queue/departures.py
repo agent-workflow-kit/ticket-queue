@@ -154,7 +154,10 @@ def reread_keys(
     by_key = {t.key: t for t in fetched.tickets}
     chosen = {key for key in mine if key in claimed}
     for key in sorted(mine & pinned - claimed):
-        old = model.load_ticket(conn, site, key)
+        try:
+            old = model.load_ticket(conn, site, key)
+        except model.UnreadableRow:
+            continue  # hidden status unknown: fail closed, not re-read (D-34)
         row = _overlay(old, by_key[key]) if key in by_key else old
         if row is None or not is_hidden(row, hidden):  # a hidden pinned ticket is not re-read
             chosen.add(key)
@@ -166,7 +169,7 @@ def reread_keys(
     settings = ScoreSettings.from_board(boards[board])
     candidates: list[Candidate] = []
     for key in sorted(mine):
-        old = model.load_ticket(conn, site, key)
+        old = model.load_readable(conn, site, key)  # an unreadable row is no candidate (D-34)
         row = _overlay(old, by_key[key]) if key in by_key else old
         if row is None or row.tombstone:
             continue
@@ -395,7 +398,7 @@ def apply(tx: Tx, result: DepartureResult, *, hidden: HiddenRules) -> Applied:
     ended: list[dict[str, Any]] = []
     written: set[tuple[str, str]] = set()  # canonical keys the re-read tickets landed on
     for item in sorted(result.tickets, key=lambda t: (t.site, t.key)):
-        if model.load_ticket(tx.conn, item.site, item.key) is None:
+        if not model.has_row(tx.conn, item.site, item.key):
             unchecked += 1
             continue
         was_hidden = bool(hidden_among(tx.conn, hidden, [(item.site, item.key)]))
@@ -421,7 +424,7 @@ def apply(tx: Tx, result: DepartureResult, *, hidden: HiddenRules) -> Applied:
         if is_hidden:
             ticketstore.mark_gone(tx, *ident, read_at=departed.read_at)
             continue
-        if model.load_ticket(tx.conn, departed.site, departed.key) is None:
+        if not model.has_row(tx.conn, departed.site, departed.key):
             unchecked += 1
             continue
         if ticketstore.mark_gone(tx, departed.site, departed.key, read_at=departed.read_at).applied:

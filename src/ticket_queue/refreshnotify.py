@@ -27,7 +27,7 @@ from typing import Any
 from . import failures, grammars, outbox, readview, ticketout
 from .config import Config
 from .fetch import parse_ts
-from .model import load_ticket
+from .model import load_readable
 from .rules import is_hidden
 from .store import Store, format_ts
 
@@ -131,7 +131,7 @@ def _changed_claims(
         end = parse_ts(e_at)
         if end is None or end <= now:
             continue  # a lapsed claim's ticket is not news
-        ticket = load_ticket(store_conn, site, key)
+        ticket = load_readable(store_conn, site, key)  # an unreadable row is not news (D-34)
         if ticket is None or is_hidden(ticket, hidden):
             continue
         try:

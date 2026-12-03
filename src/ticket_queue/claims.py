@@ -26,7 +26,7 @@ from . import accounts, grammars, logs, manual, outbox, ticketstore
 from .cli import Context
 from .exitcodes import TqError
 from .hiddenrules import HiddenRules
-from .model import StoredTicket, load_ticket
+from .model import StoredTicket, UnreadableRow, load_ticket
 from .rules import HARD, RULES, Eligibility, RuleInputs, StoreFacts, evaluate, is_live
 from .store import Tx, format_ts
 
@@ -147,7 +147,10 @@ def owner_board(conn: sqlite3.Connection, ctx: Context, site: str, key: str) -> 
 
 def is_hidden(conn: sqlite3.Connection, ctx: Context, site: str, key: str) -> bool:
     """Whether the stored row is a tombstone or the current config hides it (never described)."""
-    ticket = load_ticket(conn, site, key)
+    try:
+        ticket = load_ticket(conn, site, key)
+    except UnreadableRow:
+        return True  # hidden status unknown: fail closed (D-34)
     if ticket is None:
         return False
     hidden = HiddenRules(projects=ctx.cfg.hidden.projects, labels=ctx.cfg.hidden.labels)

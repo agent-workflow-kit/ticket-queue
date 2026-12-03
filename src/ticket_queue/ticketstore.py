@@ -638,17 +638,25 @@ def _move(tx: Tx, site: str, key: str, requested: str | None, res: WriteResult) 
         ).fetchone()
         if has_new is None:
             text = c.execute(
-                "SELECT ticket_json FROM tickets WHERE site = ? AND key = ?", (site, requested)
+                "SELECT CAST(ticket_json AS BLOB) FROM tickets WHERE site = ? AND key = ?",
+                (site, requested),
             ).fetchone()[0]
-            doc = json.loads(text)
-            doc["key"] = (
-                key  # the stored JSON names the canonical key, also if a stale read follows
-            )
-            c.execute(
-                "UPDATE tickets SET key = ?, ticket_json = ? WHERE site = ? AND key = ?",
-                (key, _dumps(doc), site, requested),
-            )
-            res.rekeyed_from = requested
+            try:
+                doc = model.decode_fields(text, site, requested)
+            except model.UnreadableRow:
+                # nothing to carry over from a row that cannot be read: the move keeps its other
+                # rows and the new key is written whole by the read that follows (D-34)
+                c.execute("DELETE FROM tickets WHERE site = ? AND key = ?", (site, requested))
+                doc = None
+            if doc is not None:
+                doc["key"] = (
+                    key  # the stored JSON names the canonical key, also if a stale read follows
+                )
+                c.execute(
+                    "UPDATE tickets SET key = ?, ticket_json = ? WHERE site = ? AND key = ?",
+                    (key, _dumps(doc), site, requested),
+                )
+                res.rekeyed_from = requested
         else:
             c.execute(
                 "UPDATE tickets SET first_seen = min(first_seen, ?), last_seen = max(last_seen, ?)"
@@ -746,8 +754,11 @@ def write_ticket(
     ).fetchone()
     old = None
     if stored is not None:
-        old = model.load_ticket(tx.conn, site, key)
-        assert old is not None
+        try:
+            old = model.load_ticket(tx.conn, site, key)
+        except model.UnreadableRow:
+            old = None  # a row nothing can read is rewritten whole by this read (D-34)
+    if old is not None:
         if ts < min(old.read_at, now):
             tx.conn.execute(
                 "UPDATE tickets SET last_seen = max(last_seen, ?) WHERE site = ? AND key = ?",
@@ -869,7 +880,10 @@ def mark_gone(tx: Tx, site: str, key: str, *, read_at: datetime) -> WriteResult:
     """
     ts = _read_ts(tx, read_at)
     res = WriteResult(site, key)
-    old = model.load_ticket(tx.conn, site, key)
+    try:
+        old = model.load_ticket(tx.conn, site, key)
+    except model.UnreadableRow:
+        return res  # nothing to mark on a row that cannot be read; a read of the ticket heals it
     if old is None or old.tombstone or ts < min(old.read_at, _now_ts(tx)):
         return res
     gone_at = old.gone_at or ts
@@ -896,15 +910,15 @@ def sweep_hidden(tx: Tx, hidden: HiddenRules) -> list[tuple[str, str]]:
     now = _now_ts(tx)
     done: list[tuple[str, str]] = []
     rows = tx.conn.execute(
-        "SELECT site, key, ticket_json, read_at FROM tickets WHERE hidden_at IS NULL "
-        "ORDER BY site, key"
+        "SELECT site, key, CAST(ticket_json AS BLOB), read_at FROM tickets "
+        "WHERE hidden_at IS NULL ORDER BY site, key"
     ).fetchall()
     for site, key, text, read_at in rows:
         try:
-            fields = json.loads(text)
+            fields = model.decode_fields(text, site, key)
             unknown = "labels" not in fields
             labels = list(fields.get("labels", []))
-        except (ValueError, TypeError, AttributeError):  # a damaged row fails closed
+        except (ValueError, TypeError):  # a damaged row fails closed (D-34)
             _tombstone(tx, site, key, None, read_at, now, True, keep_state=True)
             done.append((site, key))
             continue

@@ -112,6 +112,7 @@ def rerank(ctx: Context) -> Outcome:
             enabled = [n for n, b in cfg.boards.items() if b.enabled]
             view = readview.load(conn, ctx, now, enabled)
             shown = ticketout.board_states(conn, ctx, view, names)
+            unreadable = readview.unreadable_note(view)
     finally:
         if scratch is not None:
             scratch.cleanup()
@@ -145,5 +146,5 @@ def rerank(ctx: Context) -> Outcome:
     if ctx.dry_run:
         data["inputs"] = [r.input for r in ran if r.input is not None]
     text = "".join(f"{render.sanitize_line(_line(r, ctx.dry_run))}\n" for r in results)
-    notes = [n for r in ran for n in r.notes]
+    notes = [*(n for r in ran for n in r.notes), *unreadable]
     return Outcome(exit_code=12 if failed else EXIT_OK, data=data, text=text, notes=notes)

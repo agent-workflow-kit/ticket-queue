@@ -30,7 +30,7 @@ from typing import Any
 from .. import claims, cli, gateway, manual, render
 from ..cli import Context, Outcome
 from ..exitcodes import TqError
-from ..model import load_ticket
+from ..model import load_readable, load_ticket
 from ..store import Store
 from ..store import exists as store_exists
 
@@ -173,7 +173,7 @@ def _require_listed(ctx: Context, t: Target) -> None:
     if store is None:
         raise NotListed(t.ref)
     with store, store.read() as conn:
-        ticket = load_ticket(conn, t.site, t.key)
+        ticket = load_readable(conn, t.site, t.key)
         if ticket is None or claims.is_hidden(conn, ctx, t.site, t.key):
             raise NotListed(t.ref)
 
@@ -310,7 +310,7 @@ def claim_info(ctx: Context, t: Target) -> ClaimInfo | None:
     if store is None:
         raise NotListed(t.ref)
     with store, store.read() as conn:
-        if load_ticket(conn, t.site, t.key) is None or claims.is_hidden(conn, ctx, t.site, t.key):
+        if load_readable(conn, t.site, t.key) is None or claims.is_hidden(conn, ctx, t.site, t.key):
             raise NotListed(t.ref)
         record = _live_claim(conn, ctx, t, datetime.now(UTC))
     return None if record is None else ClaimInfo(record.holder, tuple(record.labels))

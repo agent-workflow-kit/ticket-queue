@@ -110,6 +110,10 @@ class View:
     # The ``hidden`` verdict (True: hidden) of every ticket this load evaluated, the dropped ones
     # included: the one ``rules`` answer, so a board's pool count need not decide it again.
     hidden_of: dict[Ident, bool] = field(default_factory=dict)
+    # The loaded set's stored rows that cannot be read (D-34): never listed, ranked or counted as
+    # tickets (a claim or pin on one is treated like a hidden ticket's); the commands say so once,
+    # generically (``unreadable_note``).
+    unreadable: set[Ident] = field(default_factory=set)
 
     @cached_property
     def head(self) -> list[Ranked]:
@@ -294,7 +298,8 @@ def load(
     joined: dict[Ident, Joined] = {}
     dropped: set[Ident] = set()
     hidden_of: dict[Ident, bool] = {}
-    for t in model.load_all(conn):
+    junk: list[Ident] = []
+    for t in model.load_all(conn, junk):
         ident = (t.site, t.key)
         if ident not in wanted:
             continue
@@ -334,7 +339,23 @@ def load(
     applied: dict[str, BoardRerank] = {}
     if rerank:
         candidates, applied = _apply_results(conn, ctx, now, chosen, candidates)
-    return View(now, candidates, joined, dropped & extra_keys, applied, hidden_of)
+    unreadable = {ident for ident in junk if ident in wanted}
+    return View(now, candidates, joined, dropped & extra_keys, applied, hidden_of, unreadable)
+
+
+def unreadable_note(view: View) -> list[str]:
+    """The one stderr note of a command whose view skipped unreadable rows (empty otherwise).
+
+    Generic on purpose (D-34): no key, title, project or hidden-ness, only how many rows.
+    """
+    n = len(view.unreadable)
+    if n == 0:
+        return []
+    return [
+        f"note: {n} stored ticket row{'s' if n != 1 else ''} cannot be read and "
+        f"{'are' if n != 1 else 'is'} ignored; a refresh rewrites a row when its ticket is read "
+        "again"
+    ]
 
 
 def _apply_results(

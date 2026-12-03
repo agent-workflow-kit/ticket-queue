@@ -20,7 +20,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from . import fetch, render, ticketout
+from . import fetch, readview, render, ticketout
 from .cli import Context, Outcome
 from .cmd_show import locate
 from .scoring import Term, round_half_up
@@ -71,10 +71,15 @@ def _last_failure(conn: Any, site: str, key: str) -> str | None:
 
 
 def why_data(
-    conn: Any, ctx: Context, now: datetime, arg: str
+    conn: Any, ctx: Context, now: datetime, arg: str, notes: list[str] | None = None
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """``(why output, ticket object)`` of ``arg`` in one read transaction (``why`` and the TUI)."""
+    """``(why output, ticket object)`` of ``arg`` in one read transaction (``why`` and the TUI).
+
+    ``notes``, when given, receives the command's stderr notes (``readview.unreadable_note``).
+    """
     view, ranked, names = locate(conn, ctx, now, arg)
+    if notes is not None:
+        notes.extend(readview.unreadable_note(view))
     o = ticketout.ticket_object(conn, ctx, view, ranked, reasons=True)
     c = ranked.candidate
     joined = view.of(ranked)
@@ -110,9 +115,10 @@ def why_data(
 
 def why(ctx: Context) -> Outcome:
     now = datetime.now(UTC)
+    notes: list[str] = []
     with Store.open(now=now) as store, store.read() as conn:
-        data, _ = why_data(conn, ctx, now, ctx.args.key)
-    return Outcome(data=data, text=why_text(data))
+        data, _ = why_data(conn, ctx, now, ctx.args.key, notes)
+    return Outcome(data=data, text=why_text(data), notes=notes)
 
 
 def _num(value: float | None) -> str:

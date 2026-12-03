@@ -157,9 +157,15 @@ def _remove_unseen(tx: Tx, board: str, seen: set[tuple[str, str]], hidden: Hidde
     shown = 0
     for site, keys in gone.items():
         for key in keys:
-            ticket = model.load_ticket(tx.conn, site, key)
+            try:
+                ticket = model.load_ticket(tx.conn, site, key)
+            except model.UnreadableRow:
+                ticket = None
+                unreadable = True  # hidden status unknown: not counted (D-34)
+            else:
+                unreadable = False
             removed = ticketstore.delete_members(tx, board, site=site, keys=[key])
-            if ticket is None or not is_hidden(ticket, hidden):
+            if not unreadable and (ticket is None or not is_hidden(ticket, hidden)):
                 shown += removed
     return shown
 
@@ -402,7 +408,10 @@ def _planned_event(
         )
     }
     for name in names:
-        ticket = model.load_ticket(tx.conn, site, name)
+        try:
+            ticket = model.load_ticket(tx.conn, site, name)
+        except model.UnreadableRow:
+            return None  # hidden status unknown: no event (D-34)
         if ticket is not None and is_hidden(ticket, hidden):
             return None
     return outbox.new_event_id()

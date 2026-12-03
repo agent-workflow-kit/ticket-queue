@@ -61,7 +61,11 @@ def _stale(refreshed_at: str | None, stale_after: str, now: datetime) -> bool:
 
 
 class Unreadable:
-    """A member whose stored row cannot be read (a corrupt ``ticket_json``): never hidden."""
+    """A member whose stored row cannot be read (``model.UnreadableRow``, D-34): only counted.
+
+    Its hidden status is unknown, so it is counted in ``pool`` whatever it would be (the count
+    cannot tell a hidden ticket from a visible one) and describes nothing.
+    """
 
 
 UNREADABLE = Unreadable()

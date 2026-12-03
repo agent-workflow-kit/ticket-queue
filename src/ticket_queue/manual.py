@@ -25,7 +25,7 @@ from .cli import Context, Outcome
 from .exitcodes import TqError
 from .hiddenrows import hidden_among
 from .hiddenrules import HiddenRules
-from .model import StoredTicket, load_ticket
+from .model import StoredTicket, load_readable, load_ticket
 from .rules import Eligibility, RuleInputs, StoreFacts, evaluate, is_live
 from .store import DEFAULT_BUSY_TIMEOUT_MS, Store, Tx, format_ts
 
@@ -275,7 +275,7 @@ def _pin_object(
     created, expires = conn.execute(
         "SELECT created_at, expires_at FROM pins WHERE site = ? AND key = ?", (site, key)
     ).fetchone()
-    ticket = load_ticket(conn, site, key)
+    ticket = load_readable(conn, site, key)
     blocked, reason = False, None
     if ticket is not None:
         eligibility = _eligibility(conn, ctx, ticket, now, pinned=True)
