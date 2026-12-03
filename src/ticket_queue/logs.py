@@ -623,17 +623,20 @@ def _end_of_last_line(fd: int) -> int:
     return 0
 
 
-def _reverse_lines(fd: int) -> Iterator[bytes]:
+def _reverse_lines(fd: int, should_stop: Callable[[], bool] | None = None) -> Iterator[bytes]:
     """The lines ``_iter_lines`` returns, newest (last) first.
 
     Reads backward in ``_CHUNK`` windows, carrying the end of a line that began before the window,
     and drops lines over ``MAX_RECORD_BYTES`` without buffering them (as ``_last_seq_in`` does).
+    ``should_stop`` is asked before each window is read; when it answers true the lines end.
     """
     pos = _end_of_last_line(fd)
     first = True
     carry = b""  # the end of a line that began before the window, up to its newline
     overlong = False  # the line that began before the window is too long to be a record
     while pos > 0:
+        if should_stop is not None and should_stop():
+            return
         start = max(0, pos - _CHUNK)
         data = os.pread(fd, pos - start, start)
         pos = start
@@ -887,8 +890,12 @@ class LogFile:
         return fds
 
     def records_newest_first(
-        self, *, containing: bytes | None = None, skipped: list[str] | None = None
-    ) -> Iterator[dict[str, Any]]:
+        self,
+        *,
+        containing: bytes | None = None,
+        skipped: list[str] | None = None,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> _ReverseReader:
         """Valid records, the newest file first and each file from its end, so a caller that wants
         the last few of a kind stops reading early. Close the iterator to release the files.
 
@@ -899,9 +906,13 @@ class LogFile:
         ``records`` keeps a record only when its ``seq`` is above every earlier one. Read backward
         that holds exactly when each record has a ``seq`` below the one read before it; the first
         one that has not raises ``OutOfOrder``, and the caller falls back to ``records``.
+
+        ``should_stop`` is asked before every window of the file is read (so a key with no
+        match cannot keep a quitting caller waiting for the whole log); when it answers true the
+        iteration simply ends, and the caller asks it again to tell that from the end of the log.
         """
         fds = self._open_files(skipped, newest_first=True)
-        return _ReverseReader(fds or [], containing)
+        return _ReverseReader(fds or [], containing, should_stop)
 
 
 class OutOfOrder(Exception):
@@ -911,9 +922,11 @@ class OutOfOrder(Exception):
 class _ReverseReader:
     """The records of already opened files, newest first; owns the descriptors."""
 
-    def __init__(self, fds: list[int], containing: bytes | None) -> None:
+    def __init__(
+        self, fds: list[int], containing: bytes | None, should_stop: Callable[[], bool] | None
+    ) -> None:
         self._fds = fds
-        self._gen: Generator[dict[str, Any]] = self._read(containing)
+        self._gen: Generator[dict[str, Any]] = self._read(containing, should_stop)
 
     def __iter__(self) -> _ReverseReader:
         return self
@@ -934,10 +947,14 @@ class _ReverseReader:
     def __del__(self) -> None:
         self.close()
 
-    def _read(self, containing: bytes | None) -> Generator[dict[str, Any]]:
+    def _read(
+        self, containing: bytes | None, should_stop: Callable[[], bool] | None
+    ) -> Generator[dict[str, Any]]:
         previous: int | None = None
         for fd in list(self._fds):
-            for line in _reverse_lines(fd):
+            if should_stop is not None and should_stop():
+                return
+            for line in _reverse_lines(fd, should_stop):
                 if containing is not None and containing not in line:
                     continue
                 rec = _parse_line(line)

@@ -178,3 +178,56 @@ def test_history_falls_back_to_the_whole_scan_when_seq_order_is_broken(
     lines[-3] = json.dumps(record, separators=(",", ":"))
     path.write_text("\n".join(lines) + "\n")
     assert detail.history(cfg, "main", "AB-0") == forward_lines(cfg, "AB-0")
+
+
+def test_history_without_a_match_stops_within_a_few_chunk_reads_when_asked_to(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = history_cfg(tmp_path, monkeypatch)
+    fill(cfg, 300)
+    monkeypatch.setattr(logs, "_CHUNK", 256)
+    reads = [0]
+    inner = os.pread
+
+    def counting(fd: int, length: int, offset: int) -> bytes:
+        reads[0] += 1
+        return inner(fd, length, offset)
+
+    monkeypatch.setattr(logs.os, "pread", counting)
+    assert detail.history(cfg, "main", "ZZ-99", should_stop=lambda: True) == []
+    assert reads[0] <= 3
+    reads[0] = 0
+    assert detail.history(cfg, "main", "ZZ-99") == ["(nothing recorded)"]
+    assert reads[0] > 20  # the same scan without the request does read the whole log
+
+
+def test_history_excludes_a_record_that_only_mentions_the_key_in_another_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = history_cfg(tmp_path, monkeypatch)
+    log = LogFile.from_config(cfg)
+    log.append(pin("AB-1", 1), now=T0)
+    other = pin("AB-2", 2)
+    other["requested_keys"] = ["AB-1"]  # compact JSON holds "AB-1", but the record is AB-2's
+    log.append(other, now=T0)
+    assert detail.history(cfg, "main", "AB-1") == forward_lines(cfg, "AB-1")
+    assert len(detail.history(cfg, "main", "AB-1")) == 1
+
+
+def test_two_records_with_the_same_seq_read_as_the_whole_log_scan_reads_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = history_cfg(tmp_path, monkeypatch)
+    log = LogFile.from_config(cfg)
+    for i in range(3):
+        log.append(pin("AB-1", i), now=T0)
+    path = log.directory / "log.jsonl"
+    lines = path.read_text().splitlines()
+    last = json.loads(lines[-1])
+    last["seq"] = json.loads(lines[-2])["seq"]  # the same seq twice: forward drops the second
+    lines[-1] = json.dumps(last, separators=(",", ":"))
+    path.write_text("\n".join(lines) + "\n")
+    with pytest.raises(OutOfOrder):
+        newest_first(log, containing=b'"AB-1"')
+    assert len(forward_lines(cfg, "AB-1")) == 2
+    assert detail.history(cfg, "main", "AB-1") == forward_lines(cfg, "AB-1")

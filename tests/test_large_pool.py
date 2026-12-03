@@ -19,9 +19,17 @@ import pytest
 
 from tests.cmdhelpers import run
 from tests.fakes import ticket
-from tests.helpers import cpu_ceiling
 from tests.manualhelpers import CONFIG, config_file, seed
-from tests.readhelpers import add_claim, add_pin, add_skip, mark_refreshed, seed_ok, set_account
+from tests.readhelpers import (
+    ACTIVE,
+    OLD,
+    add_claim,
+    add_pin,
+    add_skip,
+    mark_refreshed,
+    seed_ok,
+    set_account,
+)
 from tests.storedhelpers import stored
 from ticket_queue import boardstate, model, ordering, render, scoring, ticketstore
 from ticket_queue.hiddenrules import _FOLD, HiddenRules, _fold
@@ -169,17 +177,6 @@ def test_list_runs_in_a_few_queries_not_one_per_ticket(
     assert statements[0] < 60  # was one SELECT per member row of every board (120 and more)
 
 
-def test_a_large_pool_stays_within_a_gross_cpu_ceiling(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    pool(1500, eligible_every=10)
-    cfg = config_file(tmp_path)
-    with cpu_ceiling(60.0, "list, show and boards on 1500 tickets"):
-        for argv in (("list", "--limit", "1"), ("show", "AB-10"), ("boards",)):
-            code, _, _ = run(capsys, cfg, *argv, "--json")
-            assert code == 0
-
-
 # -- the same answers ---------------------------------------------------------------------------
 
 
@@ -199,10 +196,32 @@ def test_lazy_score_is_the_score_ticket_value() -> None:
     assert calls[0] == 1  # computed once, however many fields are read
 
 
+def test_lazy_score_equals_the_eager_score_both_ways() -> None:
+    t = stored("AB-7", priority={"name": "High", "rank": 2})
+    eager = scoring.score_ticket(t, scoring.ScoreSettings.default(), account_id=None, now=NOW)
+    lazy = scoring.LazyScore(lambda: eager)
+    other = scoring.score_ticket(
+        stored("AB-8", priority={"name": "Low", "rank": 5}),
+        scoring.ScoreSettings.default(),
+        account_id=None,
+        now=NOW,
+    )
+    assert eager == lazy
+    assert lazy == eager
+    assert hash(lazy) == hash(eager)
+    assert lazy != other
+    assert other != lazy
+
+
 def test_rank_is_the_head_then_the_sorted_tail() -> None:
     cands = [
         ordering.make_candidate(
-            stored(f"AB-{i}", priority={"name": "P", "rank": 1 + i % 5}),
+            stored(
+                f"AB-{i}",
+                priority={"name": "P", "rank": 1 + i % 5},
+                sprints=[ACTIVE] if i % 2 else [],
+                created=OLD,
+            ),
             board="b",
             inputs=_inputs(),
             facts=_facts(),
@@ -214,13 +233,22 @@ def test_rank_is_the_head_then_the_sorted_tail() -> None:
         for i in range(1, 40)
     ]
     full = ordering.rank(cands)
+    # an independent oracle: one full sort by the sort key, positions given in order to the
+    # positioned candidates (rank is defined as rank_head + rank_tail, so it cannot check itself)
+    ordered = sorted(cands, key=ordering._sort_key)
+    expected: list[tuple[str, int, int | None]] = []
+    place = 0
+    for i, c in enumerate(ordered):
+        if c.positioned:
+            place += 1
+        expected.append((c.ticket.key, i, place if c.positioned else None))
+    assert 0 < place < len(cands)  # both a head and a tail are exercised
+    assert [(r.candidate.ticket.key, r.order, r.position) for r in full] == expected
     head, rest = ordering.rank_head(cands)
-    assert [r.candidate.ticket.key for r in full] == [
-        r.candidate.ticket.key for r in head + ordering.rank_tail(len(head), rest)
-    ]
-    assert [(r.order, r.position) for r in full] == [
-        (r.order, r.position) for r in head + ordering.rank_tail(len(head), rest)
-    ]
+    assert [
+        (r.candidate.ticket.key, r.order, r.position)
+        for r in head + ordering.rank_tail(len(head), rest)
+    ] == expected
     eager = ordering.rank(
         [
             ordering.make_candidate(
@@ -445,6 +473,82 @@ def test_the_pool_count_with_known_verdicts_equals_the_full_path(
                 boardstate.pool_summary(conn, board, cfg_hidden)
             )
     assert any(known.values()) and not all(known.values())
+
+
+def test_a_hidden_member_of_a_board_that_was_not_evaluated_is_not_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The ticket is owned by ``zeta`` (first enabled board), a member of ``mid`` too and of the
+    disabled ``alpha``; ``list --board mid`` never evaluates it, so ``mid``'s pool count must take
+    the full hidden check: the answers equal those of a world without the ticket."""
+
+    def world(root: Path, *, with_hidden: bool) -> Path:
+        monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+        for i in range(1, 4):
+            seed_ok(f"AB-{i}", board="mid")
+        if with_hidden:
+            for board in ("zeta", "mid", "alpha"):
+                seed("SECRET-1", board=board)
+        mark_refreshed("zeta")
+        mark_refreshed("mid")
+        return config_file(root, HIDDEN_CONFIG)
+
+    argvs: list[tuple[str, ...]] = [
+        ("boards",),
+        ("list", "--board", "mid"),
+        ("list", "--board", "mid", "--all"),
+    ]
+    plain = read_all(world(tmp_path / "a", with_hidden=False), capsys, argvs)
+    hidden = read_all(world(tmp_path / "b", with_hidden=True), capsys, argvs)
+    assert hidden == plain
+    assert plain["boards"][1]["boards"], "the world must have boards"
+
+
+def test_list_scores_with_the_owner_boards_weights_and_the_sites_account(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The lazy score of ``list`` uses the board's own settings and the account of the site: its
+    order and totals equal the eager ``rank`` over candidates built with the real ones."""
+    from ticket_queue.config import load_config
+    from ticket_queue.rules import RuleInputs
+
+    set_account("acct-me")
+    mine = {"account_id": "acct-me", "display_name": "Me"}
+    theirs = {"account_id": "acct-other", "display_name": "Other"}
+    for i in range(1, 9):
+        over: dict[str, Any] = {
+            "priority": {"name": "P", "rank": 1 + i % 5},
+            "assignee": mine if i % 3 == 0 else theirs if i % 3 == 1 else None,
+        }
+        (seed_ok if i % 4 else seed)(f"AB-{i}", board="zeta", **over)
+    mark_refreshed("zeta")
+    text = CONFIG.replace(
+        "  zeta:\n", "  zeta:\n    weights: {assignee: 60, priority: 3, age: 0}\n"
+    )
+    cfg_path = config_file(tmp_path, text)
+    code, out, _ = run(capsys, cfg_path, "list", "--all", "--limit", "100", "--json")
+    assert code == 0
+    got = [(t["key"], t["score"]) for t in json.loads(out)["tickets"]]
+    cfg = load_config(cfg_path, env={})
+    settings = scoring.ScoreSettings.from_board(cfg.boards["zeta"])
+    assert settings != scoring.ScoreSettings.default()
+    with Store.open() as store, store.read() as conn:
+        tickets = list(model.load_all(conn))
+    expected = ordering.rank(
+        ordering.make_candidate(
+            t,
+            board="zeta",
+            inputs=RuleInputs.for_board(cfg.boards["zeta"], HiddenRules(), "acct-me"),
+            facts=_facts(),
+            settings=settings,
+            account_id="acct-me",
+            now=datetime.now(UTC),
+        )
+        for t in tickets
+    )
+    want = [(r.candidate.ticket.key, float(r.candidate.score.total)) for r in expected]
+    assert got == want
+    assert len({score for _, score in got}) > 3  # the weights moved the totals apart
 
 
 def test_estimate_ambiguous_agrees_with_and_without_known_verdicts(

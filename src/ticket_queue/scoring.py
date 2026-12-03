@@ -209,6 +209,17 @@ class LazyScore(Score):
     def total(self) -> Decimal:  # pyright: ignore[reportIncompatibleVariableOverride]
         return self._get().total
 
+    def __eq__(self, other: object) -> bool:
+        """Equal to any ``Score`` of the same value, eager or lazy (as the dataclass eq would be
+        for two eager ones); the reflected comparison of an eager ``Score`` reaches this too, a
+        subclass being tried first."""
+        if not isinstance(other, Score):
+            return NotImplemented
+        return (self.terms, self.exact, self.total) == (other.terms, other.exact, other.total)
+
+    def __hash__(self) -> int:
+        return hash((self.terms, self.exact, self.total))
+
 
 # -- reading the stored fields ----------------------------------------------------------------
 

@@ -155,17 +155,26 @@ def _history_newest_first(
     (a line is parsed only when it holds the key's JSON text); ``None`` when ``should_stop`` ended
     the scan. ``logs.OutOfOrder`` when the log's ``seq`` order is not the file order."""
     found: list[dict[str, Any]] = []
-    records = log.records_newest_first(containing=json.dumps(key).encode("ascii"))
+    stopped = False
+
+    def stop() -> bool:
+        nonlocal stopped
+        stopped = stopped or (should_stop is not None and should_stop())
+        return stopped
+
+    records = log.records_newest_first(containing=json.dumps(key).encode("ascii"), should_stop=stop)
     try:
         for rec in records:
-            if should_stop is not None and should_stop():
+            if stop():
                 return None
             if _is_history_of(rec, site, key):
                 found.append(rec)
                 if len(found) == HISTORY_MAX:
                     break
+        if stopped:  # the reader ended the iteration because the caller is quitting
+            return None
     finally:
-        records.close()  # type: ignore[attr-defined]
+        records.close()
     found.reverse()
     return found
 
@@ -178,7 +187,7 @@ def history(
     The log is read from its end and the read stops at ``HISTORY_MAX`` matches (#89: the cost
     follows the ticket's own history, not the log's size, and the lines of other tickets are never
     parsed). A log whose ``seq`` order is not its file order is read whole instead, as it always
-    was. ``should_stop`` is checked per record: when it answers true the scan ends at once and the
+    was. ``should_stop`` is checked per record and per window read: when it answers true the scan ends at once and the
     result is empty (the caller is quitting; nothing is cached from it).
     """
     log = LogFile.from_config(cfg)

@@ -73,7 +73,11 @@ class Candidate:
 @dataclass(frozen=True)
 class Ranked:
     candidate: Candidate
-    order: int  # 0-based index in the full order, the ineligible tail included
+    # 0-based index in the full order, the ineligible tail included, for the entries ``rank``,
+    # ``rank_head`` and ``rank_tail`` make. The entries a view builds for one unpositioned ticket
+    # (a find or lookup by ident) carry a placeholder, the size of the head. Only ``sort_ranked``
+    # reads it, and it never receives those entries.
+    order: int
     position: int | None  # 1-based among the eligible, None for the tail
 
 
