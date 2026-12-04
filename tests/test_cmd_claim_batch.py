@@ -19,7 +19,7 @@ from .manualhelpers import events
 from .outboxhelpers import payloads, rows
 from .readhelpers import add_claim, seed_ok
 
-NOW = datetime(2026, 12, 1, 9, 0, 0, tzinfo=UTC)
+NOW = datetime(2036, 12, 1, 9, 0, 0, tzinfo=UTC)
 
 
 @pytest.fixture
