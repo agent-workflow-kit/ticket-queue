@@ -69,6 +69,14 @@ def test_exit_code_11_is_the_veto_code() -> None:
     assert ERROR_EXIT["vetoed"] == 11
 
 
+def test_the_log_validator_and_the_schema_list_the_same_error_codes() -> None:
+    from ticket_queue import logs
+
+    root = Path(__file__).resolve().parent.parent
+    codes = json.loads((root / "schemas" / "defs.json").read_text())["$defs"]["error_code"]["enum"]
+    assert logs._ERROR_CODES == codes
+
+
 def test_a_passing_hook_lets_the_claim_through_with_the_minimal_payload(
     tmp_path: Path, hooks: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
 ) -> None:

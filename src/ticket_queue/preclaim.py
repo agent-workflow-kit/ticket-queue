@@ -9,13 +9,16 @@ Rules: every entry runs ``sh -c`` in its own process group (``gateway.run``) wit
 payload on stdin (identifiers only, never ticket text) and the hook environment of the post-hooks.
 Only the exit code ``VETO_EXIT`` (11) vetoes; a crash, a signal, a timeout, any other exit code, an
 output flood or a command that cannot start fails open (the claim proceeds) with the warning
-``pre_claim_failed``. The first veto stops the remaining entries.
+``pre_claim_failed``. The first veto stops the remaining entries. One ``Budget`` per command bounds
+the cumulative hook wall time: each entry's timeout is cut to what is left, and once it is spent
+the remaining entries do not run (fail open, ``pre_claim_failed``).
 """
 
 from __future__ import annotations
 
 import json
 import os
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -27,6 +30,22 @@ from .store import format_ts
 
 VETO_EXIT = 11
 REASON_MAX = 200
+BUDGET_S = 60.0  # cumulative hook wall time one command may spend (all entries, all candidates)
+
+
+def _clock() -> float:
+    return time.monotonic()
+
+
+class Budget:
+    """The hook wall time one command has left; ``check`` charges every entry it runs."""
+
+    def __init__(self, total_s: float | None = None) -> None:
+        self.total_s = BUDGET_S if total_s is None else total_s
+        self.spent = 0.0
+
+    def remaining(self) -> float:
+        return self.total_s - self.spent
 
 
 @dataclass
@@ -62,24 +81,41 @@ def _failure(key: str, how: str) -> dict[str, Any]:
 
 
 def check(
-    cfg: Config, *, site: str, key: str, board: str | None, holder: str | None, ttl_s: int
+    cfg: Config,
+    *,
+    site: str,
+    key: str,
+    board: str | None,
+    holder: str | None,
+    ttl_s: int,
+    budget: Budget | None = None,
 ) -> Verdict:
     """Run every ``pre-claim`` entry for the ticket; the first veto wins."""
     verdict = Verdict()
-    payload = json.dumps(
-        outbox.pre_claim_payload(
-            format_ts(datetime.now(UTC)), site=site, key=key, board=board, holder=holder,
-            ttl_s=ttl_s,
-        ),
-        ensure_ascii=True, allow_nan=False, sort_keys=True,
-    )  # fmt: skip
-    object_id = outbox.ticket_object_id(site, key)
+    budget = Budget() if budget is None else budget
+    try:
+        payload = json.dumps(
+            outbox.pre_claim_payload(
+                format_ts(datetime.now(UTC)), site=site, key=key, board=board, holder=holder,
+                ttl_s=ttl_s,
+            ),
+            ensure_ascii=True, allow_nan=False, sort_keys=True,
+        )  # fmt: skip
+        object_id = outbox.ticket_object_id(site, key)
+    except ValueError:  # an identifier the payload cannot carry: no entry runs, the claim goes on
+        verdict.warnings.append(_failure(key, "could not run"))
+        return verdict
     for entry in cfg.hooks.pre_claim:
+        left = budget.remaining()
+        if left <= 0:
+            verdict.warnings.append(_failure(key, "pre-claim budget exhausted"))
+            continue
         env = outbox.hook_env(cfg, "pre-claim", "ticket", object_id, os.environ)
+        began = _clock()
         try:
             done = gateway.run(
-                ["sh", "-c", entry.cmd], stdin=payload, timeout=_timeout_s(entry), env=env,
-                max_output=outbox.HOOK_OUTPUT_CAP, term_grace=outbox.HOOK_TERM_GRACE_S,
+                ["sh", "-c", entry.cmd], stdin=payload, timeout=min(_timeout_s(entry), left),
+                env=env, max_output=outbox.HOOK_OUTPUT_CAP, term_grace=outbox.HOOK_TERM_GRACE_S,
             )  # fmt: skip
         except gateway.DeadlineExceeded:
             verdict.warnings.append(_failure(key, "timed out"))
@@ -90,6 +126,8 @@ def check(
         except (gateway.GatewayError, ValueError, OSError):
             verdict.warnings.append(_failure(key, "could not run"))
             continue
+        finally:
+            budget.spent += max(_clock() - began, 0.0)
         if done.returncode == VETO_EXIT:
             verdict.vetoed = True
             verdict.reason = _reason(done.stdout)

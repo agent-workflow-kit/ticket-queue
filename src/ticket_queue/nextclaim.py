@@ -6,6 +6,9 @@ docs/interface.md, ``next`` and Claims. ``cmd_next`` hands over the candidate li
 - the candidates are read live with ``ticketctl get``, in batches of up to ``BATCH`` consecutive
   candidates of one site, outside any write transaction; every candidate examined counts toward
   ``claim.scan_limit``, and a batch never reads past the limit;
+- after a pre-claim hook has run (it can take minutes) the rest of the batch is read again, so the
+  hook is only asked about a ticket that passed a live read; one ``preclaim.Budget`` bounds the
+  hook time of the whole command;
 - each candidate then gets one ``BEGIN IMMEDIATE`` transaction (the same one ``claim KEY`` uses):
   the fresh read is stored through the single writer, the rules are evaluated on it with every rule
   (``claims.evaluate_named`` with ``named_claim=False``), and the first candidate that passes gets
@@ -232,14 +235,15 @@ def _ask_hook(
     names: list[str],
     ttl_s: int | None,
     out: Scan,
+    budget: preclaim.Budget,
 ) -> dict[str, Any] | None:
     """Run the pre-claim hook with no transaction open; a veto passes the ticket over, anything
-    else re-reads it and re-validates it in a new transaction (the hook never decides alone)."""
+    else re-reads it and re-validates it in a new transaction (the hook never decides alone).
+    The hook's failure warnings are kept only when that transaction claims the ticket."""
     verdict = preclaim.check(
         ctx.cfg, site=gate["site"], key=gate["key"], board=gate["board"],
-        holder=ctx.args.holder, ttl_s=gate["ttl_s"],
+        holder=ctx.args.holder, ttl_s=gate["ttl_s"], budget=budget,
     )  # fmt: skip
-    out.warnings.extend(verdict.warnings)
     if verdict.vetoed:
         return {"passed": _passed(cand, gate["key"], gate["requested_keys"], "pre_claim_vetoed")}
     issued, again = _read(ctx, site, [cand.key])
@@ -247,7 +251,10 @@ def _ask_hook(
     if fetched[0] == departures.UNCHECKED:
         out.passed_over.append(_passed_unread(cand))
         return None
-    return _settle(ctx, store, site, cand, fetched, issued, names, ttl_s, out, False)
+    result = _settle(ctx, store, site, cand, fetched, issued, names, ttl_s, out, False)
+    if result is not None and "claimed" in result:
+        out.warnings.extend(verdict.warnings)
+    return result
 
 
 def scan(
@@ -263,6 +270,7 @@ def scan(
     limit = ctx.cfg.claim.scan_limit
     gate = preclaim.wanted(ctx.cfg)
     out = Scan()
+    budget = preclaim.Budget()
     seen: set[tuple[str, str]] = set()
     index = 0
     while index < len(candidates) and out.examined < limit:
@@ -279,7 +287,9 @@ def scan(
         if not batch:
             continue
         issued, outcomes = _read(ctx, site, [c.key for c in batch])
-        for cand in batch:
+        pending = list(batch)
+        while pending:
+            cand = pending.pop(0)
             fetched = outcomes.get(cand.key, (departures.UNCHECKED, None))
             canonical = (site, cand.key)
             if fetched[0] == departures.TICKET and fetched[1] is not None:
@@ -293,7 +303,13 @@ def scan(
                 continue
             result = _settle(ctx, store, site, cand, fetched, issued, names, ttl_s, out, gate)
             if result is not None and "gate" in result:
-                result = _ask_hook(ctx, store, site, cand, result["gate"], names, ttl_s, out)
+                # the hook can run for minutes: the rest of the batch was read before it, so it is
+                # read again and the hook only ever runs for a ticket that passed a live read
+                result = _ask_hook(
+                    ctx, store, site, cand, result["gate"], names, ttl_s, out, budget
+                )
+                if pending and not (result is not None and "claimed" in result):
+                    issued, outcomes = _read(ctx, site, [c.key for c in pending])
             if result is None:
                 continue
             if "claimed" in result:

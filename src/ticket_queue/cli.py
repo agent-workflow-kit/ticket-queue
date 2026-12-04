@@ -744,8 +744,11 @@ def _marked_lines(text: str) -> str:
     return render.sanitize_text(text)
 
 
-def _error_writes(err: TqError, *, as_json: bool) -> _Writes:
-    writes: _Writes = [("err", f"{PROG}: error: {safe_message(err.message)}\n")]
+def _error_writes(err: TqError, *, as_json: bool, quiet: bool = False) -> _Writes:
+    writes: _Writes = []
+    if not quiet:
+        writes.extend(("err", f"{render.sanitize_line(note)}\n") for note in err.notes)
+    writes.append(("err", f"{PROG}: error: {safe_message(err.message)}\n"))
     if as_json:
         writes.append(("out", _dumps(envelope(err))))
     return writes
@@ -909,7 +912,9 @@ def _produce(argv: Sequence[str]) -> tuple[int, _Writes, Iterator[str] | None]:
         return outcome.exit_code, _outcome_writes(ctx, outcome), outcome.stream
     except TqError as err:
         try:
-            return err.exit_code, _error_writes(err, as_json=as_json), None
+            seen = _delivery["ctx"]
+            quiet = seen is not None and seen.quiet
+            return err.exit_code, _error_writes(err, as_json=as_json, quiet=quiet), None
         except Exception as exc:  # e.g. details that are not JSON
             return (*_internal(exc, as_json=as_json, verbose=verbose), None)
     except Exception as exc:  # the last resort: exit 1, no traceback unless --verbose

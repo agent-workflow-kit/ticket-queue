@@ -115,6 +115,7 @@ class TqError(Exception):
         self.message = message
         self.reason = reason
         self.details: dict[str, Any] = details or {}
+        self.notes: list[str] = []  # stderr lines printed before the error (not with --quiet)
 
     @property
     def exit_code(self) -> int:

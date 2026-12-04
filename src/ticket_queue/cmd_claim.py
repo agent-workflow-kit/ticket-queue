@@ -296,17 +296,28 @@ def _run_one(ctx: Context) -> dict[str, Any]:
         gate = taken.gate
         verdict = preclaim.check(
             ctx.cfg, site=gate["site"], key=gate["key"], board=gate["board"],
-            holder=ctx.args.holder, ttl_s=gate["ttl_s"],
+            holder=ctx.args.holder, ttl_s=gate["ttl_s"], budget=preclaim.Budget(),
         )  # fmt: skip
-        if verdict.vetoed:
-            raise _vetoed(gate["key"], verdict.reason)
         warnings = verdict.warnings
-        taken = _retrying(ctx, ttl_s, cleared=True)  # steps 2 to 4 again: a fresh read
+        if verdict.vetoed:
+            raise _with_notes(_vetoed(gate["key"], verdict.reason), warnings)
+        try:
+            # steps 2 to 4 again: a fresh read, every rule re-checked (a moved key now resolves to
+            # its new canonical key, which the hook was not asked about)
+            taken = _retrying(ctx, ttl_s, cleared=True)
+        except TqError as err:
+            raise _with_notes(err, warnings) from err
     if taken.refusal is not None:
-        raise taken.refusal
+        raise _with_notes(taken.refusal, warnings)
     assert taken.data is not None
     taken.data["warnings"] = [*taken.data["warnings"], *warnings]
     return taken.data
+
+
+def _with_notes(err: TqError, warnings: list[dict[str, Any]]) -> TqError:
+    """The failed hook entries ran before the refusal: they are still told on stderr."""
+    err.notes = [w["message"] for w in warnings if w.get("code") == "pre_claim_failed"]
+    return err
 
 
 def _retrying(ctx: Context, ttl_s: int | None, *, cleared: bool) -> _Taken:
