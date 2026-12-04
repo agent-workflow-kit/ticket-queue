@@ -9,6 +9,10 @@ and ``_sweep_first`` call ``run``; ``prune`` loops it). It does four things:
 3. drops pins that expired or whose ticket is ``done`` or ``gone`` (``pin_dropped``);
 4. deletes skips past their ``until`` (no record).
 
+Before all of that, a row of ``claims``, ``pins``, ``skips``, ``ticket_state`` or
+``rerank_results`` whose site, key, board or hash is not UTF-8 is deleted by ``rowid``, silently
+(``purge_damaged``, D-35).
+
 A hidden ticket (``rules.is_hidden``: a tombstone, or a row the current config hides) is never
 named or counted: its lapsed claim is ended and its expired pin dropped silently (no record, no
 event, not in ``SweepResult``), and its pin is never dropped as done or gone (the store keeps no
@@ -70,10 +74,28 @@ def hidden_ident(conn: sqlite3.Connection, rules: HiddenRules, site: str, key: s
     return is_hidden(stored, rules)
 
 
+def purge_damaged(conn: sqlite3.Connection) -> None:
+    """Delete, silently and by ``rowid``, the claims, pins, skips, failure counters and re-rank
+    results whose identifying text is damaged (D-35): they name nothing, and no query that binds
+    the escaped text can find them, so a scan or a delete by name would never end."""
+    for table, columns, delete in _IDENTS:
+        conn.executemany(delete, [(r,) for r in model.damaged_rowids(conn, table, columns)])
+
+
+_IDENTS: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    ("claims", ("site", "key"), "DELETE FROM claims WHERE rowid = ?"),
+    ("pins", ("site", "key"), "DELETE FROM pins WHERE rowid = ?"),
+    ("skips", ("site", "key"), "DELETE FROM skips WHERE rowid = ?"),
+    ("ticket_state", ("site", "key"), "DELETE FROM ticket_state WHERE rowid = ?"),
+    ("rerank_results", ("board", "input_hash"), "DELETE FROM rerank_results WHERE rowid = ?"),
+)
+
+
 def run(
     tx: Tx, ctx: Context, now: datetime, *, limit: int = LIMIT, spare: str | None = None
 ) -> SweepResult:
     conn = tx.conn
+    purge_damaged(conn)
     rules = manual._hidden(ctx)
     tombstoned = ticketstore.sweep_hidden(tx, rules)
     delete_rerank_naming(tx, {key for _site, key in tombstoned})

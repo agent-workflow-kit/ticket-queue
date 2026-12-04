@@ -381,12 +381,10 @@ class Tx:
         )
 
     def _counter(self) -> int:
-        """The stored counter; a value that is not a number (damaged) counts as 0, and the log's
-        tail keeps ``next_seq`` and ``append_log`` above every number already used (D-35)."""
-        try:
-            return int(self.get_meta(META_SEQ) or 0)
-        except ValueError:
-            return 0
+        """The stored counter; a damaged value (not UTF-8) counts as 0, and the log's tail keeps
+        ``next_seq`` and ``append_log`` above every number already used (D-35)."""
+        raw = self.get_meta(META_SEQ)
+        return 0 if model.is_undecodable(raw) else int(raw or 0)
 
     def next_seq(self) -> int:
         """Allocate the next number of the counter shared by the log and the outbox events.

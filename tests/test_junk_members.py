@@ -82,7 +82,7 @@ def test_a_damaged_member_changes_no_output_but_the_pool(
     assert pools(dirty["boards"])["mid"] == pools(clean["boards"])["mid"]
 
 
-@pytest.mark.parametrize("column", ["site", "key", "board"])
+@pytest.mark.parametrize("column", ["site", "key"])
 def test_the_pool_delta_is_the_same_for_a_hidden_and_a_visible_damaged_key(
     column: str,
     tmp_path: Path,
@@ -119,14 +119,31 @@ def test_the_tui_view_models_skip_a_damaged_member(
     assert detail.load(ctx, "main:AB-1") is not None
 
 
-def test_a_damaged_member_never_reaches_a_claim_or_pin(
+def test_a_damaged_member_of_a_valid_key_never_changes_a_claim_or_a_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    results = []
+    for name in ("clean", "damaged"):
+        cfg = build(tmp_path / name, monkeypatch, None)
+        if name == "damaged":
+            add_damaged("key", DAMAGED["visible"])
+            add_damaged("board", DAMAGED["visible"])
+        results.append(
+            [
+                drop_pool(sanitize(json.loads(run(capsys, cfg, *argv, "--json")[1])))
+                for argv in (("pin", "AB-1"), ("claim", "AB-1", "--holder", "h"), ("claims",))
+            ]
+        )
+    assert results[0] == results[1]
+
+
+def test_prune_deletes_a_member_of_a_damaged_board(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     cfg = build(tmp_path, monkeypatch, None)
-    add_damaged("key", DAMAGED["visible"])
-    for argv in (("claim", "AB-1ff"), ("pin", "AB-\\xff-1"), ("show", "AB-\\xff-1")):
-        code, out, err = run(capsys, cfg, *argv, "--json")
-        assert "internal" not in out + err and code in (2, 10, 20), (argv, code, out, err)
+    add_damaged("board", DAMAGED["visible"])
+    prune(capsys, cfg)
+    assert not sql("SELECT 1 FROM board_members WHERE instr(CAST(board AS BLOB), x'ff') > 0")
 
 
 # --- refresh heals ------------------------------------------------------------------------------
@@ -206,7 +223,7 @@ def test_a_full_refresh_deletes_a_damaged_member_of_its_board(
 # --- prune --------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("column", ["site", "key", "board"])
+@pytest.mark.parametrize("column", ["site", "key"])
 def test_prune_deletes_damaged_members_and_counts_them_like_nothing(
     column: str,
     tmp_path: Path,
@@ -223,15 +240,7 @@ def test_prune_deletes_damaged_members_and_counts_them_like_nothing(
         assert not sql("SELECT 1 FROM board_members WHERE instr(CAST(site AS BLOB), x'ff') > 0")
         assert not sql("SELECT 1 FROM board_members WHERE instr(CAST(board AS BLOB), x'ff') > 0")
         bodies.append(json.dumps(sanitize(body), sort_keys=True))
-    if column == "board":
-        # a row of a board nobody can name is a row of a removed board: counted like one, when its
-        # (valid) key is visible, by the rule that already exists
-        assert bodies[1] == bodies[2]
-        clean = json.loads(bodies[0])
-        clean["removed"]["member_rows"] += 1
-        assert json.dumps(clean, sort_keys=True) == bodies[1]
-    else:
-        assert bodies[0] == bodies[1] == bodies[2]
+    assert bodies[0] == bodies[1] == bodies[2]
 
 
 def test_prune_finishes_over_more_damaged_members_than_one_batch(
@@ -292,9 +301,5 @@ def test_a_damaged_claim_pin_or_skip_is_a_silent_hidden_entry(
         assert "\x00" not in json.dumps(got), argv
         want = clean[argv]
         assert got["code"] == want["code"] and got["err"] == want["err"], argv
-        if table == "claims" and argv in ("claims", "claims --board zeta"):
-            continue
         assert got["out"] == want["out"], argv
-    entries = dirty["claims"]["out"]["claims"]
-    extra = [e for e in entries if e.get("hidden")]
-    assert table != "claims" or extra and extra[0]["requested_keys"] == []
+    assert not [e for e in dirty["claims"]["out"]["claims"] if e.get("hidden")]

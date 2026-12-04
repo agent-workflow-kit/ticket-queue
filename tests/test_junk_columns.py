@@ -70,6 +70,11 @@ def populate(board: str = "zeta", key: str = "AB-1") -> None:
     )
     sql("INSERT INTO rerank_runs(day, started) VALUES ('2026-12-01', 1)")
     sql(
+        "INSERT INTO leases(object, holder_pid, holder_start, expires_at, token) "
+        "VALUES ('refresh:main', 2147483646, 'gone:1', ?, 'tok')",
+        STAMP,
+    )
+    sql(
         "INSERT INTO events(event_id, seq, hook, entry_cmd_sha256, payload_json, created_at) "
         "VALUES ('e1', 1, 'post-claim', ?, '{}', ?)",
         "0" * 64,
@@ -95,6 +100,16 @@ def _db_path() -> Path:
 
     return statedir.state_directory() / "state.db"
 
+
+# the identifying columns whose damaged rows `prune` deletes (by rowid, D-35)
+IDENT_TABLES: dict[str, tuple[str, ...]] = {
+    "claims": ("site", "key"),
+    "pins": ("site", "key"),
+    "skips": ("site", "key"),
+    "ticket_state": ("site", "key"),
+    "rerank_results": ("board", "input_hash"),
+    "events": ("event_id", "hook", "entry_cmd_sha256"),
+}
 
 WRITE_COMMANDS: list[tuple[str, ...]] = [
     ("rerank", "--dry-run"),
@@ -125,13 +140,18 @@ def test_no_command_crashes_on_a_damaged_text_column(
     cfg = build(tmp_path, monkeypatch, "{}", attach=("claim", "pin", "skip"))
     populate()
     live(fakebin, good("AB-1"), good("AB-2"), good("AB-3"), account=ACCOUNT)
-    assert damage(table, column) > 0 or table in {"leases"}
+    assert damage(table, column) > 0
     for argv in [*READ_COMMANDS, ("show", "ZZ-9"), ("why", "ZZ-9"), ("next", "--claim")]:
         code, out, err = run(capsys, cfg, *argv, "--json")
         _no_internal(argv, code, out, err)
     for argv in WRITE_COMMANDS:
         code, out, err = run(capsys, cfg, *argv, "--json")
         _no_internal(argv, code, out, err)
+    if table in IDENT_TABLES and column in IDENT_TABLES[table]:
+        code, out, err = run(capsys, cfg, "prune", "--json")  # expired or damaged rows are gone
+        assert code == 0, (out, err)
+        test = f"instr(CAST({column} AS BLOB), x'ff') > 0"
+        assert sql(f"SELECT count(*) FROM {table} WHERE {test}") == [(0,)]  # noqa: S608
     ctx = make_ctx(tmp_path)
     try:
         snap = snapshot.load(ctx, Request(show_all=True))

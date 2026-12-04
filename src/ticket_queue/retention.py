@@ -92,15 +92,13 @@ def events(tx: Tx, st: State, now: datetime, limit: int) -> bool:
     st.counts.events_expired += expired
     cutoff = _cutoff(now, cfg.retention.events, "retention.events")
     rows = tx.conn.execute(
-        "SELECT event_id, entry_cmd_sha256 FROM events WHERE delivered_at IS NOT NULL "
+        "SELECT rowid FROM events WHERE delivered_at IS NOT NULL "
         "AND delivered_at <= ? ORDER BY delivered_at, event_id, entry_cmd_sha256 LIMIT ?",
         (cutoff, limit),
     ).fetchall()
-    for event_id, sha in rows:
+    for (rowid,) in rows:
         st.counts.events += tx.conn.execute(
-            "DELETE FROM events WHERE event_id = ? AND entry_cmd_sha256 = ? "
-            "AND delivered_at IS NOT NULL",
-            (event_id, sha),
+            "DELETE FROM events WHERE rowid = ? AND delivered_at IS NOT NULL", (rowid,)
         ).rowcount
     return (expired == limit and not st.ctx.dry_run) or len(rows) == limit
 
@@ -183,14 +181,14 @@ def boards(tx: Tx, st: State, now: datetime, limit: int) -> bool:
     marks = ",".join("?" * len(enabled))
     conn.execute(f"DELETE FROM boards WHERE name NOT IN ({marks})", sorted(enabled))  # noqa: S608
     doomed = conn.execute(
-        "SELECT board, input_hash FROM rerank_results "
+        "SELECT rowid FROM rerank_results "
         f"WHERE board NOT IN ({marks}) OR (expires_at GLOB ? AND expires_at <= ?) "  # noqa: S608
         "ORDER BY board, input_hash LIMIT ?",
         [*sorted(enabled), _WELL_FORMED, format_ts(now), limit],
     ).fetchall()
-    for board, input_hash in doomed:
+    for (rowid,) in doomed:  # by rowid: a damaged board or hash has no name to match (D-35)
         st.counts.rerank_results += conn.execute(
-            "DELETE FROM rerank_results WHERE board = ? AND input_hash = ?", (board, input_hash)
+            "DELETE FROM rerank_results WHERE rowid = ?", (rowid,)
         ).rowcount
     conn.execute(  # the run state of a removed or excluded board (``rerank.results.State``)
         "DELETE FROM meta WHERE key GLOB ? AND substr(key, ?) NOT IN (" + marks + ")",  # noqa: S608

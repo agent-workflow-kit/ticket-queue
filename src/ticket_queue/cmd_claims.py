@@ -108,19 +108,20 @@ def claims(ctx: Context) -> Outcome:
             by_ident = view.by_ident()
             rules = HiddenRules(projects=cfg.hidden.projects, labels=cfg.hidden.labels)
             for ident in chosen:
+                if model.is_undecodable(*ident):
+                    continue  # a damaged row names no ticket: omitted, like a damaged pin (D-35)
                 # a row-less claim is hidden when its project is (no labels are known)
                 if (
                     ident in view.hidden
                     or ident in view.unreadable  # hidden status unknown: fail closed (D-34)
-                    or model.is_undecodable(*ident)  # a damaged row names no ticket (D-35)
                     or (ident not in by_ident and rules.hides(ident[1], ()))
                 ):
                     if ctx.args.board is None:
                         # a hidden claim's aliases stay unlisted: it is never described
                         entries.append(
                             {
-                                "site": model.printable_ident(ident[0]),
-                                "key": model.printable_ident(ident[1]),
+                                "site": ident[0],
+                                "key": ident[1],
                                 "requested_keys": [],
                                 "hidden": True,
                             }

@@ -69,9 +69,15 @@ def is_undecodable(*values: object) -> bool:
     return any(isinstance(v, str) and v.startswith(UNDECODABLE_PREFIX) for v in values)
 
 
-def printable_ident(text: str) -> str:
-    """``text`` without the ``tolerant_text`` marker, for the one place a damaged claim is named."""
-    return text.removeprefix(UNDECODABLE_PREFIX)
+def damaged_rowids(conn: sqlite3.Connection, table: str, columns: tuple[str, ...]) -> list[int]:
+    """The ``rowid`` of every row of ``table`` whose identifying ``columns`` hold damaged text.
+
+    No string names such a row (the escaped text never equals the stored bytes), so the caller
+    deletes it by ``rowid``, silently: no record, no event, not counted (D-35). ``table`` and
+    ``columns`` are constants of the caller.
+    """
+    rows = conn.execute(f"SELECT rowid, {', '.join(columns)} FROM {table}").fetchall()  # noqa: S608
+    return [r[0] for r in rows if is_undecodable(*r[1:])]
 
 
 def ident_text(raw: Any) -> str:

@@ -345,7 +345,8 @@ def try_acquire(
     try:
         with store.write() as tx:
             found = tx.conn.execute(
-                "SELECT holder_pid, holder_start, token, expires_at FROM leases WHERE object = ?",
+                "SELECT holder_pid, holder_start, token, expires_at, rowid FROM leases "
+                "WHERE object = ?",
                 (obj,),
             ).fetchone()
             if found is None:
@@ -355,7 +356,7 @@ def try_acquire(
                     (obj, os.getpid(), start, expires, token, format_ts(now)),
                 )
             else:
-                pid, held_start, held_token, held_expiry = found
+                pid, held_start, _held_token, held_expiry, rowid = found
                 expiry = _parse(held_expiry)
                 state = holder_state(pid, str(held_start))
                 if expiry is None:
@@ -365,20 +366,19 @@ def try_acquire(
                     now <= expiry + timedelta(seconds=grace_s) or state == "alive"
                 ):
                     return None  # a dead holder's expiry far ahead (a clock step) counts as expired
+                # by rowid: a damaged token or expiry has no name to compare (D-35); the write
+                # transaction already holds the lock, so the row cannot change under the swap
                 swapped = tx.conn.execute(
                     "UPDATE leases SET holder_pid = ?, holder_start = ?, expires_at = ?, "
-                    "token = ?, heartbeat_at = ? WHERE object = ? AND token = ? "
-                    "AND holder_pid = ? AND expires_at = ?",
+                    "token = ?, heartbeat_at = ? WHERE rowid = ? AND holder_pid = ?",
                     (
                         os.getpid(),
                         start,
                         expires,
                         token,
                         format_ts(now),
-                        obj,
-                        held_token,
+                        rowid,
                         pid,
-                        held_expiry,
                     ),
                 ).rowcount
                 if swapped != 1:
