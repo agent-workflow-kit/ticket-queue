@@ -76,8 +76,41 @@ def damaged_rowids(conn: sqlite3.Connection, table: str, columns: tuple[str, ...
     deletes it by ``rowid``, silently: no record, no event, not counted (D-35). ``table`` and
     ``columns`` are constants of the caller.
     """
+    if not _may_be_damaged(conn, table, columns):
+        return []
     rows = conn.execute(f"SELECT rowid, {', '.join(columns)} FROM {table}").fetchall()  # noqa: S608
     return [r[0] for r in rows if is_undecodable(*r[1:])]
+
+
+def _may_be_damaged(conn: sqlite3.Connection, table: str, columns: tuple[str, ...]) -> bool:
+    """False only when no row of ``table`` can hold damaged text in ``columns``: one pass in C.
+
+    A TEXT value is damaged (``is_undecodable``) when its bytes are not UTF-8 or it starts with a
+    NUL. Every value of every column is joined by 0x1f into one BLOB (which the connection's text
+    factory does not touch) and decoded once; 0x1f is ASCII, so it ends any pending multibyte
+    sequence and never makes bytes valid or invalid, and every value but the first follows one.
+    A NULL column joins as an empty string. The probe errs only towards "maybe": a BLOB or other
+    non-TEXT value that is not UTF-8, or a value holding 0x1f then NUL, makes it say so (the
+    caller then scans row by row, which is what decides). A result too big for SQLite to build is
+    "maybe" too.
+    """
+    joined = " || x'1f' || ".join(f"coalesce({c}, '')" for c in columns)
+    try:
+        row = conn.execute(
+            f"SELECT CAST(group_concat({joined}, x'1f') AS BLOB) FROM {table}"  # noqa: S608
+        ).fetchone()
+    except (sqlite3.DataError, sqlite3.OperationalError):  # "string or blob too big"
+        return True
+    if row[0] is None:
+        return False
+    data = bytes(row[0])
+    if data.startswith(b"\x00") or b"\x1f\x00" in data:
+        return True
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return False
 
 
 def ident_text(raw: Any) -> str:

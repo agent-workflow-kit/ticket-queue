@@ -102,9 +102,10 @@ def run(
     result = SweepResult()
     _lapsed_claims(tx, ctx, rules, now, limit, result, spare)
     _pins(tx, ctx, rules, now)
-    for site, key, until in conn.execute('SELECT site, key, "until" FROM skips').fetchall():
+    # by rowid, so no site or key text is decoded for the (many) skips that are still live
+    for rowid, until in conn.execute('SELECT rowid, "until" FROM skips').fetchall():
         if not is_live(until, now):
-            conn.execute("DELETE FROM skips WHERE site = ? AND key = ?", (site, key))
+            conn.execute("DELETE FROM skips WHERE rowid = ?", (rowid,))
     return result
 
 
