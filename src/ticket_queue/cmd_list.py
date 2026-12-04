@@ -29,12 +29,11 @@ def _wanted(ctx: Context, view: readview.View) -> list[Any]:
     if args.all:
         return list(view.ranked)
     if args.skipped or args.claimed:
-        return [
-            r
-            for r in view.ranked
-            if (args.skipped and view.of(r).skip is not None)
-            or (args.claimed and view.of(r).claim is not None)
-        ]
+        return view.ranked_where(
+            lambda j: (
+                (args.skipped and j.skip is not None) or (args.claimed and j.claim is not None)
+            )
+        )
     return list(view.head)
 
 

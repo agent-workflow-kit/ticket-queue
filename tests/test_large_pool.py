@@ -346,6 +346,111 @@ def test_ascii_fold_agrees_with_the_character_loop() -> None:
     assert _fold("İ") == "İ" and _FOLD[ord("A")] == ord("a")
 
 
+# -- --skipped and --claimed sort only what they keep ------------------------------------------
+
+CLAIMED = ("AB-3", "AB-10", "AB-17", "AB-44")
+SKIPPED = ("AB-4", "AB-10", "AB-25", "AB-33", "AB-58")
+
+
+def skip_claim_pool() -> None:
+    """60 tickets (12 eligible) with ties in score, claims and skips on the head and the tail."""
+    set_account("acct-me")
+    for i in range(1, 61):
+        board = "zeta" if i % 2 else "mid"
+        over: dict[str, Any] = {"priority": {"name": "P", "rank": 1 + i % 3}}
+        (seed_ok if i % 5 == 0 else seed)(f"AB-{i}", board=board, **over)
+    for key in CLAIMED:
+        add_claim(key)
+    for key in SKIPPED:
+        add_skip(key)
+    add_pin("AB-15", 1)
+    add_pin("AB-33", 2)  # a pin on an ineligible ticket
+    mark_refreshed("zeta")
+    mark_refreshed("mid")
+
+
+def test_skipped_and_claimed_score_only_the_candidates_and_what_they_keep(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skip_claim_pool()
+    cfg = config_file(tmp_path)
+    scores = Counter(monkeypatch, ordering, "score_ticket")
+    code, out, _ = run(capsys, cfg, "list", "--skipped", "--limit", "1", "--json")
+    assert code == 0
+    assert json.loads(out)["total"] == len(SKIPPED)
+    # only the skipped tickets are ordered (they have no position, so no candidate is scored):
+    # never the 48 other tickets of the tail
+    assert scores.calls == len(SKIPPED)
+    scores.calls = 0
+    code, out, _ = run(capsys, cfg, "list", "--claimed", "--limit", "1", "--json")
+    assert code == 0
+    assert json.loads(out)["total"] == len(CLAIMED)
+    assert scores.calls == len(CLAIMED)
+    scores.calls = 0
+    code, out, _ = run(capsys, cfg, "list", "--skipped", "--claimed", "--json")
+    assert code == 0
+    assert json.loads(out)["total"] == len(set(SKIPPED) | set(CLAIMED))
+    assert scores.calls == len(set(SKIPPED) | set(CLAIMED))
+
+
+def test_ranked_where_equals_the_full_order_filtered_even_for_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``keep`` accepting a candidate (no command does) takes the head: still the filtered full
+    order, with ``order`` rising along the list."""
+    from ticket_queue import readview
+    from ticket_queue.cli import _context
+
+    skip_claim_pool()
+    cfg = config_file(tmp_path)
+    ctx = _context(["--config", str(cfg), "list"])
+    with Store.open() as store, store.read() as conn:
+        view = readview.load(conn, ctx, datetime.now(UTC), readview.select_boards(ctx))
+        for keep in (
+            lambda j: True,
+            lambda j: j.claim is not None or j.pin is not None,
+            lambda j: False,
+        ):
+            got = view.ranked_where(keep)
+            want = [r for r in view.ranked if keep(view.of(r))]
+            assert [(r.candidate.ticket.key, r.position) for r in got] == [
+                (r.candidate.ticket.key, r.position) for r in want
+            ]
+            assert [r.order for r in got] == sorted(r.order for r in got)
+
+
+@pytest.mark.parametrize("flags", [("--skipped",), ("--claimed",), ("--skipped", "--claimed")])
+@pytest.mark.parametrize("query", [None, "priority IS NOT NULL", "ORDER BY key DESC"])
+def test_skipped_and_claimed_are_the_full_order_filtered(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    flags: tuple[str, ...],
+    query: str | None,
+) -> None:
+    """The full-sort oracle: ``list --all`` in the same order, kept by the skip / claim sets."""
+    skip_claim_pool()
+    cfg = config_file(tmp_path)
+    keep: set[str] = set()
+    if "--skipped" in flags:
+        keep |= set(SKIPPED)
+    if "--claimed" in flags:
+        keep |= set(CLAIMED)
+    extra = () if query is None else ("--query", query)
+    code, out, _ = run(capsys, cfg, "list", "--all", *extra, "--limit", "1000", "--json")
+    assert code == 0
+    oracle = [t for t in json.loads(out)["tickets"] if t["key"] in keep]
+    assert len(oracle) == len(keep)
+    n = len(oracle)
+    for limit in (1, 2, n - 1, n, n + 1, 1000):
+        code, out, _ = run(capsys, cfg, "list", *flags, *extra, "--limit", str(limit), "--json")
+        assert code == 0
+        data = json.loads(out)
+        assert [t["key"] for t in data["tickets"]] == [t["key"] for t in oracle[:limit]], limit
+        assert sanitize(data["tickets"]) == sanitize(oracle[:limit]), limit  # two clock reads
+        assert (data["total"], data["count"]) == (n, min(limit, n)), limit
+    assert all(t["position"] is None for t in oracle)  # a live claim or skip is a hard rule
+
+
 # -- hidden tickets, at every page boundary -----------------------------------------------------
 
 
@@ -421,6 +526,9 @@ def test_hidden_tickets_change_no_page_of_any_list(
             ("list", "--query", "ORDER BY key DESC", "--all", "--limit", str(limit)),
             ("list", "--board", "zeta", "--limit", str(limit)),
             ("list", "--board", "mid", "--all", "--limit", str(limit)),
+            ("list", "--skipped", "--limit", str(limit)),
+            ("list", "--claimed", "--limit", str(limit)),
+            ("list", "--skipped", "--claimed", "--limit", str(limit)),
         ]
     argvs += [
         ("list", "--claimed"),

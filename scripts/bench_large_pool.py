@@ -5,8 +5,8 @@
 
 ``build`` makes a private store and log in DIR (HOME and the XDG directories are pointed
 there; the real ones are never read or written): TICKETS tickets over 4 boards (5% hidden by a
-label), 100 claims, 50 pins and a log of 160,000 records in 5 files. ``run`` times each command
-in process (CPU time, cold then warm) and with ``--tui`` the view-model functions of the TUI
+label), 100 claims, 100 skips, 50 pins and a log of 160,000 records in 5 files. ``run`` times each
+command in process (CPU time, cold then warm) and with ``--tui`` the view-model functions of the TUI
 (snapshot load, detail load, history scan; no Textual). ``--profile`` prints the cProfile top.
 The figures depend on the machine: compare runs of the same machine.
 """
@@ -47,6 +47,10 @@ COMMANDS = [
     ["list", "--query", "priority = 'P'", "--limit", "5"],
     ["list", "--board", "b1", "--limit", "1"],
     ["list", "--all", "--limit", "50"],
+    ["list", "--skipped", "--limit", "1"],
+    ["list", "--skipped"],
+    ["list", "--claimed", "--limit", "1"],
+    ["list", "--claimed"],
     ["show", "AB-7"],
     ["boards"],
     ["why", "AB-5"],
@@ -96,6 +100,12 @@ def build(root: Path, tickets: int, eligible_every: int) -> None:
                 "claimed_at, renewed_at, expires_at, ttl_s) "
                 "VALUES ('main', ?, ?, 'a', '[]', ?, ?, ?, 7200)",
                 (key, key, stamp, stamp, later),
+            )
+        for j in range(1, 101):
+            tx.conn.execute(
+                "INSERT OR IGNORE INTO skips(site, key, source, created_at) "
+                "VALUES ('main', ?, 'human', ?)",
+                (f"AB-{j * 13}", stamp),
             )
         for j in range(1, 51):
             tx.conn.execute(
