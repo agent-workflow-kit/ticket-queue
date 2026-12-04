@@ -124,8 +124,12 @@ def test_a_result_too_big_for_sqlite_falls_back_to_the_row_scan() -> None:
     insert(conn, b"ok", b"ok")
     insert(conn, b"\xff", b"ok")
     insert(conn, b"ok", b"ok")
+    original = conn.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
     conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 5)  # the joined column no longer fits
     assert model._may_be_damaged(conn, "t", ("a", "b")) is True
+    # Some SQLite builds apply the lowered limit to the per-row scan too, so restore it: the
+    # probe then succeeds, says "maybe" because of the damaged row, and the scan finds it.
+    conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, original)
     assert model.damaged_rowids(conn, "t", ("a", "b")) == [2]
 
 
