@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ticket-queue/hooks/pre-claim.json",
+  "title": "pre-claim hook payload (stdin)",
+  "description": "Sent on stdin to a synchronous pre-claim hook before a NEW claim (claim KEY, next --claim; never a renewal, never --dry-run, never for a hidden or unknown ticket). Exit 11 vetoes; anything else lets the claim proceed. No event is written: there is no event_id or seq. object_id is <site>:<KEY>. No ticket text, no labels. Consumers tolerate unknown keys.",
+  "type": "object",
+  "properties": {
+    "tool": {
+      "const": "ticket-queue"
+    },
+    "object_type": {
+      "const": "ticket"
+    },
+    "object_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:-]{1,193}$",
+      "description": "<site>:<KEY>."
+    },
+    "board": {
+      "oneOf": [
+        {
+          "$ref": "../defs.json#/$defs/board_name"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "key": {
+      "oneOf": [
+        {
+          "$ref": "../defs.json#/$defs/key"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "site": {
+      "oneOf": [
+        {
+          "$ref": "../defs.json#/$defs/site_name"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "holder": {
+      "oneOf": [
+        {
+          "$ref": "../defs.json#/$defs/holder"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "event_ts": {
+      "$ref": "../defs.json#/$defs/ts",
+      "description": "When the hook was called."
+    },
+    "ttl_s": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The TTL the new claim would get."
+    },
+    "hook": {
+      "const": "pre-claim"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "tool",
+    "hook",
+    "event_ts",
+    "object_type",
+    "object_id",
+    "board",
+    "key",
+    "site",
+    "holder",
+    "ttl_s"
+  ]
+}

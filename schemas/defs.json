@@ -408,9 +408,10 @@
         "schema_newer",
         "not_implemented",
         "refused",
-        "ambiguous_key"
+        "ambiguous_key",
+        "vetoed"
       ],
-      "description": "A closed class per exit code: 1 internal; 2 invalid_argument; 10 not_found; 12 partial_results, lower_failed, rerank_failed, unavailable, tui_missing, tool_missing, tool_too_old, schema_newer, not_implemented; 20 refused; 21 ambiguous_key."
+      "description": "A closed class per exit code: 1 internal; 2 invalid_argument; 10 not_found; 12 partial_results, lower_failed, rerank_failed, unavailable, tui_missing, tool_missing, tool_too_old, schema_newer, not_implemented; 11 vetoed; 20 refused; 21 ambiguous_key."
     },
     "error_reason": {
       "enum": [
@@ -438,9 +439,10 @@
         "holder_mismatch",
         "not_held",
         "rerank_disabled",
-        "not_in_pool"
+        "not_in_pool",
+        "pre_claim"
       ],
-      "description": "Exit 2: bad_query, unknown_field, order_by_not_allowed, invalid_config, site_required, claim_required, human_only, too_expensive, invalid_interval, unsafe_path, too_many_labels, result_file_exists. Exit 12: contended, output_too_large, deadline (a ticketctl child killed after 300 seconds), unsafe_block (cron install or uninstall of a block with other lines inside, or with a duplicate or unbalanced marker). Exit 20: claimed, done, gone, skipped, hidden, holder_mismatch, not_held, rerank_disabled, not_in_pool."
+      "description": "Exit 2: bad_query, unknown_field, order_by_not_allowed, invalid_config, site_required, claim_required, human_only, too_expensive, invalid_interval, unsafe_path, too_many_labels, result_file_exists. Exit 12: contended, output_too_large, deadline (a ticketctl child killed after 300 seconds), unsafe_block (cron install or uninstall of a block with other lines inside, or with a duplicate or unbalanced marker). Exit 20: claimed, done, gone, skipped, hidden, holder_mismatch, not_held, rerank_disabled, not_in_pool. Exit 11: pre_claim (the pre-claim hook vetoed a claim KEY)."
     },
     "lower_error": {
       "type": "object",
@@ -537,9 +539,10 @@
         "pass_env_overlap",
         "browse_query_invalid",
         "orphan_events",
-        "profile_skill_mismatch"
+        "profile_skill_mismatch",
+        "pre_claim_failed"
       ],
-      "description": "Each code is defined where the interface emits it. soft_rule_overridden: a pin or a named claim overrode a soft rule that failed or was unknown (rule is set). Command-level warnings go in the output's warnings; board warnings (estimate_ambiguous, departures_unchecked, me_unknown) in boards[].warnings."
+      "description": "Each code is defined where the interface emits it. soft_rule_overridden: a pin or a named claim overrode a soft rule that failed or was unknown (rule is set). Command-level warnings go in the output's warnings; board warnings (estimate_ambiguous, departures_unchecked, me_unknown) in boards[].warnings. pre_claim_failed: a pre-claim hook failed (crash, timeout, other exit code, could not run) and the claim proceeded (key is set)."
     },
     "warning": {
       "type": "object",

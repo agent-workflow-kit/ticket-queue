@@ -213,7 +213,11 @@ def _args_list(p: argparse.ArgumentParser) -> None:
 
 def _args_next(p: argparse.ArgumentParser) -> None:
     _add_board(p)
-    p.add_argument("--claim", action="store_true", help="claim the ticket")
+    p.add_argument(
+        "--claim",
+        action="store_true",
+        help="claim the ticket (a pre-claim hook may pass candidates over)",
+    )
     _add_claim_options(p)
     _add_query(p)
     p.add_argument("--refresh", action="store_true", help="refresh stale boards first")
@@ -333,7 +337,12 @@ SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("show", "print one stored ticket", _key, 23),
     CommandSpec("why", "explain a ticket's score and verdicts", _key, 24),
     CommandSpec("next", "print the top eligible ticket, optionally claiming it", _args_next, 24),
-    CommandSpec("claim", "reserve a ticket or renew a claim", _args_claim, 25),
+    CommandSpec(
+        "claim",
+        "reserve a ticket or renew a claim (exit 11: a pre-claim hook vetoed)",
+        _args_claim,
+        25,
+    ),
     CommandSpec("release", "end a claim", _args_release, 26),
     CommandSpec("claims", "list live claims", _args_claims, 29),
     CommandSpec("pin", "append a ticket to the pin list", _args_pin, 28),

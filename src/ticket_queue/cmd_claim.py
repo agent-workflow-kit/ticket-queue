@@ -28,7 +28,7 @@ import dataclasses
 from datetime import UTC, datetime
 from typing import Any
 
-from . import claims, liveread, manual, readview, render, ticketout, ticketstore
+from . import claims, liveread, manual, preclaim, readview, render, ticketout, ticketstore
 from .cli import Context, Outcome, hold_signals, release_signals, signal_pending
 from .exitcodes import EXIT_OK, TqError, envelope
 from .model import load_ticket
@@ -73,12 +73,18 @@ def _locate(conn: Any, ctx: Context, site: str | None, key: str) -> tuple[str, s
 class _Taken:
     """What one attempt produced: the output, or the refusal to raise once the commit is done."""
 
-    def __init__(self, data: dict[str, Any] | None, refusal: TqError | None) -> None:
+    def __init__(
+        self,
+        data: dict[str, Any] | None,
+        refusal: TqError | None,
+        gate: dict[str, Any] | None = None,
+    ) -> None:
         self.data = data
         self.refusal = refusal
+        self.gate = gate  # an eligible NEW claim waiting for the pre-claim hook (nothing written)
 
 
-def _attempt(ctx: Context, ttl_s: int | None) -> _Taken:
+def _attempt(ctx: Context, ttl_s: int | None, *, cleared: bool = False) -> _Taken:
     args = ctx.args
     holder: str | None = args.holder
     with Store.open(now=_now(), busy_timeout_ms=BUSY_TIMEOUT_MS) as store:
@@ -113,11 +119,11 @@ def _attempt(ctx: Context, ttl_s: int | None) -> _Taken:
         def work(tx: Tx) -> dict[str, Any]:
             return _transaction(
                 tx, ctx, issued=issued, fetched=fetched, site=live_site, key=live_key,
-                holder=holder, ttl_s=ttl_s,
+                holder=holder, ttl_s=ttl_s, gate=preclaim.wanted(ctx.cfg) and not cleared,
             )  # fmt: skip
 
         result = manual._transact(ctx, store, work)
-    return _Taken(result.get("data"), result.get("refusal"))
+    return _Taken(result.get("data"), result.get("refusal"), result.get("gate"))
 
 
 def _transaction(
@@ -130,6 +136,7 @@ def _transaction(
     key: str,
     holder: str | None,
     ttl_s: int | None,
+    gate: bool = False,
 ) -> dict[str, Any]:
     args = ctx.args
     conn = tx.conn
@@ -177,6 +184,10 @@ def _transaction(
             claims.log_release(tx, ctx, ended, board)
     if refusal is not None:
         return {"refusal": refusal}
+    if gate and not renewal and not ctx.dry_run:
+        # An eligible new claim: commit the read, write no claim and let the caller run the
+        # pre-claim hook with no transaction open; the claim is then re-validated in a new one.
+        return {"gate": {"site": t_site, "key": t_key, "board": board, "ttl_s": use_ttl}}
     claims.record(
         tx, ctx, site=t_site, key=t_key, board=board, holder=holder, labels=labels, now=now,
         ttl_s=use_ttl, existing=existing, previous=previous,
@@ -279,20 +290,46 @@ def _run_one(ctx: Context) -> dict[str, Any]:
         raise _refused(
             "not_held", "--renew needs a holder: a caller without one holds nothing", args.key
         )
-    taken: _Taken | None = None
+    taken = _retrying(ctx, ttl_s, cleared=False)
+    warnings: list[dict[str, Any]] = []
+    if taken.gate is not None:
+        gate = taken.gate
+        verdict = preclaim.check(
+            ctx.cfg, site=gate["site"], key=gate["key"], board=gate["board"],
+            holder=ctx.args.holder, ttl_s=gate["ttl_s"],
+        )  # fmt: skip
+        if verdict.vetoed:
+            raise _vetoed(gate["key"], verdict.reason)
+        warnings = verdict.warnings
+        taken = _retrying(ctx, ttl_s, cleared=True)  # steps 2 to 4 again: a fresh read
+    if taken.refusal is not None:
+        raise taken.refusal
+    assert taken.data is not None
+    taken.data["warnings"] = [*taken.data["warnings"], *warnings]
+    return taken.data
+
+
+def _retrying(ctx: Context, ttl_s: int | None, *, cleared: bool) -> _Taken:
     for attempt in (1, 2):
         try:
-            taken = _attempt(ctx, ttl_s)
-            break
+            return _attempt(ctx, ttl_s, cleared=cleared)
         except TqError as err:
             if attempt == 1 and err.code == "unavailable" and err.reason == "contended":
                 continue  # SQLITE_BUSY after the timeout: steps 2 to 4 once more
             raise
-    assert taken is not None
-    if taken.refusal is not None:
-        raise taken.refusal
-    assert taken.data is not None
-    return taken.data
+    raise AssertionError("unreachable")
+
+
+def _vetoed(key: str, reason: str | None) -> TqError:
+    message = f"{key} was vetoed by the pre-claim hook"
+    if reason:
+        message += f": {reason}"
+    return TqError(
+        "vetoed",
+        message,
+        reason="pre_claim",
+        details={"key": key, "hook": "pre-claim", "hook_reason": reason},
+    )
 
 
 def _line(ctx: Context, data: dict[str, Any]) -> str:
@@ -386,4 +423,5 @@ def claim(ctx: Context) -> Outcome:
     if len(ctx.args.keys) > 1:
         return _batch(ctx)
     data = _run_one(ctx)
-    return Outcome(data=data, text=_line(ctx, data) + "\n")
+    notes = [w["message"] for w in data["warnings"] if w.get("code") == "pre_claim_failed"]
+    return Outcome(data=data, text=_line(ctx, data) + "\n", notes=notes)

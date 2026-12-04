@@ -145,6 +145,8 @@ def _claim(
                 for r in matched
             ]
         result = nextclaim.scan(ctx, store, order, names, ttl_s)
+        warnings = [*warnings, *result.warnings]
+        notes = [*notes, *(w["message"] for w in result.warnings)]
         if result.claimed is None:
             now = datetime.now(UTC)
             with store.read() as conn:

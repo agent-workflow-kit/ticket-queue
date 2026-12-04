@@ -3,8 +3,9 @@
 One table, in code: ``ERROR_EXIT`` maps each ``error.code`` (a closed class per exit code,
 ``schemas/defs.json`` ``error_code``) to its exit code and ``REASONS`` lists the ``error.reason``
 values each class may carry (``error_reason``). Exit 0 and 22 are results, not errors, and exit 12
-may also carry a normal output (``partial_results``); see ``cli.Outcome``. Codes 11, 13 and 14 to 19
-are not used in 0.x. 129, 130 and 143 are the signal exits.
+may also carry a normal output (``partial_results``); see ``cli.Outcome``.
+Code 11 is the ``pre-claim`` veto; 13 and 14 to 19 are not used.
+129, 130 and 143 are the signal exits.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ ErrorCode = Literal[
     "not_implemented",
     "refused",
     "ambiguous_key",
+    "vetoed",
 ]
 
 EXIT_OK = 0
@@ -51,6 +53,7 @@ ERROR_EXIT: dict[str, int] = {
     "not_implemented": 12,
     "refused": 20,
     "ambiguous_key": 21,
+    "vetoed": 11,
 }
 
 # error.reason values by error.code; a class not listed takes no reason (null).
@@ -72,6 +75,7 @@ REASONS: dict[str, frozenset[str]] = {
         }
     ),
     "unavailable": frozenset({"contended"}),
+    "vetoed": frozenset({"pre_claim"}),
     "lower_failed": frozenset({"output_too_large", "deadline", "unsafe_block"}),
     "refused": frozenset(
         {
