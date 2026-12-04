@@ -43,9 +43,13 @@ class Budget:
     def __init__(self, total_s: float | None = None) -> None:
         self.total_s = BUDGET_S if total_s is None else total_s
         self.spent = 0.0
+        self.runs = 0  # entries started: a hook ran, so time passed and the world may have changed
 
     def remaining(self) -> float:
         return self.total_s - self.spent
+
+    def exhausted(self) -> bool:
+        return self.remaining() <= 0
 
 
 @dataclass
@@ -80,6 +84,11 @@ def _failure(key: str, how: str) -> dict[str, Any]:
     }
 
 
+def exhausted_verdict(key: str) -> Verdict:
+    """The verdict of a ticket asked after the budget was spent: no entry runs, one warning."""
+    return Verdict(warnings=[_failure(key, "pre-claim budget exhausted")])
+
+
 def check(
     cfg: Config,
     *,
@@ -93,6 +102,8 @@ def check(
     """Run every ``pre-claim`` entry for the ticket; the first veto wins."""
     verdict = Verdict()
     budget = Budget() if budget is None else budget
+    if budget.exhausted():
+        return exhausted_verdict(key)
     try:
         payload = json.dumps(
             outbox.pre_claim_payload(
@@ -107,11 +118,12 @@ def check(
         return verdict
     for entry in cfg.hooks.pre_claim:
         left = budget.remaining()
-        if left <= 0:
-            verdict.warnings.append(_failure(key, "pre-claim budget exhausted"))
-            continue
+        if left <= 0:  # the rest of the entries do not run: one warning for all of them
+            verdict.warnings.extend(exhausted_verdict(key).warnings)
+            break
         env = outbox.hook_env(cfg, "pre-claim", "ticket", object_id, os.environ)
         began = _clock()
+        budget.runs += 1
         try:
             done = gateway.run(
                 ["sh", "-c", entry.cmd], stdin=payload, timeout=min(_timeout_s(entry), left),

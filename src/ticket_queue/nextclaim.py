@@ -231,6 +231,8 @@ def _ask_hook(
     store: Store,
     site: str,
     cand: Candidate,
+    fetched: Fetched,
+    issued: datetime,
     gate: dict[str, Any],
     names: list[str],
     ttl_s: int | None,
@@ -240,17 +242,22 @@ def _ask_hook(
     """Run the pre-claim hook with no transaction open; a veto passes the ticket over, anything
     else re-reads it and re-validates it in a new transaction (the hook never decides alone).
     The hook's failure warnings are kept only when that transaction claims the ticket."""
-    verdict = preclaim.check(
-        ctx.cfg, site=gate["site"], key=gate["key"], board=gate["board"],
-        holder=ctx.args.holder, ttl_s=gate["ttl_s"], budget=budget,
-    )  # fmt: skip
-    if verdict.vetoed:
-        return {"passed": _passed(cand, gate["key"], gate["requested_keys"], "pre_claim_vetoed")}
-    issued, again = _read(ctx, site, [cand.key])
-    fetched = again.get(cand.key, (departures.UNCHECKED, None))
-    if fetched[0] == departures.UNCHECKED:
-        out.passed_over.append(_passed_unread(cand))
-        return None
+    if budget.exhausted():  # no hook runs and no time passed: the read just made is still live
+        verdict = preclaim.exhausted_verdict(gate["key"])
+    else:
+        verdict = preclaim.check(
+            ctx.cfg, site=gate["site"], key=gate["key"], board=gate["board"],
+            holder=ctx.args.holder, ttl_s=gate["ttl_s"], budget=budget,
+        )  # fmt: skip
+        if verdict.vetoed:
+            return {
+                "passed": _passed(cand, gate["key"], gate["requested_keys"], "pre_claim_vetoed")
+            }
+        issued, again = _read(ctx, site, [cand.key])
+        fetched = again.get(cand.key, (departures.UNCHECKED, None))
+        if fetched[0] == departures.UNCHECKED:
+            out.passed_over.append(_passed_unread(cand))
+            return None
     result = _settle(ctx, store, site, cand, fetched, issued, names, ttl_s, out, False)
     if result is not None and "claimed" in result:
         out.warnings.extend(verdict.warnings)
@@ -302,19 +309,38 @@ def scan(
                 out.passed_over.append(_passed_unread(cand))
                 continue
             result = _settle(ctx, store, site, cand, fetched, issued, names, ttl_s, out, gate)
+            reread = unread = False
             if result is not None and "gate" in result:
                 # the hook can run for minutes: the rest of the batch was read before it, so it is
                 # read again and the hook only ever runs for a ticket that passed a live read
+                ran = budget.runs
                 result = _ask_hook(
-                    ctx, store, site, cand, result["gate"], names, ttl_s, out, budget
-                )
-                if pending and not (result is not None and "claimed" in result):
-                    issued, outcomes = _read(ctx, site, [c.key for c in pending])
-            if result is None:
-                continue
-            if "claimed" in result:
+                    ctx, store, site, cand, fetched, issued, result["gate"], names, ttl_s, out,
+                    budget,
+                )  # fmt: skip
+                reread = budget.runs != ran and bool(pending)
+                if reread and not (result is not None and "claimed" in result):
+                    try:
+                        issued, outcomes = _read(ctx, site, [c.key for c in pending])
+                    except TqError:  # the vetoes and pass-overs so far stay: the rest is unread
+                        unread = True
+            if result is not None and "claimed" in result:
                 out.claimed = result["claimed"]
                 return out
-            out.passed_over.append(result["passed"])
+            if result is not None:
+                out.passed_over.append(result["passed"])
+            if unread:
+                for rest in pending:
+                    if (site, rest.key) not in seen:
+                        out.examined += 1
+                        seen.add((site, rest.key))
+                        out.passed_over.append(_passed_unread(rest))
+                return _finish(out, candidates, index, seen)
+    return _finish(out, candidates, index, seen)
+
+
+def _finish(
+    out: Scan, candidates: Sequence[Candidate], index: int, seen: set[tuple[str, str]]
+) -> Scan:
     out.unexamined = sum(1 for c in candidates[index:] if (c.site, c.key) not in seen)
     return out

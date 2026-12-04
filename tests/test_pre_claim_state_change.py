@@ -28,7 +28,7 @@ from tests.test_pre_claim import (
     live_pair,
     seed_pair,
 )
-from ticket_queue import preclaim
+from ticket_queue import nextclaim, preclaim
 from ticket_queue.config import validate_config
 
 DONE = {"status": {"name": "Done", "category": "done"}}
@@ -168,6 +168,22 @@ def test_next_claim_asks_the_hook_only_about_tickets_that_pass_a_read_after_the_
     ]
 
 
+def test_next_claim_a_failed_reread_after_the_hook_passes_the_rest_over_as_read_failed(
+    tmp_path: Path, hooks: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_pair()
+    live_pair(fakebin)
+    down = [{"match": ["get"], "exit": 12, "stdout": "down"}]
+    swap = swap_body(fakebin, hooks, good("AB-1", **P1), good("AB-2", **P2), responses=down)
+    cfg = cfg_for(tmp_path, single(hooks, only_first(f"{swap}; echo no; exit 11")))
+    body = claim_json(capsys, cfg, "next", "--claim", code=22)
+    assert [(p["key"], p["reason"]) for p in body["passed_over"]] == [
+        ("AB-1", "pre_claim_vetoed"),
+        ("AB-2", "read_failed"),
+    ]
+    assert claim_rows() == []
+
+
 def test_next_claim_keeps_hook_warnings_only_for_the_claimed_ticket(
     tmp_path: Path, hooks: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -218,6 +234,20 @@ def test_entries_after_the_budget_is_spent_do_not_run_and_fail_open(
     assert [r["key"] for r in claim_rows()] == ["AB-1"]
 
 
+def test_several_entries_left_after_the_budget_is_spent_warn_once(
+    tmp_path: Path, hooks: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    seed_ok("AB-1")
+    live(fakebin, good("AB-1"))
+    entries = [(str(script(hooks, f"{n}.sh", "exit 0")), "") for n in "abcd"]
+    cfg = cfg_for(tmp_path, hook_config(entries))
+    monkeypatch.setattr(preclaim, "_clock", clock_of(70.0))
+    body = claim_json(capsys, cfg, "claim", "AB-1")
+    assert calls(hooks) == ["main:AB-1"]
+    assert len(body["warnings"]) == 1
+
+
 def test_the_budget_is_shared_by_all_candidates_of_next_claim(
     tmp_path: Path, hooks: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
@@ -230,6 +260,31 @@ def test_the_budget_is_shared_by_all_candidates_of_next_claim(
     assert calls(hooks) == ["main:AB-1"]  # AB-1 vetoed after spending all of it; AB-2 fails open
     assert body["claim"]["key"] == "AB-2"
     assert [w["code"] for w in body["warnings"]] == ["pre_claim_failed"]
+
+
+def test_next_claim_after_the_budget_is_spent_makes_no_extra_read_and_warns_once(
+    tmp_path: Path, hooks: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    seed_pair()
+    live_pair(fakebin)
+    entries = [(str(script(hooks, f"{n}.sh", VETO)), "") for n in "ab"]
+    cfg = cfg_for(tmp_path, hook_config(entries))
+    reads: list[list[str]] = []
+    real = nextclaim._read
+
+    def spy(ctx: Any, site: str, keys: Any) -> Any:
+        reads.append(list(keys))
+        return real(ctx, site, keys)
+
+    monkeypatch.setattr(nextclaim, "_read", spy)
+    monkeypatch.setattr(preclaim, "_clock", clock_of(70.0))
+    body = claim_json(capsys, cfg, "next", "--claim", "--holder", "h")
+    assert body["claim"]["key"] == "AB-2"
+    # the batch, then the rest of it after AB-1's hook; AB-2's hook is skipped, so no read of it
+    assert reads == [["AB-1", "AB-2"], ["AB-2"]]
+    assert [w["message"] for w in body["warnings"]].count(body["warnings"][0]["message"]) == 1
+    assert len(body["warnings"]) == 1
 
 
 def test_an_entry_timeout_is_cut_to_what_is_left_of_the_budget(
@@ -282,6 +337,22 @@ def test_a_veto_still_tells_the_earlier_entries_failures_on_stderr(
     assert code == 11
     lines = err.splitlines()
     assert "pre-claim hook failed for AB-1" in lines[0] and "vetoed" in lines[-1]
+
+
+def test_quiet_hides_the_earlier_failure_notes_but_a_veto_still_exits_11_with_its_error(
+    tmp_path: Path, hooks: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tests.manualhelpers import run
+
+    seed_ok("AB-1")
+    live(fakebin, good("AB-1"))
+    first = script(hooks, "a.sh", "exit 3")
+    second = script(hooks, "b.sh", VETO)
+    cfg = cfg_for(tmp_path, hook_config([(str(first), ""), (str(second), "")]))
+    code, _, err = run(capsys, cfg, "claim", "AB-1", "--quiet")
+    assert code == 11
+    assert "pre-claim hook failed" not in err  # the notes are hidden by --quiet
+    assert err.splitlines()[-1].endswith("vetoed by the pre-claim hook: frozen for release")
 
 
 def test_a_refusal_after_the_hook_still_tells_the_earlier_failures_on_stderr(
