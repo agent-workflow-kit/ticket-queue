@@ -27,7 +27,7 @@ from ticket_queue.store import Store
 from ticket_queue.tui import detail, snapshot
 from ticket_queue.tui.snapshot import Request
 
-STAMP = "2026-12-01T00:00:00Z"
+STAMP = "2036-12-01T00:00:00Z"
 
 
 def _columns() -> list[tuple[str, str]]:
@@ -68,7 +68,7 @@ def populate(board: str = "zeta", key: str = "AB-1") -> None:
         board,
         json.dumps({"ranking": [{"key": key}], "excluded": []}),
     )
-    sql("INSERT INTO rerank_runs(day, started) VALUES ('2026-12-01', 1)")
+    sql("INSERT INTO rerank_runs(day, started) VALUES ('2036-12-01', 1)")
     sql(
         "INSERT INTO leases(object, holder_pid, holder_start, expires_at, token) "
         "VALUES ('refresh:main', 2147483646, 'gone:1', ?, 'tok')",
@@ -76,7 +76,7 @@ def populate(board: str = "zeta", key: str = "AB-1") -> None:
     )
     sql(
         "INSERT INTO events(event_id, seq, hook, entry_cmd_sha256, payload_json, created_at) "
-        "VALUES ('e1', 1, 'post-claim', ?, '{}', ?)",
+        "VALUES ('e1e1e1e1', 1, 'post-claim', ?, '{}', ?)",
         "0" * 64,
         STAMP,
     )

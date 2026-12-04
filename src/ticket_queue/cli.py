@@ -219,10 +219,31 @@ def _args_next(p: argparse.ArgumentParser) -> None:
     p.add_argument("--refresh", action="store_true", help="refresh stale boards first")
 
 
+class _KeyList(argparse.Action):
+    """``KEY...``: the list in ``keys``, the first key in ``key`` (a single-key reader's view)."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        namespace.keys = list(values)
+        setattr(namespace, self.dest, values[0])
+
+
 def _args_claim(p: argparse.ArgumentParser) -> None:
-    _key(p)
+    p.add_argument(
+        "key",
+        metavar="KEY",
+        nargs="+",
+        action=_KeyList,
+        type=_TICKET,
+        help="KEY or <site>:KEY; several KEYs (adjacent, at most 100 distinct) need --renew",
+    )
     _add_claim_options(p)
-    p.add_argument("--renew", action="store_true", help="renew only")
+    p.add_argument("--renew", action="store_true", help="renew only (several KEYs: each its own)")
 
 
 def _args_release(p: argparse.ArgumentParser) -> None:
@@ -479,6 +500,9 @@ def _merge_globals(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+CLAIM_BATCH_MAX = 100  # distinct KEYs of one ``claim KEY... --renew``
+
+
 def _usage(message: str, reason: str | None = None) -> TqError:
     return TqError("invalid_argument", message, reason=reason)
 
@@ -498,6 +522,12 @@ def _check_flags(key: str, flags: dict[str, Any], args: argparse.Namespace) -> N
         ):
             if given:
                 raise _usage(f"{opt} needs --claim", "claim_required")
+    if key == "claim":
+        distinct = list(dict.fromkeys(args.keys))
+        if len(args.keys) > 1 and not args.renew:
+            raise _usage("claim with several KEYs renews only: add --renew")
+        if len(distinct) > CLAIM_BATCH_MAX:
+            raise _usage(f"claim --renew takes at most {CLAIM_BATCH_MAX} distinct KEYs")
     if key == "claim" or (key == "next" and args.claim):
         # an identical pair is a no-op, so the count limit applies to the distinct pairs
         grammars.check_labels(list(dict.fromkeys(args.label)))

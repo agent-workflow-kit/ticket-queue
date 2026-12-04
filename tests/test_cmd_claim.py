@@ -28,7 +28,7 @@ from .claimhelpers import (
 from .manualhelpers import dump, events, run, seed
 from .readhelpers import add_claim, add_pin, add_skip, seed_ok, stamp
 
-NOW = datetime(2026, 12, 1, 9, 0, 0, tzinfo=UTC)
+NOW = datetime(2036, 12, 1, 9, 0, 0, tzinfo=UTC)
 
 
 @pytest.fixture

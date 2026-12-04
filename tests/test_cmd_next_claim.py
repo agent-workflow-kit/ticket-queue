@@ -19,7 +19,7 @@ from tests.test_failures import canned, err
 from ticket_queue import nextclaim
 from ticket_queue.cli import main
 
-NOW = datetime(2026, 12, 1, 9, 0, 0, tzinfo=UTC)
+NOW = datetime(2036, 12, 1, 9, 0, 0, tzinfo=UTC)
 BAD_CHARS = ("\x1b", "\x00", "‮", "\r", "⁦")
 
 
