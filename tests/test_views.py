@@ -334,3 +334,11 @@ def test_the_example_config_loads_with_its_views_block_uncommented(tmp_path: Pat
     cfg = load_config(config)
     assert [v.name for v in cfg.saved_views.views] == ["My open work"]
     assert cfg.saved_views.notes == ()
+
+
+@pytest.mark.parametrize("mark", ["͏", "︀", "️", "\U000e0100", "\U000e01ef"])
+@pytest.mark.parametrize("shape", ["{m}a", "a{m}b", "a{m}"])
+def test_invisible_combining_marks_are_refused_anywhere(mark: str, shape: str) -> None:
+    problem = views.name_problem(shape.format(m=mark))
+    assert problem is not None
+    assert mark not in problem

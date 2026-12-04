@@ -60,6 +60,9 @@ class ViewSet:
         return f"views: skipped {skipped}: {self.notes[0]}{more}"
 
 
+_INVISIBLE_MARKS = frozenset("\u034f")  # combining grapheme joiner; variation selectors are ranges
+
+
 def fold(name: str) -> str:
     return normal(name).casefold()
 
@@ -82,6 +85,11 @@ def name_problem(name: object) -> str | None:
     name = normal(name)
     if not 1 <= len(name) <= NAME_MAX:
         return f"name must be 1 to {NAME_MAX} characters"
+    if any(
+        c in _INVISIBLE_MARKS or "\ufe00" <= c <= "\ufe0f" or "\U000e0100" <= c <= "\U000e01ef"
+        for c in name
+    ):
+        return "name must not hold invisible combining marks"
     if _kind(name[0]) not in "LN":
         return "name must start with a letter or digit"
     if _kind(name[-1]) not in "LNM":
