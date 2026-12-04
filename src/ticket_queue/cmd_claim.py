@@ -321,26 +321,35 @@ def _batch(ctx: Context) -> Outcome:
 
     A key fails exactly as ``claim KEY --renew`` would (the same error body); a failure neither
     undoes an earlier key nor stops a later one. Exit 0 when all succeeded, else 12 with this
-    output. A signal held after a committed key ends the run once the keys so far are printed.
+    output. Once a key has committed, a held signal lets the key in flight finish and ends the
+    run after it; an ``internal`` error (a ``TqError`` or any other exception) ends the run after
+    that key. Either way the keys so far are printed (``complete`` false).
     """
     keys = list(dict.fromkeys(ctx.args.keys))
+    claims.requested_ttl_s(ctx, ctx.args.ttl)  # a bad --ttl exits 2 before any read
     results: list[dict[str, Any]] = []
     lines: list[str] = []
     for key in keys:
         one = _for_key(ctx, key)
+        stop = False
         try:
             data = _run_one(one)
-        except TqError as err:
+        except Exception as exc:  # a late failure must not drop the keys already committed
+            err = exc if isinstance(exc, TqError) else TqError("internal", _internal_message(exc))
             body = envelope(err)["error"]
             results.append({"key": key, "ok": False, "error": body})
             lines.append(render.sanitize_line(f"failed {key}: {_describe(body)}"))
+            stop = err.code == "internal"
         else:
             results.append({"key": key, "ok": True, "result": data})
             lines.append(_line(one, data))
-        if signal_pending():
+            if not ctx.dry_run:
+                # the key committed: no later failure may raise a signal held meanwhile
+                hold_signals(sticky=True)
+        if stop or signal_pending():
             break
     failed = [r["key"] for r in results if not r["ok"]]
-    complete = len(results) == len(keys) and not failed
+    complete = len(results) == len(keys)
     errors: list[dict[str, Any]] = []
     if failed:
         errors.append(
@@ -360,7 +369,12 @@ def _batch(ctx: Context) -> Outcome:
         "errors": errors,
         "dry_run": ctx.dry_run,
     }
-    return Outcome(exit_code=EXIT_OK if complete else 12, data=data, text="\n".join(lines) + "\n")
+    code = EXIT_OK if complete and not failed else 12
+    return Outcome(exit_code=code, data=data, text="\n".join(lines) + "\n")
+
+
+def _internal_message(exc: Exception) -> str:
+    return f"internal error ({type(exc).__name__})"
 
 
 def _describe(body: dict[str, Any]) -> str:

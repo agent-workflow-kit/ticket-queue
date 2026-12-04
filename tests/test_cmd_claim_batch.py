@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,7 @@ import pytest
 
 from tests.golden import assert_golden
 from ticket_queue import cmd_claim
+from ticket_queue.exitcodes import TqError
 
 from .claimhelpers import FakeBins, claim_rows, config_file, good, live, sql, when
 from .cmdhelpers import run, run_json, write_config
@@ -114,7 +117,7 @@ def test_a_mixed_batch_exits_12_keeps_order_and_each_key_is_independent(
         ("AB-4", "ok"),  # a failure before it did not stop it
         ("AB-5", "refused/not_held"),
     ]
-    assert (body["succeeded"], body["failed"], body["complete"]) == (2, 4, False)
+    assert (body["succeeded"], body["failed"], body["complete"]) == (2, 4, True)
     (err,) = body["errors"]
     assert err["code"] == "partial_results"
     assert err["details"]["failed"] == ["AB-2", "AB-3", "AB-9", "AB-5"]
@@ -264,6 +267,105 @@ def test_a_bad_ttl_exits_2_before_any_key(
     live(fakebin, good("AB-1"))
     code, _ = run_json(capsys, cfg, "claim", *renew("AB-1", "AB-2"), "--ttl", "0s")
     assert code == 2 and fakebin.argvs("ticketctl") == []
+
+
+def test_a_ttl_above_the_maximum_exits_2_before_any_read(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, fakebin: FakeBins
+) -> None:
+    cfg = write_config(tmp_path, "ticketctl: {default_site: main}\nclaim: {ttl: 1h, max_ttl: 2h}\n")
+    hold("AB-1")
+    live(fakebin, good("AB-1"))
+    code, body = run_json(capsys, cfg, "claim", *renew("AB-1", "AB-2"), "--ttl", "3h")
+    assert code == 2 and body["error"]["code"] == "invalid_argument"
+    assert fakebin.argvs("ticketctl") == [] and events("claim") == []
+
+
+# --- late failures and signals keep the committed results -------------------------------------
+
+
+def fail_second_output(
+    monkeypatch: pytest.MonkeyPatch, failure: BaseException, *, before: bool = False
+) -> None:
+    """Make the output step of the second key (the first to run ``_output`` twice) raise."""
+    real = cmd_claim._output
+    calls: list[str] = []
+
+    def patched(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        calls.append("x")
+        if len(calls) == 2:
+            if before:
+                os.kill(os.getpid(), signal.SIGTERM)  # our own pid
+            raise failure
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(cmd_claim, "_output", patched)
+
+
+def assert_only_first_renewed(first: list[dict[str, Any]]) -> None:
+    """AB-1 got a later expiry; AB-2 and AB-3 rows are exactly as before (a log line may stay)."""
+    after = {r["key"]: r for r in claim_rows()}
+    before = {r["key"]: r for r in first}
+    assert when(after["AB-1"]["expires_at"]) > when(before["AB-1"]["expires_at"])
+    assert after["AB-2"] == before["AB-2"] and after["AB-3"] == before["AB-3"]
+
+
+def test_a_signal_and_a_failure_in_a_later_key_still_print_the_committed_keys(
+    capsys: pytest.CaptureFixture[str],
+    cfg: Path,
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hold("AB-1", "AB-2", "AB-3")
+    live(fakebin, good("AB-1"), good("AB-2"), good("AB-3"))
+    first = claim_rows()
+    fail_second_output(monkeypatch, TqError("unavailable", "boom"), before=True)
+    code, out, err = run(capsys, cfg, "claim", *renew("AB-1", "AB-2", "AB-3"), "--json")
+    assert code == 143 and err == "ticket-queue: terminated by SIGTERM\n"
+    body = json.loads(out)
+    validate_against("cli/claim-batch.json", body)
+    assert outcomes(body) == [("AB-1", "ok"), ("AB-2", "unavailable/None")]  # AB-3 not attempted
+    assert (body["succeeded"], body["failed"], body["complete"]) == (1, 1, False)
+    assert_only_first_renewed(first)
+
+
+def test_an_unexpected_exception_in_a_later_key_stops_the_run_and_keeps_the_earlier_keys(
+    capsys: pytest.CaptureFixture[str],
+    cfg: Path,
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hold("AB-1", "AB-2", "AB-3")
+    live(fakebin, good("AB-1"), good("AB-2"), good("AB-3"))
+    first = claim_rows()
+    fail_second_output(monkeypatch, RuntimeError("secret detail"))
+    code, out, err = run(capsys, cfg, "claim", *renew("AB-1", "AB-2", "AB-3"), "--json")
+    assert code == 12 and "secret detail" not in out + err
+    body = json.loads(out)
+    validate_against("cli/claim-batch.json", body)
+    assert outcomes(body) == [("AB-1", "ok"), ("AB-2", "internal/None")]
+    assert body["results"][1]["error"]["message"] == "internal error (RuntimeError)"
+    assert (body["succeeded"], body["failed"], body["complete"]) == (1, 1, False)
+    assert body["errors"][0]["details"]["failed"] == ["AB-2"]
+    assert_only_first_renewed(first)  # AB-2 rolled back, AB-3 not run
+
+
+def test_an_internal_error_code_stops_the_run_after_that_key(
+    capsys: pytest.CaptureFixture[str],
+    cfg: Path,
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hold("AB-1", "AB-2", "AB-3")
+    live(fakebin, good("AB-1"), good("AB-2"), good("AB-3"))
+    first = claim_rows()
+    fail_second_output(monkeypatch, TqError("internal", "the log is full"))
+    code, out, _ = run(capsys, cfg, "claim", *renew("AB-1", "AB-2", "AB-3"), "--json")
+    assert code == 12
+    body = json.loads(out)
+    validate_against("cli/claim-batch.json", body)
+    assert outcomes(body) == [("AB-1", "ok"), ("AB-2", "internal/None")]
+    assert body["complete"] is False
+    assert_only_first_renewed(first)
 
 
 # --- dry run ---------------------------------------------------------------------------------

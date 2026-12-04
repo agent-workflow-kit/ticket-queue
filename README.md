@@ -28,7 +28,7 @@ Bundles a Claude Code plugin named `ticket-queue` in `plugin/` with the default 
 Specified in [docs/interface.md](docs/interface.md#commands).
 
 - `ticket-queue refresh`, `list`, `show`, `why`, `next [--claim]`
-- `ticket-queue claim` (`claim KEY... --renew` renews several claims, one transaction each), `release [--failed]`, `claims`
+- `ticket-queue claim` (`claim KEY... --renew` renews several claims, one transaction each; a script reads `results[].ok` and `error.code`, since exit 12 does not say which keys failed or whether a retry helps), `release [--failed]`, `claims`
 - `ticket-queue pin`, `unpin`, `move`, `skip`, `unskip`
 - `ticket-queue rerank`
 - `ticket-queue boards`, `validate [--probe]`, `cron install|uninstall`, `export`, `prune`, `browse`

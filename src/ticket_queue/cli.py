@@ -240,7 +240,7 @@ def _args_claim(p: argparse.ArgumentParser) -> None:
         nargs="+",
         action=_KeyList,
         type=_TICKET,
-        help="KEY or <site>:KEY; several KEYs (at most 100 distinct) need --renew",
+        help="KEY or <site>:KEY; several KEYs (adjacent, at most 100 distinct) need --renew",
     )
     _add_claim_options(p)
     p.add_argument("--renew", action="store_true", help="renew only (several KEYs: each its own)")

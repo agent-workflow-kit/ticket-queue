@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "ticket-queue/cli/claim-batch.json",
   "title": "claim KEY KEY... --renew --json",
-  "description": "The output of a renewal of several keys (two or more KEY arguments; one KEY keeps claim.json). results holds one entry per distinct key in first-occurrence order; each key is its own transaction, so a failure never undoes or stops another key. An entry that succeeded carries the whole claim.json object as result; one that failed carries the error body the single form would have printed. The exit code is 0 when every key succeeded and 12 (partial_results) otherwise, with this object attached. A signal that arrives between two keys stops the run: results then holds only the keys processed and complete is false.",
+  "description": "The output of a renewal of several keys (two or more KEY arguments; one KEY keeps claim.json). results holds one entry per distinct key in first-occurrence order; each key is its own transaction, so a failure never undoes or stops another key. An entry that succeeded carries the whole claim.json object as result; one that failed carries the error body the single form would have printed. The exit code is 0 when every key succeeded and 12 (partial_results) otherwise, with this object attached. complete is true when every distinct key was processed (failed ones included); a signal after a committed key, or an internal error, ends the run after that key: results then holds only the keys processed and complete is false.",
   "type": "object",
   "properties": {
     "results": {

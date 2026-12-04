@@ -162,8 +162,7 @@ def test_a_batch_renewal_sees_a_concurrent_renewal_of_a_later_key(
     }
     live(fakebin, good("AB-1"), good("AB-2"), responses=[gated])
     batch = start(
-        ["--config", str(cfg), "claim", "AB-1", "AB-2", "--holder", "h", "--renew", "--ttl", "5h"]
-        + ["--json"]
+        ["--config", str(cfg), "claim", "AB-1", "AB-2", "--holder", "h", "--renew", "--json"]
     )
     try:
         fakebin.wait_gated("ticketctl", count=1)
@@ -182,5 +181,41 @@ def test_a_batch_renewal_sees_a_concurrent_renewal_of_a_later_key(
     body = json.loads(out)
     assert [(r["key"], r["ok"]) for r in body["results"]] == [("AB-1", True), ("AB-2", True)]
     assert all(r["result"]["renewed"] for r in body["results"])
-    # the batch ran after the other renewal, so its ttl won, and no claim was lost or duplicated
-    assert {r["key"]: r["ttl_s"] for r in claim_rows()} == {"AB-1": 18000, "AB-2": 18000}
+    # a plain renewal keeps the stored ttl: the batch read AB-2's row after the other process
+    # wrote 2h (a stale snapshot would have written back 600), and no claim was lost or duplicated
+    assert {r["key"]: r["ttl_s"] for r in claim_rows()} == {"AB-1": 600, "AB-2": 7200}
+
+
+def test_a_sigterm_after_the_first_key_committed_lets_the_key_in_flight_finish(
+    tmp_path: Path, fakebin: FakeBins
+) -> None:
+    cfg = config_file(tmp_path)
+    for key in ("AB-1", "AB-2", "AB-3"):
+        seed_ok(key)
+        add_claim(key, holder="h", ttl=timedelta(minutes=10))
+    before = {r["key"]: r for r in claim_rows()}
+    gated = {  # only the live read of AB-2 blocks, after AB-1 committed
+        "match": ["get", "AB-2"],
+        "gate": True,
+        "stdout": {"tickets": [good("AB-2")], "errors": []},
+        "unchecked": True,
+        "times": 1,
+    }
+    live(fakebin, good("AB-1"), good("AB-2"), good("AB-3"), responses=[gated])
+    batch = start(
+        ["--config", str(cfg), "claim", "AB-1", "AB-2", "AB-3", "--holder", "h", "--renew"]
+        + ["--ttl", "5h", "--json"]
+    )
+    try:
+        fakebin.wait_gated("ticketctl", count=1)
+        batch.send_signal(signal.SIGTERM)  # the recorded Popen of this test
+    finally:
+        fakebin.open_gate("ticketctl")
+    ((code, out, err),) = finish([batch])
+    assert code == 143 and "terminated by SIGTERM" in err
+    body = json.loads(out)
+    assert [(r["key"], r["ok"]) for r in body["results"]] == [("AB-1", True), ("AB-2", True)]
+    assert body["complete"] is False and body["failed"] == 0
+    after = {r["key"]: r for r in claim_rows()}
+    assert after["AB-1"]["ttl_s"] == after["AB-2"]["ttl_s"] == 18000
+    assert after["AB-3"] == before["AB-3"]  # never reached
