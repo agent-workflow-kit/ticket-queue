@@ -24,7 +24,7 @@ the order is computed, so ``list``, ``show``, ``why``, ``next`` and ``claim`` al
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cached_property
@@ -126,6 +126,27 @@ class View:
     def ranked(self) -> list[Ranked]:
         """The full order of the loaded set, the ineligible tail included."""
         return self.head + rank_tail(len(self.head), self.rest)
+
+    def ranked_where(self, keep: Callable[[Joined], bool]) -> list[Ranked]:
+        """The part of ``ranked`` whose ticket's store facts ``keep`` accepts, in the same order.
+
+        The tail is filtered before it is sorted, so only the kept tickets are scored and sorted
+        (``list --skipped`` and ``--claimed`` keep a few of a large pool). A live claim or skip
+        fails a hard rule, so those tickets have no position and the head is neither scored nor
+        sorted for them; a ``keep`` that accepts a candidate takes the full head instead (same
+        result, only slower). The kept tail entries start their ``order`` at the size of the head,
+        so ``order`` still rises along the list (it is not the index in the full ``ranked``).
+        """
+        kept_rest = [c for c in self.rest if keep(self.joined[(c.ticket.site, c.ticket.key)])]
+        positioned = len(self.candidates) - len(self.rest)
+        if any(
+            c.positioned and keep(self.joined[(c.ticket.site, c.ticket.key)])
+            for c in self.candidates
+        ):
+            head = [r for r in self.head if keep(self.of(r))]
+        else:
+            head = []
+        return head + rank_tail(positioned, kept_rest)
 
     def rerank_ref(self, r: Ranked) -> tuple[rerank_apply.Ref, rerank_results.Stored] | None:
         """The result's say about this ticket (and the result), when it names it."""
