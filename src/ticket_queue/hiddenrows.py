@@ -19,6 +19,9 @@ def hidden_among(
     (D-34)."""
     out: set[tuple[str, str]] = set()
     for site, key in idents:
+        if model.is_undecodable(site, key):  # no key names it: damaged, fail closed (D-35)
+            out.add((site, key))
+            continue
         try:
             stored = model.load_ticket(conn, site, key)
         except model.UnreadableRow:

@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from . import gateway, grammars, logs
+from . import gateway, grammars, logs, model
 from .config import Config
 from .config_model import HookEntry, Hooks
 from .exitcodes import TqError
@@ -381,12 +381,20 @@ def _drop_row(tx: Tx, cfg: Config, row: sqlite3.Row | tuple[Any, ...]) -> None:
     _log_final(tx, cfg, event_id, hook, int(attempts), final=True, exit=None, timed_out=False)
 
 
+def purge_damaged(tx: Tx) -> None:
+    """Delete, silently and by ``rowid``, the events whose id, hook or entry hash is not UTF-8
+    (D-35): no hook is run for them, no record is written, and no update by name could find them."""
+    ids = model.damaged_rowids(tx.conn, "events", ("event_id", "hook", "entry_cmd_sha256"))
+    tx.conn.executemany("DELETE FROM events WHERE rowid = ?", [(r,) for r in ids])
+
+
 def expire(tx: Tx, cfg: Config, *, limit: int | None = None, dry_run: bool = False) -> int:
     """Delete the undelivered events older than ``retention.events``, each with a final record.
 
     Shared by the delivery phase and ``prune`` (one deletion path). ``limit`` bounds the rows of
     one call; ``dry_run`` only counts (no row is deleted and no record is written).
     """
+    purge_damaged(tx)
     cutoff = format_ts(tx.store.now - grammars.parse_duration(cfg.retention.events))
     sql = (
         "SELECT event_id, entry_cmd_sha256, hook, attempts FROM events "

@@ -108,6 +108,8 @@ def claims(ctx: Context) -> Outcome:
             by_ident = view.by_ident()
             rules = HiddenRules(projects=cfg.hidden.projects, labels=cfg.hidden.labels)
             for ident in chosen:
+                if model.is_undecodable(*ident):
+                    continue  # a damaged row names no ticket: omitted, like a damaged pin (D-35)
                 # a row-less claim is hidden when its project is (no labels are known)
                 if (
                     ident in view.hidden

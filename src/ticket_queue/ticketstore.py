@@ -37,7 +37,7 @@ import sqlite3
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import grammars, model, render
 from .exitcodes import TqError
@@ -438,38 +438,47 @@ def delete_tickets(tx: Tx, site: str, keys: Iterable[str]) -> int:
     return total
 
 
+class MemberRow(NamedTuple):
+    """A ``board_members`` row; ``rowid`` names it when a column is not UTF-8 (D-35)."""
+
+    site: str
+    key: str
+    board: str
+    rowid: int
+
+
 def foreign_members(
     conn: sqlite3.Connection, enabled: Collection[str], limit: int
-) -> list[tuple[str, str, str]]:
-    """Up to ``limit`` member rows ``(site, key, board)`` of a board not in ``enabled``."""
+) -> list[MemberRow]:
+    """Up to ``limit`` member rows of a board not in ``enabled``."""
     marks = ",".join("?" * len(enabled))
     rows = conn.execute(
-        "SELECT site, key, board FROM board_members "
+        "SELECT site, key, board, rowid FROM board_members "
         f"WHERE board NOT IN ({marks}) ORDER BY site, key, board LIMIT ?",  # noqa: S608
         [*sorted(enabled), limit],
     )
-    return [(r[0], r[1], r[2]) for r in rows]
+    return [MemberRow(*r) for r in rows]
 
 
-def orphan_members(conn: sqlite3.Connection, limit: int) -> list[tuple[str, str, str]]:
+def orphan_members(conn: sqlite3.Connection, limit: int) -> list[MemberRow]:
     """Up to ``limit`` member rows whose ticket row is gone."""
     rows = conn.execute(
-        "SELECT site, key, board FROM board_members m WHERE NOT EXISTS "
+        "SELECT site, key, board, rowid FROM board_members m WHERE NOT EXISTS "
         "(SELECT 1 FROM tickets t WHERE t.site = m.site AND t.key = m.key) "
         "ORDER BY site, key, board LIMIT ?",
         (limit,),
     )
-    return [(r[0], r[1], r[2]) for r in rows]
+    return [MemberRow(*r) for r in rows]
 
 
-def delete_member_rows(tx: Tx, rows: Iterable[tuple[str, str, str]]) -> int:
-    """Delete exactly these ``(site, key, board)`` member rows (prune); returns the count."""
+def delete_member_rows(tx: Tx, rows: Iterable[MemberRow]) -> int:
+    """Delete exactly these member rows (prune); returns the count.
+
+    By ``rowid``: a row whose ``site``, ``key`` or ``board`` is not UTF-8 has no name to match.
+    """
     total = 0
-    for site, key, board in rows:
-        total += tx.conn.execute(
-            "DELETE FROM board_members WHERE site = ? AND key = ? AND board = ?",
-            (site, key, board),
-        ).rowcount
+    for row in rows:
+        total += tx.conn.execute("DELETE FROM board_members WHERE rowid = ?", (row.rowid,)).rowcount
     return total
 
 
@@ -513,7 +522,8 @@ def requested_keys(conn: sqlite3.Connection, site: str, key: str) -> list[str]:
         "SELECT alias_key FROM aliases WHERE site = ? AND key = ? ORDER BY rowid DESC LIMIT ?",
         (site, key, REQUESTED_KEYS_MAX),
     )
-    return sorted(str(r[0]) for r in rows)
+    # an alias that is not UTF-8 names nothing and is never shown (D-35)
+    return sorted(str(r[0]) for r in rows if not model.is_undecodable(r[0]))
 
 
 def _merge_claims(tx: Tx, site: str, old: str, new: str, now: str, res: WriteResult) -> None:

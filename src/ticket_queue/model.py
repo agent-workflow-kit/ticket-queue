@@ -42,6 +42,77 @@ class UnreadableRow(ValueError):
     hidden: bool = False
 
 
+UNDECODABLE_PREFIX = "\x00"
+
+
+def tolerant_text(raw: bytes) -> str:
+    """Decode a stored TEXT value; one that is not valid UTF-8 never raises (D-35).
+
+    Valid UTF-8 decodes as SQLite's default does. Anything else becomes the value's bytes as
+    backslash escapes behind a NUL: no key, board, timestamp or JSON text can equal or parse as it
+    (a leading NUL is not JSON, not a timestamp, and no stored identifier starts with one), so a
+    reader that cannot make sense of a damaged value treats it as it treats any other value it
+    cannot make sense of, instead of dying on ``sqlite3.OperationalError``.
+    """
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return UNDECODABLE_PREFIX + raw.decode("utf-8", "backslashreplace")
+
+
+def is_undecodable(*values: object) -> bool:
+    """Whether any of ``values`` is text ``tolerant_text`` made of bytes that were not UTF-8.
+
+    Such a site, key or board names nothing: a row that holds one is damaged, never shown, and
+    handled like a row of a hidden ticket (silent, fail closed, D-35).
+    """
+    return any(isinstance(v, str) and v.startswith(UNDECODABLE_PREFIX) for v in values)
+
+
+def damaged_rowids(conn: sqlite3.Connection, table: str, columns: tuple[str, ...]) -> list[int]:
+    """The ``rowid`` of every row of ``table`` whose identifying ``columns`` hold damaged text.
+
+    No string names such a row (the escaped text never equals the stored bytes), so the caller
+    deletes it by ``rowid``, silently: no record, no event, not counted (D-35). ``table`` and
+    ``columns`` are constants of the caller.
+    """
+    if not _may_be_damaged(conn, table, columns):
+        return []
+    rows = conn.execute(f"SELECT rowid, {', '.join(columns)} FROM {table}").fetchall()  # noqa: S608
+    return [r[0] for r in rows if is_undecodable(*r[1:])]
+
+
+def _may_be_damaged(conn: sqlite3.Connection, table: str, columns: tuple[str, ...]) -> bool:
+    """False only when no row of ``table`` can hold damaged text in ``columns``: one pass in C.
+
+    A TEXT value is damaged (``is_undecodable``) when its bytes are not UTF-8 or it starts with a
+    NUL. Every value of every column is joined by 0x1f into one BLOB (which the connection's text
+    factory does not touch) and decoded once; 0x1f is ASCII, so it ends any pending multibyte
+    sequence and never makes bytes valid or invalid, and every value but the first follows one.
+    A NULL column joins as an empty string. The probe errs only towards "maybe": a BLOB or other
+    non-TEXT value that is not UTF-8, or a value holding 0x1f then NUL, makes it say so (the
+    caller then scans row by row, which is what decides). A result too big for SQLite to build is
+    "maybe" too.
+    """
+    joined = " || x'1f' || ".join(f"coalesce({c}, '')" for c in columns)
+    try:
+        row = conn.execute(
+            f"SELECT CAST(group_concat({joined}, x'1f') AS BLOB) FROM {table}"  # noqa: S608
+        ).fetchone()
+    except (sqlite3.DataError, sqlite3.OperationalError):  # "string or blob too big"
+        return True
+    if row[0] is None:
+        return False
+    data = bytes(row[0])
+    if data.startswith(b"\x00") or b"\x1f\x00" in data:
+        return True
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return False
+
+
 def ident_text(raw: Any) -> str:
     """A ``site`` or ``key`` column read as ``CAST(.. AS BLOB)``, as text that never raises.
 
