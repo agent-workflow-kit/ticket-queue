@@ -442,7 +442,7 @@
       "items": {
         "$ref": "#/$defs/saved_view"
       },
-      "description": "Saved named views of browse. The loader reads this key leniently: an entry that does not match saved_view (and a duplicate name, ignoring case, or a view past the 50th) is skipped with a note, never an error, so a bad view cannot stop a command. The lists of config.yaml and of every drop-in add up; the TUI writes only config.d/50-views.yaml."
+      "description": "Saved named views of browse. The loader reads this key leniently: an entry that does not match saved_view (and a duplicate name, ignoring case, or a view past the 50th) is skipped with a note, never an error, so a bad view cannot stop a command. Also tolerated at runtime although schema-invalid: `views: null` (ignored), a value that is not a list (one note, skipped) and entries past the 200th (one note, not read). The lists of config.yaml and of every drop-in add up; the TUI writes only config.d/50-views.yaml."
     }
   },
   "additionalProperties": false,
@@ -812,7 +812,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 40,
-          "description": "Letters and digits of any script, and space, '.', '_' and '-' inside; starts and ends with a letter or digit; unique ignoring case. The loader checks the character rule, which a portable pattern cannot express."
+          "description": "Letters and digits of any script, and space, '.', '_' and '-' inside; combining marks are allowed after the first character; starts with a letter or digit and ends with a letter, digit or combining mark; unique ignoring case. The loader checks the character rule, which a portable pattern cannot express."
         },
         "query": {
           "type": "string",

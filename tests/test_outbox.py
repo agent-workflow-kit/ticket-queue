@@ -11,6 +11,7 @@ import pytest
 from ticket_queue import gateway, logs, outbox
 from ticket_queue.store import Store
 
+from . import procguard
 from .helpers import DeadlineClock, file_text, validate_against, wait_until
 from .manualhelpers import events
 from .outboxhelpers import (
@@ -296,7 +297,9 @@ def test_a_child_holding_the_pipes_is_killed_with_the_group(tmp_path: Path) -> N
     assert report.delivered == 1 and dead
 
 
-def test_an_async_entry_counts_as_delivered_once_started_and_is_not_retried(tmp_path: Path) -> None:
+def test_an_async_entry_counts_as_delivered_once_started_and_is_not_retried(
+    tmp_path: Path, process_launches: procguard.Launches
+) -> None:
     gate = tmp_path / "ran"
     cfg = hooks_cfg(post_claim=[{"cmd": f"cat > {gate}; exit 1", "async": True}])
     enqueue_claim(cfg)
@@ -304,6 +307,11 @@ def test_an_async_entry_counts_as_delivered_once_started_and_is_not_retried(tmp_
     assert report.delivered == 1 and rows()[0]["delivered_at"]
     wait_until("the async hook to write its payload", lambda: file_text(gate) != "")
     assert json.loads(gate.read_text())["hook"] == "post-claim"
+    # the child writes the file and then exits 1: wait for that exit so the teardown finds no child
+    wait_until(
+        "the async hook child to exit",
+        lambda: all(item.popen.poll() is not None for item in process_launches.items),
+    )
     assert outbox.deliver(cfg).attempted == 0 and records() == []
 
 

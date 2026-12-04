@@ -504,3 +504,63 @@ def test_the_hidden_check_can_fail_without_the_hidden_rule(tmp_path: Path) -> No
         return [r.key for r in app.state.rows]
 
     assert drive(ctx_with(tmp_path, extra), scenario) == ["SECRET-1"]
+
+
+def other_drop(tmp_path: Path, name: str, text: str) -> None:
+    d = tmp_path / "config.d"
+    d.mkdir(mode=0o700, exist_ok=True)
+    (d / name).write_text(text)
+    (d / name).chmod(0o600)
+
+
+def test_a_save_that_another_file_shadows_meanwhile_is_not_reported_as_saved(
+    tmp_path: Path,
+) -> None:
+    pool()
+
+    async def scenario(app: BrowseApp, pilot: Pilot[Any]) -> list[str]:
+        panel = await open_panel(app, pilot)
+        panel.query_one("#q", Input).value = "mine"
+        await idle(app, pilot)
+        panel.set_focus(None)
+        # a view of this name appears in an earlier file after the app loaded its views
+        other_drop(tmp_path, "10-late.yaml", "views:\n  - {name: Late, query: blocked}\n")
+        await save_as(app, pilot, panel, "late")
+        return [app.message]
+
+    (message,) = drive(ctx_with(tmp_path, ""), scenario)
+    assert "saved but not active" in message
+
+
+def test_a_rename_that_another_file_shadows_is_not_reported_as_renamed(tmp_path: Path) -> None:
+    pool()
+    other_drop(tmp_path, "50-views.yaml", "views:\n  - {name: One, query: mine}\n")
+
+    async def scenario(app: BrowseApp, pilot: Pilot[Any]) -> str:
+        await open_picker(app, pilot)
+        other_drop(tmp_path, "10-late.yaml", "views:\n  - {name: Uno, query: blocked}\n")
+        await pilot.press("r")
+        await wait_until(app, pilot, lambda: isinstance(app.screen, NamePrompt), "prompt")
+        app.screen.query_one("#name", Input).value = "Uno"
+        await pilot.press("enter")
+        await wait_until(app, pilot, lambda: isinstance(app.screen, ViewsScreen), "picker")
+        return picker_text(app)
+
+    assert "renamed to 'Uno' but not active" in drive(ctx_with(tmp_path, ""), scenario)
+
+
+def test_a_save_whose_reload_fails_says_so(tmp_path: Path) -> None:
+    pool()
+
+    async def scenario(app: BrowseApp, pilot: Pilot[Any]) -> str:
+        panel = await open_panel(app, pilot)
+        panel.query_one("#q", Input).value = "mine"
+        await idle(app, pilot)
+        panel.set_focus(None)
+        other_drop(tmp_path, "51-broken.yaml", "views: [unclosed\n")
+        await save_as(app, pilot, panel, "Fine")
+        return app.message
+
+    message = drive(ctx_with(tmp_path, ""), scenario)
+    assert "not active" in message and "reloaded" in message
+    assert "Fine" in own_file(tmp_path).read_text()

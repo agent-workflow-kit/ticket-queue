@@ -45,6 +45,7 @@ class View:
 class ViewSet:
     views: tuple[View, ...] = ()
     notes: tuple[str, ...] = field(default=())
+    skipped: int = 0  # entries skipped (a list that is not a list counts 1); notes are capped
 
     def find(self, name: str) -> View | None:
         key = fold(name)
@@ -54,7 +55,7 @@ class ViewSet:
         """One line for the status line and ``validate`` (empty when nothing was skipped)."""
         if not self.notes:
             return ""
-        skipped = len(self.notes)
+        skipped = max(self.skipped, 1)
         more = "" if skipped == 1 else f" (+{skipped - 1} more)"
         return f"views: skipped {skipped}: {self.notes[0]}{more}"
 
@@ -72,19 +73,27 @@ def name_problem(name: object) -> str | None:
     """Why ``name`` is not a valid view name (None when it is).
 
     1 to 40 characters; letters and digits of any script, plus space, ``.``, ``_`` and ``-``
-    inside; it starts and ends with a letter or digit. Control, format and invisible characters
-    are never letters or digits, so they cannot appear.
+    inside; it starts with a letter or digit and ends with a letter, digit or combining mark;
+    combining marks are allowed after the first character. Control, format and invisible
+    characters (zero-width joiners included) are none of these, so they cannot appear.
     """
     if not isinstance(name, str):
         return "name must be text"
     name = normal(name)
     if not 1 <= len(name) <= NAME_MAX:
         return f"name must be 1 to {NAME_MAX} characters"
-    if not (name[0].isalnum() and name[-1].isalnum()):
-        return "name must start and end with a letter or digit"
-    if not all(c.isalnum() or c in NAME_PUNCTUATION for c in name):
-        return "name may hold letters, digits, space, '.', '_' and '-' only"
+    if _kind(name[0]) not in "LN":
+        return "name must start with a letter or digit"
+    if _kind(name[-1]) not in "LNM":
+        return "name must end with a letter or digit"
+    if not all(_kind(c) in "LNM" or c in NAME_PUNCTUATION for c in name):
+        return "name may hold letters, digits, combining marks, space, '.', '_' and '-' only"
     return None
+
+
+def _kind(char: str) -> str:
+    """The major Unicode category of ``char``: L letter, N number, M mark, others."""
+    return unicodedata.category(char)[0]
 
 
 def query_problem(query: object, *, detail: bool = True) -> str | None:
@@ -120,8 +129,11 @@ def build(layers: Sequence[tuple[str, Any]]) -> ViewSet:
     views: list[View] = []
     notes: list[str] = []
     seen: set[str] = set()
+    skipped = 0
 
     def note(text: str) -> None:
+        nonlocal skipped
+        skipped += 1
         if len(notes) < NOTES_MAX:
             notes.append(text)
 
@@ -148,4 +160,5 @@ def build(layers: Sequence[tuple[str, Any]]) -> ViewSet:
                 views.append(View(name, entry["query"], source))
         if len(raw) > ENTRIES_MAX:
             note(f"{source}: only the first {ENTRIES_MAX} entries of views are read")
-    return ViewSet(tuple(views), tuple(notes))
+            skipped += len(raw) - ENTRIES_MAX - 1  # the note counted one; the rest are entries
+    return ViewSet(tuple(views), tuple(notes), skipped)

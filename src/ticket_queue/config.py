@@ -439,14 +439,19 @@ def read_layers(main: Path, *, explicit: bool) -> list[tuple[str, dict[str, Any]
     return out
 
 
-def reload_views(config: Config) -> views_mod.ViewSet:
-    """Read the saved views again (after the TUI wrote its drop-in); the old set on any failure."""
+def reload_views(config: Config, *, strict: bool = False) -> views_mod.ViewSet:
+    """Read the saved views again (after the TUI wrote its drop-in).
+
+    On a failure the old set is returned, or ``TqError`` is raised with ``strict``.
+    """
     main = config.config_file
     if main is None:
         return config.saved_views
     try:
         layers = read_layers(main, explicit=False)
     except TqError:
+        if strict:
+            raise
         return config.saved_views
     fresh = views_mod.build(
         [(label, layer["views"]) for label, layer in layers if "views" in layer]

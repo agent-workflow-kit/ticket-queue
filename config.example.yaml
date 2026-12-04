@@ -106,7 +106,6 @@ browse:
 # digits, space . _ -; unique ignoring case) and a one-line query (the `list --query` grammar). The lists of
 # this file and of every config.d drop-in add up; the TUI writes only config.d/50-views.yaml. An invalid
 # entry is skipped with a note (shown by the TUI and by `validate`), never an error.
-views: []
 # views:
 #   - {name: "My open work", query: "mine AND NOT blocked ORDER BY score DESC"}
 

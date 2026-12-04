@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,7 @@ import yaml
 
 from .. import config, views
 from ..exitcodes import TqError
-from ..yamlsafe import YamlRefused, load_yaml
+from ..yamlsafe import _RESOLVERS, YamlRefused, load_yaml
 from . import safefs
 
 NAME = "50-views.yaml"
@@ -37,6 +38,25 @@ LOCK = ".50-views.lock"
 
 class ViewsFileError(Exception):
     """A views change was refused or failed; the message is safe to show."""
+
+
+_NON_TEXT = re.compile("|".join(f"(?:{pattern})" for _name, pattern, _first in _RESOLVERS))
+
+
+class _Dumper(yaml.SafeDumper):
+    """A safe dumper that quotes every string the strict loader would not read back as text.
+
+    PyYAML leaves ``1e3`` or ``0o17`` plain (its own resolver wants a dot or only knows 0o as
+    text), but the project's loader reads them as numbers.
+    """
+
+
+def _represent_str(dumper: yaml.SafeDumper, data: str) -> yaml.ScalarNode:
+    style = '"' if _NON_TEXT.fullmatch(data) else None
+    return dumper.represent_scalar("tag:yaml.org,2002:str", data, style=style)
+
+
+_Dumper.add_representer(str, _represent_str)
 
 
 def _read(dir_fd: int, directory: Path) -> dict[str, Any]:
@@ -63,12 +83,16 @@ def _entries(doc: dict[str, Any]) -> list[Any]:
 
 
 def _index(entries: list[Any], name: str) -> int | None:
+    """The first *valid* entry named ``name``: an entry the loader skips is never the target."""
     key = views.fold(name)
     for i, entry in enumerate(entries):
-        if isinstance(entry, dict) and isinstance(entry.get("name"), str):
-            if views.fold(entry["name"]) == key:
-                return i
+        if views.entry_problem(entry) is None and views.fold(entry["name"]) == key:
+            return i
     return None
+
+
+def _valid_count(entries: list[Any]) -> int:
+    return sum(views.entry_problem(e) is None for e in entries)
 
 
 def _modify(directory: Path | None, change: Callable[[list[Any]], None]) -> None:
@@ -97,7 +121,9 @@ def _modify(directory: Path | None, change: Callable[[list[Any]], None]) -> None
         entries = _entries(doc)
         change(entries)
         doc["views"] = entries
-        body = yaml.safe_dump(doc, default_flow_style=False, sort_keys=False, allow_unicode=True)
+        body = yaml.dump(
+            doc, Dumper=_Dumper, default_flow_style=False, sort_keys=False, allow_unicode=True
+        )
         data = body.encode("utf-8")
         if len(data) > config.CONFIG_FILE_MAX:
             raise ViewsFileError(
@@ -132,15 +158,18 @@ def _check_new(name: str, query: str | None) -> None:
 def add(
     directory: Path | None, name: str, query: str, *, taken: frozenset[str] = frozenset()
 ) -> None:
-    """Add a view. ``taken`` holds the folded names other files define (a name must be new)."""
+    """Add a view. ``taken`` holds the folded names other files define (a name must be new; they
+    also count against the 50 views cap)."""
     _check_new(name, query)
     name = views.normal(name)
 
     def change(entries: list[Any]) -> None:
         if _index(entries, name) is not None or views.fold(name) in taken:
             raise ViewsFileError("a view with this name already exists")
-        if len(entries) >= views.VIEWS_MAX:
+        if len(taken) + _valid_count(entries) >= views.VIEWS_MAX:
             raise ViewsFileError(f"at most {views.VIEWS_MAX} views")
+        if len(entries) >= views.ENTRIES_MAX:
+            raise ViewsFileError(f"{NAME} already holds {views.ENTRIES_MAX} entries")
         entries.append({"name": name, "query": query})
 
     _modify(directory, change)

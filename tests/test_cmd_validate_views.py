@@ -35,7 +35,7 @@ def test_a_skipped_view_fails_the_views_check_with_one_line_and_exit_12(
     body = json.loads(out)
     check = next(c for c in body["checks"] if c["name"] == "views")
     assert code == 12 and check["ok"] is False
-    assert check["message"].startswith("views: skipped 2: config.yaml views[2]:")
+    assert check["message"].startswith("skipped 2: config.yaml views[2]:")
     assert check["message"].endswith("(+1 more)")
     validate_against("cli/validate.json", body)
 
@@ -47,3 +47,13 @@ def test_other_commands_are_not_blocked_by_a_bad_view(
     code, out, err = run(capsys, config, "boards", "--json")
     assert code == 0 and err == ""
     json.loads(out)
+
+
+def test_the_human_output_does_not_repeat_the_check_name(
+    tmp_path: Path, fakebin: FakeBins, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = write_config(tmp_path, BASE + "views: [5]\n")
+    code, out, _ = run(capsys, config, "validate")
+    assert code == 12
+    assert "FAIL views: skipped 1: config.yaml views[1]:" in out
+    assert "views: views:" not in out

@@ -313,3 +313,114 @@ def test_injection_shaped_text_is_data_in_the_file(tmp_path: Path) -> None:
     query = "text LIKE '%: {x}, !!python/object:os.system \"id\"%'"
     viewfile.add(d, "inj", query)
     assert [v.query for v in load_config(config).saved_views.views] == [query]
+
+
+def test_an_invalid_entry_is_never_the_target_of_rename_delete_or_a_duplicate_check(
+    tmp_path: Path,
+) -> None:
+    config = make(tmp_path)
+    d = load_config(config).dropin_dir
+    (config.parent / "config.d").mkdir(mode=0o700)
+    target(config).write_text(
+        "views:\n"
+        "  - {name: Foo, query: 'status ='}\n"  # invalid: the query does not parse
+        "  - {name: foo, query: mine}\n"
+        "  - {name: Bar, query: mine, extra: 1}\n"  # invalid: unknown key
+        "  - {name: bar, query: blocked}\n"
+    )
+    target(config).chmod(0o600)
+    viewfile.rename(d, "foo", "baz")
+    viewfile.delete(d, "bar")
+    viewfile.add(d, "Foo", "mine")  # no loaded view has this name
+    doc = load_yaml(target(config).read_text())
+    assert doc["views"] == [
+        {"name": "Foo", "query": "status ="},
+        {"name": "baz", "query": "mine"},
+        {"name": "Bar", "query": "mine", "extra": 1},
+        {"name": "Foo", "query": "mine"},
+    ]
+    assert names(config) == ["baz", "Foo"]
+
+
+def test_the_cap_counts_the_views_of_other_files(tmp_path: Path) -> None:
+    config = make(tmp_path)
+    d = load_config(config).dropin_dir
+    others = frozenset(f"other{i}" for i in range(49))
+    viewfile.add(d, "mine", "mine", taken=others)  # the 50th
+    with pytest.raises(viewfile.ViewsFileError, match="at most 50"):
+        viewfile.add(d, "one more", "mine", taken=others)
+    assert names(config) == ["mine"]
+
+
+def test_the_cap_ignores_invalid_entries_of_the_own_file(tmp_path: Path) -> None:
+    config = make(tmp_path)
+    d = load_config(config).dropin_dir
+    (config.parent / "config.d").mkdir(mode=0o700)
+    target(config).write_text("views:\n" + "  - 5\n" * 60)
+    target(config).chmod(0o600)
+    viewfile.add(d, "v", "mine")
+    assert names(config) == ["v"]
+
+
+@pytest.mark.parametrize("name", ["1e3", "5e-3", "0o17", "1E3", "123", "true", "1e3 x"])
+def test_names_the_strict_loader_would_read_as_numbers_are_quoted_and_saved(
+    tmp_path: Path, name: str
+) -> None:
+    config = make(tmp_path)
+    d = load_config(config).dropin_dir
+    viewfile.add(d, name, "mine")
+    viewfile.add(d, "after", "blocked")  # the file written first must not block the next add
+    assert names(config) == [name, "after"]
+
+
+def test_a_directory_of_another_owner_is_refused_and_nothing_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make(tmp_path)
+    d = config.parent / "config.d"
+    d.mkdir(mode=0o700)
+    monkeypatch.setattr(os, "geteuid", lambda: os.stat(d).st_uid + 1)
+    with pytest.raises(viewfile.ViewsFileError, match="not owned by you"):
+        viewfile.add(d, "v", "mine")
+    assert not target(config).exists()
+
+
+def test_a_views_file_of_another_owner_is_refused_and_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make(tmp_path)
+    d = load_config(config).dropin_dir
+    viewfile.add(d, "old", "mine")
+    before = target(config).read_bytes()
+    real = os.geteuid()
+    calls = {"n": 0}
+
+    def euid() -> int:
+        # the directory check comes first (its uid is real); every later check sees a stranger
+        calls["n"] += 1
+        return real if calls["n"] == 1 else real + 1
+
+    monkeypatch.setattr(os, "geteuid", euid)
+    with pytest.raises(viewfile.ViewsFileError):
+        viewfile.add(d, "new", "blocked")
+    monkeypatch.undo()
+    assert target(config).read_bytes() == before
+    assert not (target(config).parent / viewfile.TMP).exists()
+
+
+def test_a_dump_that_would_not_load_back_is_refused_and_nothing_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make(tmp_path)
+    d = load_config(config).dropin_dir
+    viewfile.add(d, "old", "mine")
+    before = target(config).read_bytes()
+    monkeypatch.setattr(viewfile, "load_yaml", lambda text: {"views": []})
+    with pytest.raises(viewfile.ViewsFileError, match="would not load back as written"):
+        viewfile.add(d, "new", "blocked")
+    monkeypatch.undo()
+    assert target(config).read_bytes() == before
+    assert sorted(p.name for p in target(config).parent.iterdir()) == [
+        ".50-views.lock",
+        "50-views.yaml",
+    ]

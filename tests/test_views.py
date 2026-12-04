@@ -133,7 +133,7 @@ def test_the_note_never_echoes_the_content() -> None:
         ]
     )
     # a parser message may name a position, never the hostile name; the name never appears
-    assert found.notes[0] == "config.yaml views[1]: name must start and end with a letter or digit"
+    assert found.notes[0] == "config.yaml views[1]: name must end with a letter or digit"
     assert "views[2]" in found.notes[1]
 
 
@@ -271,3 +271,66 @@ def test_the_views_example_in_the_schema_validates() -> None:
         {"views": "mine"},
     ):
         assert not Draft202012Validator(schema).is_valid(bad)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["हिन्दी", "สวัสดี", "كِتَاب", "q̃", "ãb"],
+)
+def test_names_with_combining_marks_after_the_first_character_are_accepted(name: str) -> None:
+    assert views.name_problem(name) is None
+
+
+@pytest.mark.parametrize("name", ["̃a", "a‍b", "a‌b", "a‍", "a "])
+def test_a_leading_mark_and_joiners_are_still_refused(name: str) -> None:
+    assert views.name_problem(name) is not None
+
+
+def test_the_message_for_a_name_starting_with_a_letter_does_not_blame_its_start() -> None:
+    assert "start" not in (views.name_problem("a-") or "")
+    assert "start" in (views.name_problem("-a") or "")
+
+
+def test_the_summary_counts_skipped_entries_not_the_capped_notes() -> None:
+    found = views.build([("config.yaml", [5] * 60)])
+    assert len(found.notes) == views.NOTES_MAX
+    assert found.summary() == (
+        "views: skipped 60: config.yaml views[1]: not a mapping with name and query (+59 more)"
+    )
+
+
+def test_the_summary_counts_entries_past_the_read_cap() -> None:
+    entries = [{"name": f"v{i}", "query": "mine"} for i in range(views.ENTRIES_MAX + 30)]
+    found = views.build([("config.yaml", entries)])
+    kept = len(found.views)
+    assert kept == views.VIEWS_MAX
+    assert found.skipped == len(entries) - kept
+    assert found.summary().startswith(f"views: skipped {len(entries) - kept}: ")
+
+
+def test_a_views_value_that_is_not_a_list_counts_one() -> None:
+    assert views.build([("config.yaml", "mine")]).summary().startswith("views: skipped 1: ")
+
+
+def test_the_example_config_loads_with_its_views_block_uncommented(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parent.parent
+    lines = (root / "config.example.yaml").read_text(encoding="utf-8").splitlines()
+    out: list[str] = []
+    live = False
+    for line in lines:
+        if line.startswith("# views:"):
+            live = True
+            out.append(line[2:])
+        elif live and line.startswith("#   - "):
+            out.append(line[2:])
+        else:
+            live = False
+            out.append(line)
+    text = "\n".join(out) + "\n"
+    assert "\nviews:\n  - {name:" in text and text.count("\nviews:") == 1
+    config = tmp_path / "config.yaml"
+    config.write_text(text, encoding="utf-8")
+    config.chmod(0o600)
+    cfg = load_config(config)
+    assert [v.name for v in cfg.saved_views.views] == ["My open work"]
+    assert cfg.saved_views.notes == ()

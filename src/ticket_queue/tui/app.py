@@ -919,9 +919,25 @@ class BrowseApp(App[int]):
             if v.source != views.OWN_SOURCE and views.fold(v.name) != views.fold(skip)
         )
 
-    def _views_changed(self, message: str) -> str:
-        self.views = config.reload_views(self.ctx.cfg)
-        text = _safe(message)
+    def _views_changed(self, message: str, took_effect: Callable[[views.ViewSet], bool]) -> str:
+        """Reload the views and say ``message`` only when ``took_effect`` holds for the new set.
+
+        The file was written, but another file may define the same name, the 50 views cap may be
+        reached or the reload may have failed: then the change is not active (a fixed reason, no
+        content).
+        """
+        try:
+            self.views = config.reload_views(self.ctx.cfg, strict=True)
+        except TqError:
+            text = _safe("view change written but not active: the views could not be reloaded")
+        else:
+            if took_effect(self.views):
+                text = _safe(message)
+            else:
+                text = _safe(
+                    f"{message} but not active: another file defines the name, "
+                    f"or the {views.VIEWS_MAX} views limit is reached"
+                )
         self.message = text
         self.redraw()
         return text
@@ -933,7 +949,10 @@ class BrowseApp(App[int]):
             message = _safe(f"view not saved: {exc}")
             self.message = message
         else:
-            message = self._views_changed(f"view {views.normal(name)!r} saved")
+            new = views.normal(name)
+            message = self._views_changed(
+                f"view {new!r} saved", lambda s: _own(s.find(new), query=query)
+            )
         show(message)
         self.redraw()
 
@@ -947,7 +966,11 @@ class BrowseApp(App[int]):
             viewfile.rename(self.ctx.cfg.dropin_dir, old, new, taken=self._others(old))
         except viewfile.ViewsFileError as exc:
             return _safe(f"not renamed: {exc}")
-        return self._views_changed(f"view {old!r} renamed to {views.normal(new)!r}")
+        renamed = views.normal(new)
+        return self._views_changed(
+            f"view {old!r} renamed to {renamed!r}",
+            lambda s: _own(s.find(renamed), query=found.query),
+        )
 
     def delete_view(self, name: str) -> str:
         found = self.views.find(name)
@@ -959,7 +982,16 @@ class BrowseApp(App[int]):
             viewfile.delete(self.ctx.cfg.dropin_dir, name)
         except viewfile.ViewsFileError as exc:
             return _safe(f"not deleted: {exc}")
-        return self._views_changed(f"view {name!r} deleted")
+        return self._views_changed(f"view {name!r} deleted", lambda s: not _own(s.find(name)))
+
+
+def _own(view: views.View | None, *, query: str | None = None) -> bool:
+    """Is ``view`` the one of our own drop-in (with ``query``, when given)?"""
+    return (
+        view is not None
+        and view.source == views.OWN_SOURCE
+        and (query is None or view.query == query)
+    )
 
 
 def run(

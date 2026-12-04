@@ -344,7 +344,8 @@ def _views_checks(cfg: Config) -> list[Check]:
     this is where a user finds out; nothing is added to the output when no view was skipped.
     """
     summary = cfg.saved_views.summary()
-    return [_check("views", False, summary)] if summary else []
+    # The check name already says "views"; the TUI status line keeps the full line.
+    return [_check("views", False, summary.removeprefix("views: "))] if summary else []
 
 
 def validate(ctx: Context) -> Outcome:
