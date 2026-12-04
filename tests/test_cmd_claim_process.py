@@ -7,11 +7,12 @@ import os
 import signal
 import subprocess
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 from .claimhelpers import FakeBins, claim_rows, config_file, good, live, sql
 from .helpers import clean_env
-from .readhelpers import seed_ok
+from .readhelpers import add_claim, seed_ok
 from .refreshhelpers import CONFIG as REFRESH_CONFIG
 from .refreshhelpers import seed_pool
 
@@ -141,3 +142,45 @@ def test_sigint_during_the_live_read_exits_130_and_writes_no_claim(
         finish([proc])
     assert code == 130
     assert claim_rows() == [] and sql("SELECT count(*) FROM claims") == [(0,)]
+
+
+def test_a_batch_renewal_sees_a_concurrent_renewal_of_a_later_key(
+    tmp_path: Path, fakebin: FakeBins
+) -> None:
+    cfg = config_file(tmp_path)
+    for key in ("AB-1", "AB-2"):
+        seed_ok(key)
+        add_claim(key, holder="h", ttl=timedelta(minutes=10))
+    # Only the batch's first live read (AB-1) is gated; the other process renews AB-2 and
+    # finishes while the batch is parked there, so the batch's own AB-2 renewal comes after it.
+    gated = {
+        "match": ["get"],
+        "gate": True,
+        "stdout": {"tickets": [good("AB-1")], "errors": []},
+        "unchecked": True,
+        "times": 1,
+    }
+    live(fakebin, good("AB-1"), good("AB-2"), responses=[gated])
+    batch = start(
+        ["--config", str(cfg), "claim", "AB-1", "AB-2", "--holder", "h", "--renew", "--ttl", "5h"]
+        + ["--json"]
+    )
+    try:
+        fakebin.wait_gated("ticketctl", count=1)
+        other = start(
+            ["--config", str(cfg), "claim", "AB-2", "--holder", "h", "--renew", "--ttl", "2h"]
+            + ["--json"]
+        )
+        ((code, out, err),) = finish([other])
+        assert code == 0, err
+        assert json.loads(out)["claim"]["ttl_s"] == 2 * 3600
+        assert {r["key"]: r["ttl_s"] for r in claim_rows()} == {"AB-1": 600, "AB-2": 7200}
+    finally:
+        fakebin.open_gate("ticketctl")
+    ((code, out, err),) = finish([batch])
+    assert code == 0, err
+    body = json.loads(out)
+    assert [(r["key"], r["ok"]) for r in body["results"]] == [("AB-1", True), ("AB-2", True)]
+    assert all(r["result"]["renewed"] for r in body["results"])
+    # the batch ran after the other renewal, so its ttl won, and no claim was lost or duplicated
+    assert {r["key"]: r["ttl_s"] for r in claim_rows()} == {"AB-1": 18000, "AB-2": 18000}

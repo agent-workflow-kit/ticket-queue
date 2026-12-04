@@ -23,12 +23,14 @@ The ``post-claim`` outbox event (a new claim, or a renewal that adds a label) is
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 from datetime import UTC, datetime
 from typing import Any
 
 from . import claims, liveread, manual, readview, render, ticketout, ticketstore
-from .cli import Context, Outcome, hold_signals, release_signals
-from .exitcodes import TqError
+from .cli import Context, Outcome, hold_signals, release_signals, signal_pending
+from .exitcodes import EXIT_OK, TqError, envelope
 from .model import load_ticket
 from .store import DEFAULT_BUSY_TIMEOUT_MS, Store, Tx
 
@@ -269,7 +271,8 @@ def _output(
     }
 
 
-def claim(ctx: Context) -> Outcome:
+def _run_one(ctx: Context) -> dict[str, Any]:
+    """One key: the claim output, or the refusal or failure as a ``TqError`` (steps 1 to 5)."""
     args = ctx.args
     ttl_s = claims.requested_ttl_s(ctx, args.ttl)  # a bad --ttl exits 2 before any read
     if args.renew and args.holder is None:
@@ -288,8 +291,11 @@ def claim(ctx: Context) -> Outcome:
     assert taken is not None
     if taken.refusal is not None:
         raise taken.refusal
-    data = taken.data
-    assert data is not None
+    assert taken.data is not None
+    return taken.data
+
+
+def _line(ctx: Context, data: dict[str, Any]) -> str:
     c = data["claim"]
     title = data["ticket"].get("title")
     verb = "renew" if data["renewed"] else "claim"
@@ -301,4 +307,69 @@ def claim(ctx: Context) -> Outcome:
     line += f" until {c['expires_at']}"
     if ctx.dry_run:
         line = f"dry run: would {line}"
-    return Outcome(data=data, text=render.sanitize_line(line) + "\n")
+    return render.sanitize_line(line)
+
+
+def _for_key(ctx: Context, key: str) -> Context:
+    args = copy.copy(ctx.args)
+    args.key = key
+    return dataclasses.replace(ctx, args=args)
+
+
+def _batch(ctx: Context) -> Outcome:
+    """``claim KEY KEY... --renew``: each distinct key in its own transaction, in input order.
+
+    A key fails exactly as ``claim KEY --renew`` would (the same error body); a failure neither
+    undoes an earlier key nor stops a later one. Exit 0 when all succeeded, else 12 with this
+    output. A signal held after a committed key ends the run once the keys so far are printed.
+    """
+    keys = list(dict.fromkeys(ctx.args.keys))
+    results: list[dict[str, Any]] = []
+    lines: list[str] = []
+    for key in keys:
+        one = _for_key(ctx, key)
+        try:
+            data = _run_one(one)
+        except TqError as err:
+            body = envelope(err)["error"]
+            results.append({"key": key, "ok": False, "error": body})
+            lines.append(render.sanitize_line(f"failed {key}: {_describe(body)}"))
+        else:
+            results.append({"key": key, "ok": True, "result": data})
+            lines.append(_line(one, data))
+        if signal_pending():
+            break
+    failed = [r["key"] for r in results if not r["ok"]]
+    complete = len(results) == len(keys) and not failed
+    errors: list[dict[str, Any]] = []
+    if failed:
+        errors.append(
+            {
+                "code": "partial_results",
+                "message": f"{len(failed)} of {len(keys)} renewals failed",
+                "reason": None,
+                "details": {"failed": failed},
+            }
+        )
+    data = {
+        "results": results,
+        "succeeded": len(results) - len(failed),
+        "failed": len(failed),
+        "warnings": [],
+        "complete": complete,
+        "errors": errors,
+        "dry_run": ctx.dry_run,
+    }
+    return Outcome(exit_code=EXIT_OK if complete else 12, data=data, text="\n".join(lines) + "\n")
+
+
+def _describe(body: dict[str, Any]) -> str:
+    code = body["code"] if body["reason"] is None else f"{body['code']}/{body['reason']}"
+    return f"{code}: {body['message']}"
+
+
+def claim(ctx: Context) -> Outcome:
+    if len(ctx.args.keys) > 1:
+        return _batch(ctx)
+    data = _run_one(ctx)
+    return Outcome(data=data, text=_line(ctx, data) + "\n")
