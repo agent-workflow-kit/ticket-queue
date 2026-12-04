@@ -103,5 +103,5 @@ Implements [interface.md](interface.md) (the single normative source) and [desig
 
 - **0.x**: stages 0 to 8, released as `feat` and `fix` commits (never `!` before 1.0).
 - **1.0** is reached when: the live suite has passed against a real ticketctl and a real `claude`; the macOS checklist is done; ticket-work uses `next --claim`, `claim --renew` and `release --failed` end to end; and the interface has been unchanged for a release.
-- **1.x** (additive): saved named views in the TUI; a `pre-claim` hook (a veto passes over that ticket for `next --claim` and exits 11 for `claim KEY`); a dollar cap on re-rank once claude-session reports cost reliably; board-membership and board-rank reads once ticketctl offers them; an install phase for the re-rank sandbox is not planned.
+- **1.x** (additive): saved named views in the TUI (done, D-37); a `pre-claim` hook (a veto passes over that ticket for `next --claim` and exits 11 for `claim KEY`); a dollar cap on re-rank once claude-session reports cost reliably; board-membership and board-rank reads once ticketctl offers them; an install phase for the re-rank sandbox is not planned.
 - **2.0**: another ticket source through a ticketctl provider, if ticketctl gains one; no ticket-queue change is expected beyond configuration.

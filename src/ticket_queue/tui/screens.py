@@ -8,12 +8,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen, Screen
 from textual.widgets import Button, Checkbox, Input
 
+from .. import views
 from ..exitcodes import TqError
 from . import bindings, queryform
 from .snapshot import Snapshot
@@ -265,6 +267,140 @@ class ConfirmScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class NamePrompt(ModalScreen[str | None]):
+    """One line for a view's name: enter confirms (the caller validates), escape cancels."""
+
+    BINDINGS = _binds(bindings.NAME)
+    DEFAULT_CSS = """
+    NamePrompt { align: center bottom; }
+    NamePrompt Input { width: 1fr; }
+    """
+
+    def __init__(self, current: str, placeholder: str) -> None:
+        super().__init__()
+        self._current = current
+        self._placeholder = placeholder
+
+    def compose(self) -> ComposeResult:
+        yield Input(value=self._current, placeholder=self._placeholder, id="name")
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self.dismiss(event.value)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class ViewsScreen(ModalScreen[str | None]):
+    """``v`` in the query panel: the saved views, one per line, a cursor and a message line.
+
+    ``enter`` dismisses with the highlighted view's query (the panel applies it); rename and
+    delete go through the app, which writes ``config.d/50-views.yaml`` and reloads the set.
+    """
+
+    BINDINGS = _binds(bindings.VIEWS)
+    DEFAULT_CSS = """
+    ViewsScreen { align: center top; }
+    ViewsScreen Vertical { width: 1fr; height: 1fr; }
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cursor = 0
+        self.message = ""
+        self._pending_delete = ""
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield TextBar("Saved views", style=BOLD)
+            yield LinesView([], id="list")
+            yield TextBar(id="vmsg")
+
+    def on_mount(self) -> None:
+        self.refresh_list()
+
+    @property
+    def names(self) -> list[str]:
+        return [v.name for v in self.app.saved_views().views]  # type: ignore[attr-defined]
+
+    def refresh_list(self) -> None:
+        found = self.app.saved_views()  # type: ignore[attr-defined]
+        self.cursor = max(0, min(self.cursor, len(found.views) - 1))
+        lines: list[str] = []
+        if not found.views:
+            lines.append("no saved views (s in the query panel saves the query line)")
+        for i, v in enumerate(found.views):
+            mark = ">" if i == self.cursor else " "
+            where = "" if v.source == views.OWN_SOURCE else f"  [{v.source}]"
+            lines.append(f"{mark} {v.name}: {v.query}{where}")
+        if found.notes:
+            lines.append("")
+            lines.extend(f"note: {n}" for n in found.notes)
+        self.query_one("#list", LinesView).lines = lines
+        self.query_one("#list", LinesView).refresh()
+        self.query_one("#vmsg", TextBar).set_text(self.message)
+
+    def _say(self, message: str) -> None:
+        self.message = message
+        self.query_one("#vmsg", TextBar).set_text(message)
+
+    def _current(self) -> str | None:
+        names = self.names
+        return names[self.cursor] if names else None
+
+    def action_move(self, delta: int) -> None:
+        self._pending_delete = ""
+        self.cursor = max(0, min(len(self.names) - 1, self.cursor + delta))
+        self._say("")
+        self.refresh_list()
+
+    def action_apply(self) -> None:
+        self._pending_delete = ""
+        found = self.app.saved_views().find(self._current() or "")  # type: ignore[attr-defined]
+        if found is None:
+            self._say("there is no view to apply")
+            return
+        self.dismiss(found.query)
+
+    def action_rename(self) -> None:
+        self._pending_delete = ""
+        name = self._current()
+        if name is None:
+            self._say("there is no view to rename")
+            return
+
+        def done(new: str | None) -> None:
+            if new is not None:
+                self._say(self.app.rename_view(name, new))  # type: ignore[attr-defined]
+                self.refresh_list()
+
+        self.app.push_screen(NamePrompt(name, "new name"), done)
+
+    def action_delete(self) -> None:
+        name = self._current()
+        if name is None:
+            self._say("there is no view to delete")
+            return
+        self._pending_delete = name
+        self._say(f"delete the view {name!r}? y confirms, any other key keeps it")
+
+    def action_confirm_delete(self) -> None:
+        name, self._pending_delete = self._pending_delete, ""
+        if name:
+            self._say(self.app.delete_view(name))  # type: ignore[attr-defined]
+            self.refresh_list()
+
+    def on_key(self, event: events.Key) -> None:
+        # Any key but the confirmation cancels a pending delete (the table's keys run as well).
+        if self._pending_delete and event.key not in ("y", "x"):
+            self._pending_delete = ""
+            self._say("kept")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 @dataclass(frozen=True)
 class PanelResult:
     query: str
@@ -326,6 +462,9 @@ class QueryPanel(ModalScreen[PanelResult | None]):
                 yield Button("Reset", id="reset")
                 yield Button("Reset to default", id="reset-default")
                 yield Button("Write default (D)", id="write-default")
+            with Horizontal():
+                yield Button("Views (v)", id="views")
+                yield Button("Save as view (s)", id="save-view")
 
     def on_mount(self) -> None:
         self._load_form(self._initial)
@@ -475,6 +614,44 @@ class QueryPanel(ModalScreen[PanelResult | None]):
     def _show_message(self, message: str) -> None:
         self.query_one("#counts", TextBar).set_text(message)
 
+    def action_views(self) -> None:
+        if isinstance(self.focused, Input):
+            return
+        self._pick_view()
+
+    def action_save_view(self) -> None:
+        if isinstance(self.focused, Input):
+            return
+        self._ask_view_name()
+
+    def _pick_view(self) -> None:
+        def done(query: str | None) -> None:
+            if query is not None:
+                self._set("q", query)
+                self._load_form(query)
+                self._apply()  # the same check and the same result as Apply
+
+        self.app.push_screen(ViewsScreen(), done)
+
+    def _ask_view_name(self) -> None:
+        text = self.text
+        try:
+            from ..query import parse
+
+            parse(text)
+        except TqError as exc:
+            self._show_message(f"error: {exc.message}")
+            return
+        if not text.strip():
+            self._show_message("error: there is no query to save")
+            return
+
+        def done(name: str | None) -> None:
+            if name is not None:
+                self.app.save_view(name, text, self._show_message)  # type: ignore[attr-defined]
+
+        self.app.push_screen(NamePrompt("", "name for the view"), done)
+
     def action_cancel(self) -> None:
         self.dismiss(None)
 
@@ -509,3 +686,7 @@ class QueryPanel(ModalScreen[PanelResult | None]):
             self._schedule_preview()
         elif button == "write-default":
             self.app.write_default(self.text, self._show_message)  # type: ignore[attr-defined]
+        elif button == "views":
+            self._pick_view()
+        elif button == "save-view":
+            self._ask_view_name()

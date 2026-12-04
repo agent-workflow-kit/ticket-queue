@@ -21,6 +21,7 @@ from typing import Any, Union, get_args, get_origin
 from pydantic import BaseModel, PrivateAttr, ValidationError
 
 from . import identity, inputfile
+from . import views as views_mod
 from .config_model import ConfigModel
 from .exitcodes import TqError
 from .yamlsafe import YamlRefused, load_yaml
@@ -54,6 +55,8 @@ class Config(ConfigModel):
 
     _config_dir: Path | None = PrivateAttr(default=None)
     _env_keys: dict[str, str] = PrivateAttr(default_factory=dict)
+    _config_file: Path | None = PrivateAttr(default=None)
+    _view_set: views_mod.ViewSet = PrivateAttr(default_factory=views_mod.ViewSet)
 
     @property
     def config_dir(self) -> Path | None:
@@ -63,6 +66,16 @@ class Config(ConfigModel):
     @property
     def dropin_dir(self) -> Path | None:
         return None if self._config_dir is None else self._config_dir / "config.d"
+
+    @property
+    def config_file(self) -> Path | None:
+        """The main config file that was asked for (it may not exist)."""
+        return self._config_file
+
+    @property
+    def saved_views(self) -> views_mod.ViewSet:
+        """The valid saved views and the notes about skipped ones (never an error)."""
+        return self._view_set
 
     @property
     def me_name(self) -> str:
@@ -270,6 +283,8 @@ def _env_target(variable: str) -> tuple[str, ...]:
     if not _ENV_SUFFIX.fullmatch(suffix):
         raise _invalid(f"environment variable {variable} does not name a config key")
     parts = tuple(suffix.lower().split("__"))
+    if parts[0] == "views":
+        raise _invalid(f"environment variable {variable}: structured config (saved views)")
     model: type[BaseModel] = ConfigModel
     for index, part in enumerate(parts):
         field = model.model_fields.get(part)
@@ -394,15 +409,52 @@ def load_config(
     explicit = path is not None
     main = Path(os.fspath(path)) if explicit else default_config_path(environ)  # type: ignore[arg-type]
     doc: dict[str, Any] = {}
-    try:
-        doc = _parse(_read_text(os.fspath(main), f"config file {main}"), f"config file {main}")
-    except FileNotFoundError:
-        if explicit:
-            raise _invalid(f"config file {main} does not exist") from None
-    for _what, dropin in _dropins(main.parent / "config.d"):
-        merge_documents(doc, dropin)
+    layers = read_layers(main, explicit=explicit)
+    view_layers: list[tuple[str, Any]] = []
+    for label, layer in layers:
+        # ``views`` is read leniently (views.build): a bad view is skipped, never an error.
+        if "views" in layer:
+            view_layers.append((label, layer.pop("views")))
+        merge_documents(doc, layer)
     reset_nulls(doc)
     env_keys = apply_environment(doc, environ)
     config = validate_config(doc, env_keys=env_keys)
     config._config_dir = main.parent
+    config._config_file = main
+    config._view_set = views_mod.build(view_layers)
     return config
+
+
+def read_layers(main: Path, *, explicit: bool) -> list[tuple[str, dict[str, Any]]]:
+    """``(label, document)`` of the main file (when it exists) and of every drop-in, in order."""
+    out: list[tuple[str, dict[str, Any]]] = []
+    try:
+        text = _read_text(os.fspath(main), f"config file {main}")
+        out.append((main.name, _parse(text, f"config file {main}")))
+    except FileNotFoundError:
+        if explicit:
+            raise _invalid(f"config file {main} does not exist") from None
+    for what, dropin in _dropins(main.parent / "config.d"):
+        out.append((f"config.d/{what.rsplit('/', 1)[-1]}", dropin))
+    return out
+
+
+def reload_views(config: Config, *, strict: bool = False) -> views_mod.ViewSet:
+    """Read the saved views again (after the TUI wrote its drop-in).
+
+    On a failure the old set is returned, or ``TqError`` is raised with ``strict``.
+    """
+    main = config.config_file
+    if main is None:
+        return config.saved_views
+    try:
+        layers = read_layers(main, explicit=False)
+    except TqError:
+        if strict:
+            raise
+        return config.saved_views
+    fresh = views_mod.build(
+        [(label, layer["views"]) for label, layer in layers if "views" in layer]
+    )
+    config._view_set = fresh
+    return fresh

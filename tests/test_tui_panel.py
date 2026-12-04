@@ -376,6 +376,8 @@ def test_the_screens_declare_exactly_the_keys_of_the_table() -> None:
             bindings.ANY,
             bindings.HELP,
             bindings.CONFIRM,
+            bindings.VIEWS,
+            bindings.NAME,
         )
     }
     assert declared(screens.ListScreen) == expected[bindings.LIST]
@@ -383,6 +385,8 @@ def test_the_screens_declare_exactly_the_keys_of_the_table() -> None:
     assert declared(screens.QueryPanel) == expected[bindings.PANEL]
     assert declared(screens.HelpScreen) == expected[bindings.HELP]
     assert declared(screens.ConfirmScreen) == expected[bindings.CONFIRM]
+    assert declared(screens.ViewsScreen) == expected[bindings.VIEWS]
+    assert declared(screens.NamePrompt) == expected[bindings.NAME]
     assert declared(BrowseApp) == expected[bindings.ANY]
 
 
@@ -394,6 +398,8 @@ def test_every_action_of_the_table_exists_on_its_screen() -> None:
         bindings.ANY: BrowseApp,
         bindings.HELP: screens.HelpScreen,
         bindings.CONFIRM: screens.ConfirmScreen,
+        bindings.VIEWS: screens.ViewsScreen,
+        bindings.NAME: screens.NamePrompt,
     }
     for b in bindings.BINDINGS:
         name = b.action.split("(")[0]

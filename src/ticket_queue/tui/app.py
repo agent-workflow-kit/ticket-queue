@@ -45,7 +45,7 @@ from textual.binding import Binding
 from textual.css.query import NoMatches
 from textual.timer import Timer
 
-from .. import cli, gateway, render
+from .. import cli, config, gateway, render, views
 from ..cli import Context
 from ..exitcodes import TqError
 from . import (
@@ -59,6 +59,7 @@ from . import (
     resultfile,
     snapshot,
     view,
+    viewfile,
 )
 from .detailstate import DetailState
 from .screens import (
@@ -135,8 +136,10 @@ class BrowseApp(App[int]):
         self.detail_loads = 0
         self.loads = 0  # answers applied (tests wait for it)
         self.crash: Exception | None = None  # an unhandled error: ``run`` raises it after the exit
+        self.views = ctx.cfg.saved_views
         if default:
             self._check_default(default)
+        self._note_views()
 
     def _check_default(self, text: str) -> None:
         from ..query import parse
@@ -148,6 +151,15 @@ class BrowseApp(App[int]):
             self.request = dataclasses.replace(self.request, query="")
             self._wanted = self.request
             self._startup_warning = _safe(f"browse.query was not applied: {exc.message}")
+            self.message = self._startup_warning
+
+    def _note_views(self) -> None:
+        """One line about skipped views in the status line, with the default-query warning."""
+        line = _safe(self.views.summary())
+        if line:
+            self._startup_warning = (
+                f"{self._startup_warning}; {line}" if self._startup_warning else line
+            )
             self.message = self._startup_warning
 
     def _handle_exception(self, error: Exception) -> None:
@@ -180,6 +192,7 @@ class BrowseApp(App[int]):
         cli.notify_on_signal(wake)
         self.push_screen(ListScreen())
         dropin.clean_stale(self.ctx.cfg.dropin_dir)
+        viewfile.clean_stale(self.ctx.cfg.dropin_dir)
         self.history = history.load()
         self.reload()
         if self.interval is not None:
@@ -892,6 +905,93 @@ class BrowseApp(App[int]):
         self.message = message
         show(message)
         self.redraw()
+
+    # -- saved views (the picker and the prompts call these; the work is one small file write) --
+
+    def saved_views(self) -> views.ViewSet:
+        return self.views
+
+    def _others(self, skip: str = "") -> frozenset[str]:
+        """The folded names defined outside our own drop-in (a new name must differ from them)."""
+        return frozenset(
+            views.fold(v.name)
+            for v in self.views.views
+            if v.source != views.OWN_SOURCE and views.fold(v.name) != views.fold(skip)
+        )
+
+    def _views_changed(self, message: str, took_effect: Callable[[views.ViewSet], bool]) -> str:
+        """Reload the views and say ``message`` only when ``took_effect`` holds for the new set.
+
+        The file was written, but another file may define the same name, the 50 views cap may be
+        reached or the reload may have failed: then the change is not active (a fixed reason, no
+        content).
+        """
+        try:
+            self.views = config.reload_views(self.ctx.cfg, strict=True)
+        except TqError:
+            text = _safe("view change written but not active: the views could not be reloaded")
+        else:
+            if took_effect(self.views):
+                text = _safe(message)
+            else:
+                text = _safe(
+                    f"{message} but not active: another file defines the name, "
+                    f"or the {views.VIEWS_MAX} views limit is reached"
+                )
+        self.message = text
+        self.redraw()
+        return text
+
+    def save_view(self, name: str, query: str, show: Callable[[str], None]) -> None:
+        try:
+            viewfile.add(self.ctx.cfg.dropin_dir, name, query, taken=self._others())
+        except viewfile.ViewsFileError as exc:
+            message = _safe(f"view not saved: {exc}")
+            self.message = message
+        else:
+            new = views.normal(name)
+            message = self._views_changed(
+                f"view {new!r} saved", lambda s: _own(s.find(new), query=query)
+            )
+        show(message)
+        self.redraw()
+
+    def rename_view(self, old: str, new: str) -> str:
+        found = self.views.find(old)
+        if found is None:
+            return "that view no longer exists"
+        if found.source != views.OWN_SOURCE:
+            return _safe(f"not renamed: {found.source} defines it; edit that file")
+        try:
+            viewfile.rename(self.ctx.cfg.dropin_dir, old, new, taken=self._others(old))
+        except viewfile.ViewsFileError as exc:
+            return _safe(f"not renamed: {exc}")
+        renamed = views.normal(new)
+        return self._views_changed(
+            f"view {old!r} renamed to {renamed!r}",
+            lambda s: _own(s.find(renamed), query=found.query),
+        )
+
+    def delete_view(self, name: str) -> str:
+        found = self.views.find(name)
+        if found is None:
+            return "that view no longer exists"
+        if found.source != views.OWN_SOURCE:
+            return _safe(f"not deleted: {found.source} defines it; edit that file")
+        try:
+            viewfile.delete(self.ctx.cfg.dropin_dir, name)
+        except viewfile.ViewsFileError as exc:
+            return _safe(f"not deleted: {exc}")
+        return self._views_changed(f"view {name!r} deleted", lambda s: not _own(s.find(name)))
+
+
+def _own(view: views.View | None, *, query: str | None = None) -> bool:
+    """Is ``view`` the one of our own drop-in (with ``query``, when given)?"""
+    return (
+        view is not None
+        and view.source == views.OWN_SOURCE
+        and (query is None or view.query == query)
+    )
 
 
 def run(

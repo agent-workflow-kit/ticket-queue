@@ -383,3 +383,6 @@ class ConfigModel(Model):
     hooks: Hooks = Field(default_factory=Hooks)
     log: Log = Field(default_factory=Log)
     retention: Retention = Field(default_factory=Retention)
+    # Saved views are read leniently by ``views.build`` (a bad entry is skipped with a note, never
+    # an error), so the model only lets the key through.
+    views: Any = None

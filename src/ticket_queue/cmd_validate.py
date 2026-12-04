@@ -337,6 +337,17 @@ def _text(data: dict[str, Any]) -> str:
     return "".join(f"{render.sanitize_line(line)}\n" for line in lines)
 
 
+def _views_checks(cfg: Config) -> list[Check]:
+    """One failing ``views`` check naming the first skipped saved view; none when all are fine.
+
+    The views are skipped at load, never an error (a bad view cannot stop another command), so
+    this is where a user finds out; nothing is added to the output when no view was skipped.
+    """
+    summary = cfg.saved_views.summary()
+    # The check name already says "views"; the TUI status line keeps the full line.
+    return [_check("views", False, summary.removeprefix("views: "))] if summary else []
+
+
 def validate(ctx: Context) -> Outcome:
     cfg = ctx.cfg
     checks: list[Check] = [_check("config", True, "valid")]
@@ -344,6 +355,7 @@ def validate(ctx: Context) -> Outcome:
     profile_check, profile_warnings = _profile_check(cfg)
     checks.append(profile_check)
     checks += _goals_checks(cfg)
+    checks += _views_checks(cfg)
     checks += _cron_checks(cfg)
     tc_check, tc_version = _sibling("ticketctl", _call("ticketctl", cfg))
     checks.append(tc_check)

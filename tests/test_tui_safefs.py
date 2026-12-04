@@ -63,3 +63,31 @@ def test_remove_reports_the_original_permission_error_for_a_regular_file(
     finally:
         monkeypatch.setattr(safefs.os, "unlink", real)
         os.close(fd)
+
+
+def test_a_directory_of_another_owner_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "d"
+    directory.mkdir(mode=0o700)
+    monkeypatch.setattr(os, "geteuid", lambda: os.stat(directory).st_uid + 1)
+    with pytest.raises(safefs.Unsafe, match="not owned by you"):
+        safefs.open_dir(directory, create=False)
+
+
+def test_a_target_file_of_another_owner_is_refused_and_nothing_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "d"
+    directory.mkdir(mode=0o700)
+    (directory / "f").write_text("old")
+    fd = safefs.open_dir(directory, create=False)
+    try:
+        monkeypatch.setattr(os, "geteuid", lambda: os.stat(directory).st_uid + 1)
+        with pytest.raises(safefs.Unsafe, match="not a regular file of yours"):
+            safefs.replace_private(fd, ".tmp", "f", b"new")
+        assert safefs.read_private(fd, "f", cap=10) is None  # the same rule on a read
+    finally:
+        os.close(fd)
+    assert (directory / "f").read_text() == "old"
+    assert sorted(p.name for p in directory.iterdir()) == ["f"]
