@@ -102,6 +102,14 @@ browse:
   detail_collapsed: []            # facts, description, score, links, comments, history
   query: null                     # default query; the TUI writes it to config.d/90-browse-query.yaml next to this file, which overrides this key
 
+# Saved named views of the TUI (query panel: v picks, s saves). Each entry is a name (1 to 40 letters,
+# digits, space . _ -; unique ignoring case) and a one-line query (the `list --query` grammar). The lists of
+# this file and of every config.d drop-in add up; the TUI writes only config.d/50-views.yaml. An invalid
+# entry is skipped with a note (shown by the TUI and by `validate`), never an error.
+views: []
+# views:
+#   - {name: "My open work", query: "mine AND NOT blocked ORDER BY score DESC"}
+
 cron:
   env_file: null                  # the absolute path of a user-owned env file sourced by the cron line
 

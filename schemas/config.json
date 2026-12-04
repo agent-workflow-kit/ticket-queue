@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "ticket-queue/config.json",
   "title": "ticket-queue config",
-  "description": "Config file (config.yaml plus config.d drop-ins merged: maps merge, hook lists append, every other list replaces). YAML is loaded with a safe loader that rejects anchors, aliases and duplicate mapping keys. Self-contained: no external $ref. Environment variables can set top-level and nested scalars only (TICKET_QUEUE_<KEY>, nested keys joined with __).",
+  "description": "Config file (config.yaml plus config.d drop-ins merged: maps merge, hook lists append, views lists add up, every other list replaces). YAML is loaded with a safe loader that rejects anchors, aliases and duplicate mapping keys. Self-contained: no external $ref. Environment variables can set top-level and nested scalars only (TICKET_QUEUE_<KEY>, nested keys joined with __).",
   "type": "object",
   "properties": {
     "me": {
@@ -435,6 +435,14 @@
         }
       },
       "additionalProperties": false
+    },
+    "views": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "$ref": "#/$defs/saved_view"
+      },
+      "description": "Saved named views of browse. The loader reads this key leniently: an entry that does not match saved_view (and a duplicate name, ignoring case, or a view past the 50th) is skipped with a note, never an error, so a bad view cannot stop a command. The lists of config.yaml and of every drop-in add up; the TUI writes only config.d/50-views.yaml."
     }
   },
   "additionalProperties": false,
@@ -796,6 +804,28 @@
       "required": [
         "cmd"
       ]
+    },
+    "saved_view": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Letters and digits of any script, and space, '.', '_' and '-' inside; starts and ends with a letter or digit; unique ignoring case. The loader checks the character rule, which a portable pattern cannot express."
+        },
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "One line in the list --query grammar; the loader parses it."
+        }
+      },
+      "required": [
+        "name",
+        "query"
+      ],
+      "additionalProperties": false
     },
     "key_input": {
       "type": "string",

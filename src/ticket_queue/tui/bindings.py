@@ -19,6 +19,8 @@ ANY = "any"
 HELP = "help"
 DETAIL = "detail"
 CONFIRM = "confirm"
+VIEWS = "views"
+NAME = "name"
 
 
 @dataclass(frozen=True)
@@ -79,6 +81,8 @@ BINDINGS: tuple[Bind, ...] = (
     Bind(("b",), "b", PANEL, "preset('b')", "preset: blocked"),
     Bind(("c",), "c", PANEL, "preset('c')", "preset: claimed"),
     Bind(("D",), "D", PANEL, "write_default", "write the query as the default (config.d)"),
+    Bind(("v",), "v", PANEL, "views", "saved views: pick one to apply, rename or delete"),
+    Bind(("s",), "s", PANEL, "save_view", "save the query line as a named view"),
     Bind(
         ("up",),
         "up",
@@ -129,6 +133,26 @@ BINDINGS: tuple[Bind, ...] = (
     Bind(("S",), "S", DETAIL, "act('select')", "select the ticket to start and quit"),
     Bind(("y",), "y", CONFIRM, "confirm", "force-release the claim shown"),
     Bind(("n", "escape"), "n, escape", CONFIRM, "cancel", "keep the claim (the default)"),
+    Bind(("up", "k"), "up, k", VIEWS, "move(-1)", "previous view"),
+    Bind(("down", "j"), "down, j", VIEWS, "move(1)", "next view"),
+    Bind(("enter",), "enter", VIEWS, "apply", "apply the view (the list shows its query)"),
+    Bind(("r",), "r", VIEWS, "rename", "rename the view (only views of config.d/50-views.yaml)"),
+    Bind(
+        ("x",),
+        "x",
+        VIEWS,
+        "delete",
+        "delete the view (asks: y confirms; only config.d/50-views.yaml)",
+    ),
+    Bind(("y",), "y", VIEWS, "confirm_delete", "confirm the delete"),
+    Bind(("escape", "q"), "escape, q", VIEWS, "close", "close the picker"),
+    Bind(
+        ("escape",),
+        "escape",
+        NAME,
+        "cancel",
+        "cancel the name prompt (enter in the field confirms)",
+    ),
     Bind(("escape", "q", "question_mark"), "escape, q, ?", HELP, "close", "close the help"),
     Bind(("up",), "up", HELP, "scroll(-1)", "scroll the help up"),
     Bind(("down",), "down", HELP, "scroll(1)", "scroll the help down"),
@@ -151,10 +175,12 @@ def help_lines() -> list[str]:
         ANY: "Anywhere",
         HELP: "This help",
         CONFIRM: "Force-release dialog",
+        VIEWS: "Saved views picker",
+        NAME: "View name prompt",
     }
     width = max(len(b.shown) for b in BINDINGS)
     lines: list[str] = []
-    for context in (LIST, DETAIL, PANEL, ANY, HELP, CONFIRM):
+    for context in (LIST, DETAIL, PANEL, VIEWS, NAME, ANY, HELP, CONFIRM):
         lines.append(titles[context])
         lines.extend(
             f"  {b.shown.ljust(width)}  {b.help}" for b in BINDINGS if b.context == context
