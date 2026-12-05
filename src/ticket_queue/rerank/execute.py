@@ -137,9 +137,24 @@ def skipped(board: str, reason: str) -> dict[str, Any]:
     return _result(board, "skipped", reason)
 
 
+_SKIP_NOTES = {
+    "max_cost_unknown": (
+        "automatic re-rank paused until the next local day: a run started today has no recorded "
+        "cost (failed, still running, or a custom rerank.command). Raising or removing "
+        "rerank.max_cost does not lift it; run `rerank` manually to override."
+    ),
+    "max_cost": (
+        "today's recorded cost reached rerank.max_cost; automatic re-rank resumes at the next "
+        "local day (or raise or remove the cap); `rerank` runs manually."
+    ),
+}
+
+
 def _skip_result(
     board: str, reason: str, prepared: _Prepared | None, candidates: int, notes: list[str]
 ) -> BoardResult:
+    if reason in _SKIP_NOTES:
+        notes = [*notes, f"re-rank of board {board} skipped: {_SKIP_NOTES[reason]}"]
     return BoardResult(
         _result(
             board,

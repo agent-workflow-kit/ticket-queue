@@ -431,7 +431,7 @@ YAML at `~/.config/ticket-queue/config.yaml` (respecting `XDG_CONFIG_HOME`), plu
 | `rerank.model` | `haiku` | passed to claude |
 | `rerank.top_n`, `rerank.description_chars` | `20`, `1000` | candidates given (at most 30) and description cut (at most 1000) |
 | `rerank.ttl`, `rerank.min_interval`, `rerank.daily_limit` | `24h`, `1h`, `8` | result lifetime and automatic-run limits (`daily_limit`: 1 to 2147483647) |
-| `rerank.max_cost` | `null` | USD per local day that automatic runs may spend (0.000001 to 10000; null: no cap); see [Dollar cap](#dollar-cap) |
+| `rerank.max_cost` | `null` | USD per local day that automatic runs may spend (0.000001 to 10000; null: no cap); a run started that day with no recorded cost (a failed or in-flight run, a custom `rerank.command`) blocks automatic runs until the next local day; see [Dollar cap](#dollar-cap) |
 | `rerank.auto` | `false` | run after each refresh when the input changed |
 | `rerank.permission_profile` | the bundled `rank.yaml` | a profile file replacing the bundled one |
 | `rerank.sandbox` | `preferred` | `required` or `preferred`; unused by a custom `rerank.command` |

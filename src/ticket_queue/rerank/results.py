@@ -15,9 +15,11 @@ is needed; ``rerank_runs`` (v1) counts started runs per local day, for every boa
 from __future__ import annotations
 
 import json
+import math
+import re
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Any
 
@@ -29,6 +31,9 @@ STATE_PREFIX = "rerank_state:"
 BACKOFF_CAP = timedelta(hours=24)
 COST_KEY = "rerank_cost"
 _MICRO = Decimal(1_000_000)
+_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+# a stored day further ahead than this is a clock that jumped (or a damaged row), not a later day
+_DAY_HORIZON = timedelta(days=2)
 
 
 @dataclass(frozen=True)
@@ -312,18 +317,39 @@ def cost_state(conn: sqlite3.Connection, now: datetime) -> tuple[int, int]:
     """
     day = local_day(now)
     doc = _cost_doc(conn)
+    started = started_today(conn, now)
     costed, micro = (doc[1], doc[2]) if doc is not None and doc[0] == day else (0, 0)
-    return micro, max(0, started_today(conn, now) - costed)
+    if costed > started:  # more costed runs than started ones: the row is damaged
+        return 0, started
+    return micro, started - costed
+
+
+def _later_day(stored: str, day: str) -> bool:
+    """True when ``stored`` is a valid date after ``day`` but within the horizon (a real later day).
+
+    Anything else that differs from ``day`` (an invalid date, one beyond the horizon) is damage.
+    """
+    if _DAY.fullmatch(stored) is None:
+        return False
+    try:
+        later, base = date.fromisoformat(stored), date.fromisoformat(day)
+    except ValueError:
+        return False
+    return base < later <= base + _DAY_HORIZON
 
 
 def record_cost(tx: Tx, start: datetime, usd: float) -> None:
     """Add the cost of a run that started at ``start`` to its start day's total.
 
-    A cost for a day older than the stored total's is dropped (that day no longer counts).
+    A cost for a day older than the stored total's is dropped (that day no longer counts); a
+    stored day that is no valid date, or too far ahead to be real, is damage and is overwritten.
+    A negative or non-finite cost is ignored (the run stays unknown).
     """
+    if not math.isfinite(usd) or usd < 0:
+        return
     day = local_day(start)
     doc = _cost_doc(tx.conn)
-    if doc is not None and doc[0] > day:
+    if doc is not None and _later_day(doc[0], day):
         return
     costed, micro = (doc[1], doc[2]) if doc is not None and doc[0] == day else (0, 0)
     tx.set_meta(
@@ -358,13 +384,3 @@ def try_start_reason(tx: Tx, now: datetime, limit: int | None, cap: int | None) 
             return "max_cost_unknown"
     count_start(tx, now)
     return None
-
-
-def try_start(tx: Tx, now: datetime, limit: int | None) -> bool:
-    """Count a run as started in this write transaction; False (nothing counted) at the limit.
-
-    The read and the increment share one ``BEGIN IMMEDIATE`` transaction, so boards starting at
-    the same time cannot all pass a check made earlier. ``limit`` None (a manual run) never
-    refuses.
-    """
-    return try_start_reason(tx, now, limit, None) is None

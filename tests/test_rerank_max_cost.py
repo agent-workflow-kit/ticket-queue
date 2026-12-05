@@ -20,10 +20,11 @@ import pytest
 
 from ticket_queue.rerank import execute, results
 from ticket_queue.rerank.bundled import BundledResult
+from ticket_queue.rerank.runner import CommandFailure
 from ticket_queue.rerank.triggers import Plan, skip_reason
 from ticket_queue.store import Store
 
-from .cmdhelpers import run_json
+from .cmdhelpers import run, run_json
 from .fakes import FakeBins
 from .helpers import validate_against
 from .manualhelpers import sql
@@ -117,7 +118,15 @@ def test_floating_point_sums_do_not_drift() -> None:
 
 
 @pytest.mark.parametrize(
-    ("cap", "micro"), [(None, None), (0.3, 300_000), (1e-6, 1), (10000.0, 10**10)]
+    ("cap", "micro"),
+    [
+        (None, None),
+        (0.3, 300_000),
+        (1e-6, 1),
+        (10000.0, 10**10),
+        (2.5e-6, 2),  # rounded down, unlike a cost
+        (1.9e-6, 1),
+    ],
 )
 def test_the_cap_in_micro_dollars(cap: float | None, micro: int | None) -> None:
     assert results.cap_micro(cap) == micro
@@ -155,6 +164,53 @@ def test_a_cost_of_an_earlier_day_never_overwrites_a_later_days_total() -> None:
             results.record_cost(tx, NOW, 9.0)  # late: belongs to a day that no longer counts
         with store.read() as conn:
             assert results.cost_state(conn, tomorrow) == (500_000, 0)
+
+
+@pytest.mark.parametrize("stored", ["9999", "x", "2036-06-20", "9999-12-31", "2036-13-45", ""])
+def test_a_damaged_or_far_future_stored_day_is_overwritten_by_the_next_cost(stored: str) -> None:
+    with Store.open(now=NOW) as store:
+        with store.write() as tx:
+            tx.set_meta("rerank_cost", json.dumps({"day": stored, "costed": 4, "micro": 900}))
+            results.count_start(tx, NOW)
+            results.record_cost(tx, NOW, 0.2)
+        with store.read() as conn:
+            assert results.cost_state(conn, NOW) == (200_000, 0)
+
+
+def test_a_cost_for_yesterday_is_still_dropped_when_today_is_stored() -> None:
+    yesterday = NOW - timedelta(days=1)
+    with Store.open(now=NOW) as store:
+        with store.write() as tx:
+            results.count_start(tx, NOW)
+            results.record_cost(tx, NOW, 0.5)
+            results.record_cost(tx, yesterday, 9.0)
+            results.record_cost(tx, NOW - timedelta(days=2), 9.0)
+        with store.read() as conn:
+            assert results.cost_state(conn, NOW) == (500_000, 0)
+
+
+def test_more_costed_runs_than_started_today_reads_as_damaged() -> None:
+    with Store.open(now=NOW) as store:
+        with store.write() as tx:
+            results.count_start(tx, NOW)
+            tx.set_meta(
+                "rerank_cost",
+                json.dumps({"day": results.local_day(NOW), "costed": 2, "micro": 5}),
+            )
+        with store.read() as conn:
+            assert results.cost_state(conn, NOW) == (0, 1)
+
+
+@pytest.mark.parametrize("usd", [-0.5, float("nan"), float("inf"), float("-inf")])
+def test_a_negative_or_non_finite_cost_is_ignored_and_the_run_stays_unknown(usd: float) -> None:
+    with Store.open(now=NOW) as store:
+        with store.write() as tx:
+            results.count_start(tx, NOW)
+            results.count_start(tx, NOW)
+            results.record_cost(tx, NOW, 0.3)
+            results.record_cost(tx, NOW, usd)
+        with store.read() as conn:
+            assert results.cost_state(conn, NOW) == (300_000, 1)
 
 
 def test_a_started_run_without_a_recorded_cost_is_unknown_and_an_in_flight_one_too() -> None:
@@ -420,6 +476,103 @@ def test_the_skip_is_in_the_refresh_and_rerank_outputs_and_matches_the_schemas(
     assert body["rerank"][0]["reason"] == "max_cost"
     for rec in log_of("rerank_skipped"):
         validate_against("log.json", rec)
+
+
+def test_a_failed_run_blocks_the_next_automatic_run_of_the_day_not_the_backoff(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    r, _ = make_rig(tmp_path, capsys, fakebin, monkeypatch, [0.1], local(6), max_cost=5)
+    good = execute._run_slot
+
+    def boom(*args: Any, **kw: Any) -> Any:
+        raise CommandFailure("timeout", "the command did not finish")
+
+    monkeypatch.setattr(execute, "_run_slot", boom)
+    assert r.go() == ("failed", "timeout")
+    monkeypatch.setattr(execute, "_run_slot", good)
+    r.clock.advance(hours=3)  # far past min_interval and the backoff
+    assert r.go() == ("skipped", "max_cost_unknown")
+    assert r.calls == []
+
+
+def test_an_in_flight_run_of_one_board_blocks_the_start_of_another(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    r, _ = make_rig(tmp_path, capsys, fakebin, monkeypatch, [0.1], max_cost=5)
+    inner = execute._run_slot
+    seen: list[str | None] = []
+
+    def slot(*args: Any, **kw: Any) -> Any:
+        with Store.open() as other, other.write() as tx:  # board B starts while A is running
+            seen.append(results.try_start_reason(tx, r.clock.at, 100, results.cap_micro(5)))
+        return inner(*args, **kw)
+
+    monkeypatch.setattr(execute, "_run_slot", slot)
+    assert r.go() == ("ok", None)
+    assert seen == ["max_cost_unknown"]
+
+
+def test_a_run_that_finishes_after_midnight_counts_to_its_start_day(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    r, _ = make_rig(tmp_path, capsys, fakebin, monkeypatch, [0.3], local(23, 57), max_cost=0.3)
+    inner = execute._run_slot
+
+    def slot(*args: Any, **kw: Any) -> Any:
+        res = inner(*args, **kw)
+        r.clock.advance(minutes=5)  # now past local midnight
+        return res
+
+    monkeypatch.setattr(execute, "_run_slot", slot)
+    assert r.go() == ("ok", None)  # started 23:59
+    start_day = local(23, 59)
+    with Store.open() as store, store.read() as conn:
+        assert results.cost_state(conn, start_day) == (300_000, 0)
+        assert results.cost_state(conn, start_day + timedelta(days=1)) == (0, 0)
+
+
+def test_the_skip_says_why_and_when_it_unblocks(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    r, cfg = make_rig(tmp_path, capsys, fakebin, monkeypatch, [0.5, None, 0.0], max_cost=0.3)
+    assert r.go() == ("ok", None)
+    cfg.write_text(re.sub(r"goals: .*", "goals: other", cfg.read_text()))
+    r.clock.advance(minutes=5)
+    code, out, err = run(capsys, cfg, "refresh", "--board", "zeta")
+    assert "resumes at the next local day" in out + err
+    r.clock.advance(minutes=5)
+    code, out, err = run(capsys, cfg, "refresh", "--board", "zeta", "--json")
+    assert json.loads(out)["rerank"][0]["reason"] == "max_cost"
+    assert "resumes at the next local day" in err  # notes go to stderr, not into the document
+
+
+def test_the_unknown_cost_skip_names_the_causes_and_the_manual_override(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    r, cfg = make_rig(tmp_path, capsys, fakebin, monkeypatch, [None, 0.0], max_cost=5)
+    assert r.go() == ("ok", None)
+    cfg.write_text(re.sub(r"goals: .*", "goals: other", cfg.read_text()))
+    r.clock.advance(minutes=5)
+    code, out, err = run(capsys, cfg, "refresh", "--board", "zeta", "--json")
+    assert json.loads(out)["rerank"][0]["reason"] == "max_cost_unknown"
+    (note,) = [n for n in err.splitlines() if "paused until the next local day" in n]
+    assert "Raising or removing rerank.max_cost does not lift it" in note
+    assert "`rerank` manually" in note
 
 
 def test_the_reasons_are_in_the_schema_enum_and_the_log_enum() -> None:
