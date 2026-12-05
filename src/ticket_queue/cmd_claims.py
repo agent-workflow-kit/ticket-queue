@@ -96,6 +96,7 @@ def claims(ctx: Context) -> Outcome:
     now = datetime.now(UTC)
     entries: list[dict[str, Any]] = []
     notes: list[str] = []
+    warnings: list[dict[str, Any]] = []
     if store_exists():  # a missing store is not created by a read
         with Store.open(now=now) as store, store.read() as conn:
             live = readview.live_claims(conn, now)
@@ -105,6 +106,7 @@ def claims(ctx: Context) -> Outcome:
             )
             view = readview.load(conn, ctx, now, names, extra=chosen)
             notes = readview.unreadable_note(view)
+            warnings = readview.unreadable_warnings(view)
             by_ident = view.by_ident()
             rules = HiddenRules(projects=cfg.hidden.projects, labels=cfg.hidden.labels)
             for ident in chosen:
@@ -139,7 +141,7 @@ def claims(ctx: Context) -> Outcome:
     data: dict[str, Any] = {
         "claims": entries,
         "count": len(entries),
-        "warnings": [],
+        "warnings": warnings,
         "refreshed_at": {s["board"]: s["refreshed_at"] for s in states},
         "stale": any(s["stale"] for s in states),
         "complete": not any(failures.affects_exit(s["status"]) for s in states),

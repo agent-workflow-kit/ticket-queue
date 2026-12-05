@@ -540,9 +540,10 @@
         "browse_query_invalid",
         "orphan_events",
         "profile_skill_mismatch",
-        "pre_claim_failed"
+        "pre_claim_failed",
+        "unreadable_rows"
       ],
-      "description": "Each code is defined where the interface emits it. soft_rule_overridden: a pin or a named claim overrode a soft rule that failed or was unknown (rule is set). Command-level warnings go in the output's warnings; board warnings (estimate_ambiguous, departures_unchecked, me_unknown) in boards[].warnings. pre_claim_failed: a pre-claim hook failed (crash, timeout, other exit code, could not run) and the claim proceeded (key is set)."
+      "description": "Each code is defined where the interface emits it. soft_rule_overridden: a pin or a named claim overrode a soft rule that failed or was unknown (rule is set). Command-level warnings go in the output's warnings; board warnings (estimate_ambiguous, departures_unchecked, me_unknown) in boards[].warnings. pre_claim_failed: a pre-claim hook failed (crash, timeout, other exit code, could not run) and the claim proceeded (key is set). unreadable_rows: the read loaded N stored ticket rows that cannot be read (count is set; never a key or content; D-40)."
     },
     "warning": {
       "type": "object",
@@ -563,6 +564,10 @@
         },
         "board": {
           "$ref": "#/$defs/board_name"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "additionalProperties": false,
