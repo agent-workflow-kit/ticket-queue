@@ -8,8 +8,8 @@ transaction, before any ticket is read (never with ``--dry-run``).
 - the global ``rerank.enabled`` false: exit 20 ``refused``, reason ``rerank_disabled``;
 - a board whose own ``rerank.enabled`` is false is skipped with ``rerank_disabled`` unless
   ``--board`` names it;
-- a manual run ignores ``min_interval``, ``daily_limit``, the backoff and an unchanged input, and
-  counts toward them;
+- a manual run ignores ``min_interval``, ``daily_limit``, ``max_cost``, the backoff and an
+  unchanged input, and counts toward them;
 - ``--dry-run`` prints the input document that would be given to the command (``inputs``) and
   calls nothing and stores nothing;
 - some boards failed: exit 12 with the normal output; every board that ran (a skipped board did

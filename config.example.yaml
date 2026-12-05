@@ -84,6 +84,7 @@ rerank:
   ttl: 24h                        # lifetime of a result
   min_interval: 1h                # minimum time between automatic runs
   daily_limit: 8                  # automatic runs per local day
+  max_cost: null                  # USD per local day automatic runs may spend (0.000001 to 10000); null: no cap
   auto: false                     # run after each refresh when the input changed
   permission_profile: null        # a profile file replacing the bundled plugin/profiles/rank.yaml
   plugin_dir: null                # a custom plugin directory (null: the bundled plugin)

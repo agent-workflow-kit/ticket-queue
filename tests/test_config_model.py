@@ -85,6 +85,14 @@ BAD: list[tuple[str, dict[str, Any]]] = [
     ("rerank.description_chars", {"rerank": {"description_chars": 1001}}),
     ("rerank.description_chars", {"rerank": {"description_chars": -1}}),
     ("rerank.daily_limit", {"rerank": {"daily_limit": 0}}),
+    ("rerank.max_cost", {"rerank": {"max_cost": 0}}),
+    ("rerank.max_cost", {"rerank": {"max_cost": -1}}),
+    ("rerank.max_cost", {"rerank": {"max_cost": 0.0000001}}),
+    ("rerank.max_cost", {"rerank": {"max_cost": 10000.01}}),
+    ("rerank.max_cost", {"rerank": {"max_cost": float("inf")}}),
+    ("rerank.max_cost", {"rerank": {"max_cost": True}}),
+    ("rerank.max_cost", {"rerank": {"max_cost": "5"}}),
+    ("rerank.max_cost", {"rerank": {"max_cost": [5]}}),
     ("rerank.sandbox", {"rerank": {"sandbox": "never"}}),
     ("rerank.setting_sources", {"rerank": {"setting_sources": ["user", "user"]}}),
     ("rerank.setting_sources", {"rerank": {"setting_sources": ["global"]}}),
@@ -192,6 +200,11 @@ BAD_MODEL_ONLY: list[tuple[str, dict[str, Any]]] = [
 
 GOOD: list[dict[str, Any]] = [
     {},
+    {"rerank": {"max_cost": 0.5}},
+    {"rerank": {"max_cost": 5}},
+    {"rerank": {"max_cost": 0.000001}},
+    {"rerank": {"max_cost": 10000}},
+    {"rerank": {"max_cost": None}},
     doc(),
     {
         "claim": {"max_failures": 2147483647},
@@ -263,8 +276,14 @@ def test_good_documents(raw: dict[str, Any]) -> None:
     assert schema_accepts(raw)
 
 
+def test_max_cost_nan_is_refused_by_the_model() -> None:
+    err = invalid({"rerank": {"max_cost": float("nan")}})
+    assert "rerank.max_cost" in err.message
+
+
 def test_defaults() -> None:
     c = validate_config({})
+    assert c.rerank.max_cost is None
     assert c.claim.ttl == "72h"
     assert c.claim.max_ttl == "30d"
     assert (c.claim.max_failures, c.claim.dead_grace, c.claim.scan_limit) == (3, "7d", 20)

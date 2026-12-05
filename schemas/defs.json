@@ -2101,7 +2101,9 @@
         "daily_limit",
         "rerank_disabled",
         "no_candidates",
-        "backoff"
+        "backoff",
+        "max_cost",
+        "max_cost_unknown"
       ]
     },
     "rerank_result": {

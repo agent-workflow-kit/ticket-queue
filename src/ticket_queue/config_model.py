@@ -181,6 +181,8 @@ class Rerank(Model):
     ttl: Duration = "24h"
     min_interval: Duration = "1h"
     daily_limit: Annotated[int, Field(ge=1, le=INT_MAX)] = 8
+    # USD of recorded cost per local day that automatic runs may add up to (D-39); null: no cap
+    max_cost: Annotated[float, Field(ge=1e-6, le=10000, allow_inf_nan=False)] | None = None
     auto: bool = False
     permission_profile: Annotated[str, StringConstraints(min_length=1)] | None = None
     plugin_dir: Annotated[str, StringConstraints(min_length=1)] | None = None

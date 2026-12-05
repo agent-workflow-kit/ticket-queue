@@ -302,6 +302,8 @@ _BODY: dict[str, dict[str, _Check]] = {
             "rerank_disabled",
             "no_candidates",
             "backoff",
+            "max_cost",
+            "max_cost_unknown",
         ),
     },
     "prune": {"counts": _counts, "dry_run": _bool},
