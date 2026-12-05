@@ -27,6 +27,7 @@ shared contracts package.
 - Interface first: write `docs/interface.md` and `schemas/` before implementation.
 - Semver. A breaking interface change is, before 1.0, a `feat` commit whose title names the break (never `!` before 1.0), and from 1.0 on a `!` commit; the title becomes the changelog line (details go in the PR body). Either way, update `awkit-docs/interface-registry.md`. Never hand-edit CHANGELOG.md or the version.
 - Run `make verify` before every commit.
+- Golden files live in `tests/golden/`. Regenerate them with `TQ_UPDATE_GOLDEN=1 uv run pytest tests/test_golden*.py`, then review the diff. `stable()` in `tests/golden.py` normalizes only run-varying values (duration_ms, run_id, input_hash); tests replace temp paths themselves.
 - All subprocess and HTTP calls go through `src/ticket_queue/gateway.py`, so tests can substitute fakes
   (fake binaries live in `tests/fakebin/`).
 - Never run destructive git commands (reset, checkout --, clean, restore, force-push) and never

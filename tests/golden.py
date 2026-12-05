@@ -6,6 +6,7 @@ Set ``TQ_UPDATE_GOLDEN=1`` to (re)write the file instead of comparing.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 GOLDEN_DIR = Path(__file__).parent / "golden"
@@ -25,3 +26,11 @@ def assert_golden(name: str, actual: str, *, directory: Path = GOLDEN_DIR) -> No
         raise AssertionError(f"missing golden file {path}; run with {UPDATE_ENV}=1 to create it")
     expected = path.read_bytes().decode("utf-8")
     assert actual == expected, f"output differs from golden file {path}"
+
+
+def stable(text: str) -> str:
+    """Replace the values that differ between runs: a measured duration, a random run id and the
+    input hash (it covers the per-test command path)."""
+    text = re.sub(r'"duration_ms": \d+', '"duration_ms": 0', text)
+    text = re.sub(r'"run_id": "[0-9a-f]{32}"', '"run_id": "' + "0" * 32 + '"', text)
+    return re.sub(r'"input_hash": "[0-9a-f]{64}"', '"input_hash": "' + "0" * 64 + '"', text)

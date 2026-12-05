@@ -11,16 +11,16 @@ import json
 import re
 import time
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from pathlib import Path
-from typing import Any
+from typing import Self, cast
 
 import pytest
 
 from tests.claimhelpers import claim_rows
 from tests.cmdhelpers import run
 from tests.fakes import FakeBins
-from tests.golden import assert_golden
+from tests.golden import assert_golden, stable
 from tests.helpers import validate_against
 from tests.junkhelpers import JUNK, inject
 from tests.manualhelpers import CONFIG, config_file, sql
@@ -37,21 +37,13 @@ NOW = datetime(2036, 12, 1, 9, 0, 0, tzinfo=UTC)
 
 
 @pytest.fixture
-def utc(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def utc() -> Iterator[None]:
     """The process time zone is UTC (the rerank rig's clock is a local wall-clock time)."""
-    monkeypatch.setenv("TZ", "UTC")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TZ", "UTC")
+        time.tzset()
+        yield
     time.tzset()
-    yield
-    monkeypatch.undo()
-    time.tzset()
-
-
-def stable(text: str) -> str:
-    """Replace the values that differ between runs: a measured duration, a random run id and the
-    input hash (it covers the per-test command path)."""
-    text = re.sub(r'"duration_ms": \d+', '"duration_ms": 0', text)
-    text = re.sub(r'"run_id": "[0-9a-f]{32}"', '"run_id": "' + "0" * 32 + '"', text)
-    return re.sub(r'"input_hash": "[0-9a-f]{64}"', '"input_hash": "' + "0" * 64 + '"', text)
 
 
 def emit(
@@ -84,12 +76,12 @@ def test_validate_with_the_tickets_and_views_checks(
 def test_claims_with_the_unreadable_rows_warning(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class Clock(datetime):
+    class FixedClock(datetime):
         @classmethod
-        def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
-            return NOW
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cast(Self, NOW)
 
-    monkeypatch.setattr(cmd_claims, "datetime", Clock)
+    monkeypatch.setattr(cmd_claims, "datetime", FixedClock)
     set_account("me-1")
     seed_ok("AB-1", title="Fix it")
     add_claim("AB-1", holder="agent-1", labels=["run=7"])

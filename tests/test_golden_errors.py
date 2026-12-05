@@ -1,30 +1,42 @@
-"""Golden files for the error envelope, one per distinct error family (issue #44).
+"""Golden files for the error envelope, one per error family that a test can reach (issue #44).
 
 ``claim-refused.json`` and ``why-hidden.json`` already cover ``refused`` (claimed, hidden). The
 others are one representative command each: not_found (10), invalid_argument (2), ambiguous_key
 (21), vetoed (11), lower_failed (12, with ``lower_error``), rerank_failed (12, with ``results``)
-and ``unavailable`` (12, a damaged store). ``internal`` has no golden (it must not occur).
+and ``unavailable`` (12, a damaged store). Codes with no golden are listed in ``NO_ERROR_GOLDEN``
+with a reason, and a test keeps that list and the schema enum in step.
 """
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from tests.claimhelpers import good, live
 from tests.cmdhelpers import run
 from tests.fakes import FakeBins
-from tests.golden import assert_golden
+from tests.golden import GOLDEN_DIR, assert_golden, stable
 from tests.helpers import validate_against
 from tests.manualhelpers import config_file, seed
 from tests.preclaimhelpers import VETO, single
 from tests.readhelpers import add_claim, seed_ok
 from tests.rerankhelpers import config as rerank_config
-from tests.test_golden_features import stable
+from tests.rerankhelpers import seed_three
 from tests.test_pre_claim import cfg_for
 from ticket_queue import statedir
+
+NO_ERROR_GOLDEN = {
+    "internal": "a bug class; it must never occur, so no command produces it",
+    "partial_results": "exit 12 with results; claim-batch-partial.json covers the partial shape",
+    "tui_missing": "needs the textual extra to be absent from a live install",
+    "tool_missing": "needs ticketctl or claude-session absent; the envelope is the shared one",
+    "tool_too_old": "needs a sibling tool older than the pinned minimum; shared envelope",
+    "schema_newer": "needs a state or config file written by a newer schema; shared envelope",
+    "not_implemented": "reserved for a 1.x surface that is not built yet",
+}
 
 
 def golden(
@@ -35,7 +47,7 @@ def golden(
     error: str,
     *argv: str,
     tmp: Path | None = None,
-) -> dict[str, object]:
+) -> dict[str, Any]:
     got, out, _ = run(capsys, cfg, *argv, "--json")
     assert got == code, out
     body = json.loads(out)
@@ -45,7 +57,7 @@ def golden(
     if tmp is not None:
         text = text.replace(str(tmp), "<TMP>")
     assert_golden(f"{name}.json", text)
-    return body  # type: ignore[no-any-return]
+    return body
 
 
 def test_not_found(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -64,7 +76,7 @@ def test_invalid_argument_bad_query(tmp_path: Path, capsys: pytest.CaptureFixtur
         "--query",
         "title = ",
     )
-    assert body["error"]["reason"] == "bad_query"  # type: ignore[index]
+    assert body["error"]["reason"] == "bad_query"
 
 
 def test_ambiguous_key(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -102,8 +114,6 @@ def test_lower_failed(
 
 
 def test_rerank_failed(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    from tests.rerankhelpers import seed_three
-
     cfg = rerank_config(tmp_path)
     (tmp_path / "goals.txt").write_text("g" * 3000)
     (tmp_path / "goals.txt").chmod(0o600)
@@ -128,3 +138,18 @@ def test_unavailable_damaged_store(tmp_path: Path, capsys: pytest.CaptureFixture
         "list",
         tmp=directory,
     )
+
+
+def test_every_error_code_has_a_golden_or_a_reason() -> None:
+    enum = set(
+        json.loads((Path(__file__).parents[1] / "schemas/defs.json").read_text())["$defs"][
+            "error_code"
+        ]["enum"]
+    )
+    covered = set()
+    for path in GOLDEN_DIR.glob("*.json"):
+        body = json.loads(path.read_text())
+        if isinstance(body, dict) and isinstance(body.get("error"), dict):
+            covered.add(body["error"]["code"])
+    assert covered.isdisjoint(NO_ERROR_GOLDEN), "a code with a golden must leave NO_ERROR_GOLDEN"
+    assert enum == covered | set(NO_ERROR_GOLDEN)
