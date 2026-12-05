@@ -1,6 +1,6 @@
 # ticket-queue: design
 
-Status: designed (2026-11-12, review passes 1 and 2 applied 2026-11-13), interface 0.1.0-design. The rules are in [interface.md](interface.md), the single normative source; this document records decisions, live verification, structure and test strategy, and links to the interface's headings instead of restating them.
+Status: designed (2026-11-12, review passes 1 and 2 applied 2026-11-13) and implemented; the decisions after D-28 were added during implementation. The rules are in [interface.md](interface.md), the single normative source; this document records decisions, live verification, structure and test strategy, and links to the interface's headings instead of restating them.
 
 ## Role and layer
 

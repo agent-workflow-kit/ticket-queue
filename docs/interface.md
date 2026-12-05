@@ -1,6 +1,6 @@
 # ticket-queue: interface
 
-Status: 0.1.0-design. Written before implementation (architecture §18.1). This document is the single normative source for ticket-queue's rules; `docs/design.md`, the README and the architecture link to its headings and never restate its tables. The `--json` shapes, hook payloads, config, log records and the re-rank documents are specified in [schemas/](../schemas/).
+Status: implemented (the released version is in the changelog; this document carries no version of its own). Written before implementation (architecture §18.1) and kept in step with it. This document is the single normative source for ticket-queue's rules; `docs/design.md`, the README and the architecture link to its headings and never restate its tables. The `--json` shapes, hook payloads, config, log records and the re-rank documents are specified in [schemas/](../schemas/).
 
 ticket-queue answers "which ticket should I do next?". It keeps a local pool of candidate tickets per board, read through ticketctl, decides which are eligible, scores them deterministically, optionally lets a model re-rank the top of the list, applies the user's pins and skips, and hands out the top ticket, optionally reserving it with a claim. It never writes to the ticket system: a claim is a local reservation, and status, assignee and sprint changes belong to the caller (through ticketctl).
 
@@ -343,7 +343,7 @@ Reserved codes follow design guide §4.2.
 | 10 | not found: a key in no store, an unknown or excluded board (`not_found`) |
 | 11 | a `pre-claim` hook vetoed `claim KEY` (`vetoed`, reason `pre_claim`, `details` `{key, hook, hook_reason}`); `next --claim` never exits 11 (a veto is a `pre_claim_vetoed` pass-over, and when every candidate is vetoed it exits 22) |
 | 12 | a lower tool failed, a refresh was partial, the store was contended or the tool cannot do it (`partial_results`, `lower_failed`, `rerank_failed`, `unavailable` with reason `contended` or without a reason for a lost lease or an unreadable store, `tui_missing`, `tool_missing`, `tool_too_old`, `schema_newer`, `not_implemented`; `output_too_large`, `deadline` and `unsafe_block` are reasons of `lower_failed`) |
-| 13 | not used in 0.x |
+| 13 | not used |
 | 14 to 19 | not used |
 | 20 | refused (`refused`), with `reason` in {`claimed`, `done`, `gone`, `skipped`, `hidden`, `holder_mismatch`, `not_held`, `rerank_disabled`, `not_in_pool`} |
 | 21 | ambiguous key (`ambiguous_key`; several sites hold it); `details.candidates` lists them |
