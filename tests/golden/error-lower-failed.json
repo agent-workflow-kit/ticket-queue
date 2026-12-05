@@ -1,0 +1,1 @@
+{"error": {"code": "lower_failed", "message": "ticketctl get failed for AB-1 on site main", "reason": null, "details": {"lower_error": {"tool": "ticketctl", "exit": 12, "code": "rate_limited", "reason": null}, "key": "AB-1"}}}

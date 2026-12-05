@@ -1,0 +1,1 @@
+{"installed": true, "changed": true, "interval": "30m", "block": ["# ticket-queue managed v1 every=30m", "PATH=<BIN>:<TMP>/sys/usr-local-bin:<TMP>/sys/usr-bin:<TMP>/sys/bin", "*/30 * * * * '<BIN>/ticket-queue' refresh --quiet", "17 3 * * * '<BIN>/ticket-queue' prune --quiet", "# ticket-queue managed end"], "dry_run": false}

@@ -1,0 +1,1 @@
+{"error": {"code": "vetoed", "message": "AB-1 was vetoed by the pre-claim hook: frozen for release", "reason": "pre_claim", "details": {"key": "AB-1", "hook": "pre-claim", "hook_reason": "frozen for release"}}}
