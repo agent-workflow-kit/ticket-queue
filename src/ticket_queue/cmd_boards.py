@@ -39,19 +39,21 @@ def boards(ctx: Context) -> Outcome:
     now = datetime.now(UTC)
     undelivered = 0
     notes: list[str] = []
+    warnings: list[dict[str, Any]] = []
     if store_exists():  # a missing store is not created by a read
         with Store.open(now=now) as store, store.read() as conn:
             enabled = [n for n, b in cfg.boards.items() if b.enabled]
             view = readview.load(conn, ctx, now, enabled)
             states = ticketout.board_states(conn, ctx, view, names)
             notes = readview.unreadable_note(view)
+            warnings = readview.unreadable_warnings(view)
             undelivered = outbox.undelivered_count(conn)
     else:
         states = [boardstate.board_state(None, cfg, n, now) for n in names]
     data: dict[str, Any] = {
         "count": len(states),
         "undelivered_events": undelivered,
-        "warnings": [],
+        "warnings": warnings,
         "refreshed_at": {s["board"]: s["refreshed_at"] for s in states},
         "stale": any(s["stale"] for s in states),
         "complete": not any(failures.affects_exit(s["status"]) for s in states),

@@ -95,6 +95,7 @@ def next_(ctx: Context) -> Outcome:
         obj = None if top is None else ticketout.ticket_object(conn, ctx, view, top)
         states = ticketout.board_states(conn, ctx, view, names)
         notes = [*notes, *readview.unreadable_note(view)]
+        warnings = [*warnings, *readview.unreadable_warnings(view)]
     fresh = ticketout.freshness(states)
     fresh["errors"] = errors
     data: dict[str, Any] = {
@@ -132,6 +133,7 @@ def _claim(
             ranked = list(view.head)
             matched = listquery.apply(view, ranked, compiled)
             notes = [*notes, *readview.unreadable_note(view)]
+            warnings = [*warnings, *readview.unreadable_warnings(view)]
             order = [
                 nextclaim.Candidate(
                     r.candidate.ticket.site,

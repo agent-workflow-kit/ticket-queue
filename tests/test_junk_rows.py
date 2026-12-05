@@ -96,12 +96,23 @@ def sanitize(value: Any) -> Any:
 
 
 def drop_pool(value: Any) -> Any:
-    """``value`` without the board ``pool`` counts (the one number a junk row is counted in)."""
+    """``value`` without the board ``pool`` counts and the ``unreadable_rows`` warning (D-40):
+    the two places a junk row is counted in."""
     if isinstance(value, dict):
-        return {k: drop_pool(v) for k, v in value.items() if k != "pool"}
+        return {
+            k: drop_pool(_without_unreadable(v) if k == "warnings" else v)
+            for k, v in value.items()
+            if k != "pool"
+        }
     if isinstance(value, list):
         return [drop_pool(v) for v in value]
     return value
+
+
+def _without_unreadable(warnings: Any) -> Any:
+    if not isinstance(warnings, list):
+        return warnings
+    return [w for w in warnings if not (isinstance(w, dict) and w.get("code") == "unreadable_rows")]
 
 
 def outputs(
@@ -480,7 +491,8 @@ def test_validate_and_next_claim_with_an_unreadable_row(
     live(fakebin, good("AB-1"), good("AB-3"))
     code, out, err = run(capsys, cfg, "validate", "--json")
     assert "internal" not in out + err, err[:300]
-    assert code == 0, out
+    assert code == 12, out  # the tickets check fails with the count (D-40)
+    assert [c["count"] for c in json.loads(out)["checks"] if c["name"] == "tickets"] == [1]
     code, out, err = run(capsys, cfg, "next", "--claim", "--json", "--holder", "h1")
     assert code == 0 and "internal" not in out + err, (out, err)
     assert json.loads(out)["ticket"]["key"] == "AB-1"

@@ -364,6 +364,13 @@ def load(
     return View(now, candidates, joined, dropped & extra_keys, applied, hidden_of, unreadable)
 
 
+def _unreadable_text(n: int) -> str:
+    return (
+        f"{n} stored ticket row{'s' if n != 1 else ''} cannot be read and "
+        f"{'are' if n != 1 else 'is'} ignored"
+    )
+
+
 def unreadable_note(view: View) -> list[str]:
     """The one stderr note of a command whose view skipped unreadable rows (empty otherwise).
 
@@ -372,11 +379,18 @@ def unreadable_note(view: View) -> list[str]:
     n = len(view.unreadable)
     if n == 0:
         return []
-    return [
-        f"note: {n} stored ticket row{'s' if n != 1 else ''} cannot be read and "
-        f"{'are' if n != 1 else 'is'} ignored; a refresh rewrites a row when its ticket is read "
-        "again"
-    ]
+    return [f"note: {_unreadable_text(n)}; a refresh rewrites a row when its ticket is read again"]
+
+
+def unreadable_warnings(view: View) -> list[dict[str, Any]]:
+    """The ``unreadable_rows`` warning of the same rows as ``unreadable_note`` (D-40).
+
+    Only the count, so it is the same for a hidden and a visible ticket; absent when zero.
+    """
+    n = len(view.unreadable)
+    if n == 0:
+        return []
+    return [{"code": "unreadable_rows", "message": _unreadable_text(n), "count": n}]
 
 
 def _apply_results(

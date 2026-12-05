@@ -113,6 +113,7 @@ def rerank(ctx: Context) -> Outcome:
             view = readview.load(conn, ctx, now, enabled)
             shown = ticketout.board_states(conn, ctx, view, names)
             unreadable = readview.unreadable_note(view)
+            unreadable_warns = readview.unreadable_warnings(view)
     finally:
         if scratch is not None:
             scratch.cleanup()
@@ -137,7 +138,7 @@ def rerank(ctx: Context) -> Outcome:
         )
     data: dict[str, Any] = {
         "results": results,
-        "warnings": [],
+        "warnings": unreadable_warns,
         "complete": not failed,
         "errors": errors,
         "boards": shown,

@@ -76,7 +76,11 @@ def show(ctx: Context) -> Outcome:
         view, ranked, names = locate(conn, ctx, now, ctx.args.key)
         obj = ticketout.ticket_object(conn, ctx, view, ranked, full=True)
         states = ticketout.board_states(conn, ctx, view, names)
-    data: dict[str, Any] = {"ticket": obj, "warnings": [], **ticketout.freshness(states)}
+    data: dict[str, Any] = {
+        "ticket": obj,
+        "warnings": readview.unreadable_warnings(view),
+        **ticketout.freshness(states),
+    }
     return Outcome(
         data=data,
         text=ticketout.show_text(obj, data["refreshed_at"]),

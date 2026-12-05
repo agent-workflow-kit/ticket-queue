@@ -107,7 +107,7 @@ def why_data(
         "failures": {"consecutive_failures": joined.failures, "last_failure_at": last_failure},
         "rerank": o["rerank"],
         "rerank_summary": None if c.board is None else ticketout.rerank_summary(view, ctx, c.board),
-        "warnings": o["warnings"] + _claim_warnings(o),
+        "warnings": o["warnings"] + _claim_warnings(o) + readview.unreadable_warnings(view),
         **ticketout.freshness(states),
     }
     return data, o

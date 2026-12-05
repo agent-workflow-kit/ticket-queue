@@ -352,7 +352,9 @@ SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("unskip", "end a skip", _key, 28),
     CommandSpec("rerank", "run the model re-rank", _args_rerank, 34),
     CommandSpec("boards", "list the configured boards", _args_none, 10),
-    CommandSpec("validate", "check config, plugin and sibling tools", _args_validate, 10),
+    CommandSpec(
+        "validate", "check config, plugin, sibling tools and stored rows", _args_validate, 10
+    ),
     CommandSpec("cron install", "install the crontab block", _args_cron, 31),
     CommandSpec("cron uninstall", "remove the crontab block", _args_cron, 31),
     CommandSpec("export", "print log.jsonl records", _args_export, 9),

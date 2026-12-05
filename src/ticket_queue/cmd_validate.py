@@ -14,6 +14,8 @@ failed and, for a sibling, the exit code.
 ``--probe`` (``probe.run_probe``) runs after these checks: one re-rank of the sample through the
 configured slot, reported as the ``probe`` check and object; ``sandbox_inactive`` is warned when
 the probe's sandbox was inactive. It changes no durable state.
+The ``tickets`` check (D-40) appears only when stored ticket rows cannot be read: it fails with
+their count (never a key or content). It reads the rows without the housekeeping sweep.
 ``undelivered_events`` and the ``orphan_events`` warning come from the store (read only; a
 missing or unreadable store reports 0).
 The per-site checks follow the ``ticketctl`` check: ``whoami.<site>`` (``ticketctl whoami``, read
@@ -27,12 +29,13 @@ from __future__ import annotations
 
 import os
 import re
+import sqlite3
 from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from . import accounts, cron, gateway, inputfile, outbox, probe, render, store
+from . import accounts, cron, gateway, inputfile, model, outbox, probe, render, store
 from .cli import Context, Outcome
 from .config import Config
 from .exitcodes import TqError
@@ -57,10 +60,12 @@ def _msg(text: str) -> str:
     return render.sanitize_line(text, max_chars=MESSAGE_MAX)
 
 
-def _check(name: str, ok: bool, message: str | None = None) -> Check:
+def _check(name: str, ok: bool, message: str | None = None, count: int | None = None) -> Check:
     check: Check = {"name": name, "ok": ok}
     if message is not None:
         check["message"] = _msg(message)
+    if count is not None:
+        check["count"] = count
     return check
 
 
@@ -348,6 +353,32 @@ def _views_checks(cfg: Config) -> list[Check]:
     return [_check("views", False, summary.removeprefix("views: "))] if summary else []
 
 
+def _tickets_checks() -> list[Check]:
+    """One failing ``tickets`` check with the count of unreadable stored ticket rows (D-40).
+
+    Reads every ``tickets`` row in one read transaction, without the sweep (which deletes some
+    damaged rows) and writes nothing. Every unreadable row counts, a damaged tombstone and a row
+    whose ``site`` or ``key`` is not UTF-8 too, so the number never depends on whether the ticket
+    would have been hidden. Nothing is added when there is no store, it cannot be read, or every
+    row is readable.
+    """
+    if not store.exists():
+        return []
+    junk: list[tuple[str, str]] = []
+    hidden_junk: list[tuple[str, str]] = []
+    try:
+        with store.Store.open() as opened, opened.read() as conn:
+            for _ in model.load_all(conn, junk, hidden_junk):
+                pass
+    except (TqError, sqlite3.Error):
+        return []
+    n = len(junk) + len(hidden_junk)
+    if n == 0:
+        return []
+    plural = "s" if n != 1 else ""
+    return [_check("tickets", False, f"{n} stored ticket row{plural} cannot be read", n)]
+
+
 def validate(ctx: Context) -> Outcome:
     cfg = ctx.cfg
     checks: list[Check] = [_check("config", True, "valid")]
@@ -356,6 +387,7 @@ def validate(ctx: Context) -> Outcome:
     checks.append(profile_check)
     checks += _goals_checks(cfg)
     checks += _views_checks(cfg)
+    checks += _tickets_checks()
     checks += _cron_checks(cfg)
     tc_check, tc_version = _sibling("ticketctl", _call("ticketctl", cfg))
     checks.append(tc_check)

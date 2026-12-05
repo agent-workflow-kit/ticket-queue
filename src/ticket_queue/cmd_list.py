@@ -59,7 +59,7 @@ def list_(ctx: Context) -> Outcome:
         if compiled.text is None
         else render.sanitize_line(compiled.text, max_chars=1000),
         "rerank": {n: ticketout.rerank_summary(view, ctx, n) for n in names},
-        "warnings": compiled.warnings,
+        "warnings": [*compiled.warnings, *readview.unreadable_warnings(view)],
         "refreshed_at": {s["board"]: s["refreshed_at"] for s in states},
         "stale": any(s["stale"] for s in states),
         "complete": not any(failures.affects_exit(s["status"]) for s in states),

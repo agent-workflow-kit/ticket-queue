@@ -24,6 +24,11 @@
             "type": "string",
             "maxLength": 1024,
             "x-untrusted": true
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Only on the tickets check: how many stored ticket rows cannot be read (D-40)."
           }
         },
         "additionalProperties": false,
