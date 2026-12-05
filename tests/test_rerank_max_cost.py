@@ -177,6 +177,22 @@ def test_a_damaged_or_far_future_stored_day_is_overwritten_by_the_next_cost(stor
             assert results.cost_state(conn, NOW) == (200_000, 0)
 
 
+@pytest.mark.parametrize(
+    ("ahead", "total"),
+    [(2, (0, 1)), (3, (200_000, 0))],
+    ids=["horizon-is-a-real-later-day-and-drops", "past-horizon-is-damage-and-is-overwritten"],
+)
+def test_the_stored_day_horizon_is_two_days(ahead: int, total: tuple[int, int]) -> None:
+    stored = results.local_day(NOW + timedelta(days=ahead))
+    with Store.open(now=NOW) as store:
+        with store.write() as tx:
+            tx.set_meta("rerank_cost", json.dumps({"day": stored, "costed": 4, "micro": 900}))
+            results.count_start(tx, NOW)
+            results.record_cost(tx, NOW, 0.2)
+        with store.read() as conn:
+            assert results.cost_state(conn, NOW) == total
+
+
 def test_a_cost_for_yesterday_is_still_dropped_when_today_is_stored() -> None:
     yesterday = NOW - timedelta(days=1)
     with Store.open(now=NOW) as store:
@@ -571,8 +587,8 @@ def test_the_unknown_cost_skip_names_the_causes_and_the_manual_override(
     code, out, err = run(capsys, cfg, "refresh", "--board", "zeta", "--json")
     assert json.loads(out)["rerank"][0]["reason"] == "max_cost_unknown"
     (note,) = [n for n in err.splitlines() if "paused until the next local day" in n]
-    assert "Raising or removing rerank.max_cost does not lift it" in note
-    assert "`rerank` manually" in note
+    assert "Raising rerank.max_cost does not lift it; removing the cap does" in note
+    assert "A manual `rerank` runs regardless but does not clear the block" in note
 
 
 def test_the_reasons_are_in_the_schema_enum_and_the_log_enum() -> None:

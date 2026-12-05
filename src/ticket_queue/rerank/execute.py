@@ -140,8 +140,9 @@ def skipped(board: str, reason: str) -> dict[str, Any]:
 _SKIP_NOTES = {
     "max_cost_unknown": (
         "automatic re-rank paused until the next local day: a run started today has no recorded "
-        "cost (failed, still running, or a custom rerank.command). Raising or removing "
-        "rerank.max_cost does not lift it; run `rerank` manually to override."
+        "cost (failed, still running, or a custom rerank.command). Raising rerank.max_cost does "
+        "not lift it; removing the cap does. A manual `rerank` runs regardless but does not "
+        "clear the block."
     ),
     "max_cost": (
         "today's recorded cost reached rerank.max_cost; automatic re-rank resumes at the next "
