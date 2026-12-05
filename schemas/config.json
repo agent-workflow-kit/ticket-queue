@@ -401,6 +401,14 @@
         "refresh_repeat": {
           "$ref": "#/$defs/duration",
           "default": "6h"
+        },
+        "pre-claim": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/pre_claim_entry"
+          },
+          "default": [],
+          "description": "Synchronous veto hooks run before a new claim; entries run in order and the first veto wins. Exit 11 vetoes; any other outcome fails open."
         }
       },
       "additionalProperties": false
@@ -850,6 +858,34 @@
     "board_name": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+    },
+    "pre_claim_entry": {
+      "type": "object",
+      "properties": {
+        "cmd": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "timeout": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 60
+            },
+            {
+              "$ref": "#/$defs/duration"
+            }
+          ],
+          "default": 5,
+          "description": "1 to 60 seconds, or a duration of at most 60 seconds (the loader checks the bound of a duration)."
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "cmd"
+      ]
     }
   }
 }

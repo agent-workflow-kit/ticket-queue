@@ -6,6 +6,9 @@ docs/interface.md, ``next`` and Claims. ``cmd_next`` hands over the candidate li
 - the candidates are read live with ``ticketctl get``, in batches of up to ``BATCH`` consecutive
   candidates of one site, outside any write transaction; every candidate examined counts toward
   ``claim.scan_limit``, and a batch never reads past the limit;
+- after a pre-claim hook has run (it can take minutes) the rest of the batch is read again, so the
+  hook is only asked about a ticket that passed a live read; one ``preclaim.Budget`` bounds the
+  hook time of the whole command;
 - each candidate then gets one ``BEGIN IMMEDIATE`` transaction (the same one ``claim KEY`` uses):
   the fresh read is stored through the single writer, the rules are evaluated on it with every rule
   (``claims.evaluate_named`` with ``named_claim=False``), and the first candidate that passes gets
@@ -29,7 +32,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from . import claims, departures, liveread, manual, readview, ticketout, ticketstore
+from . import claims, departures, liveread, manual, preclaim, readview, ticketout, ticketstore
 from .cli import Context, hold_signals, release_signals
 from .exitcodes import TqError
 from .model import load_ticket
@@ -54,6 +57,7 @@ class Scan:
     examined: int = 0
     claimed: dict[str, Any] | None = None  # {"ticket", "claim", "boards", "states"} once claimed
     unexamined: int = 0  # candidates left when the scan stopped (not counting duplicates)
+    warnings: list[dict[str, Any]] = field(default_factory=list)  # pre_claim_failed, per entry
 
 
 def _now() -> datetime:
@@ -90,8 +94,10 @@ def _examine(
     issued: datetime,
     names: list[str],
     ttl_s: int | None,
+    gate: bool = False,
 ) -> dict[str, Any]:
-    """One candidate's transaction: ``{"passed": entry}`` or ``{"claimed": {...}}``."""
+    """One candidate's transaction: ``{"passed": entry}``, ``{"claimed": {...}}`` or, when the
+    pre-claim hook still has to be asked, ``{"gate": {...}}`` (the read is committed, no claim)."""
     conn = tx.conn
     # The write lock can be waited for: every time below counts from the lock being held.
     now = tx.store.now = _now()
@@ -137,6 +143,13 @@ def _examine(
         return {"passed": _passed(cand, key, aliases, reason)}
     labels = claims.merge_labels([], ctx.args.label)
     ttl = ttl_s if ttl_s is not None else claims.default_ttl_s(ctx)
+    if gate and not ctx.dry_run:
+        return {
+            "gate": {
+                "site": site, "key": key, "board": board, "ttl_s": ttl,
+                "requested_keys": ticketstore.requested_keys(conn, site, key),
+            }
+        }  # fmt: skip
     claims.record(
         tx, ctx, site=site, key=key, board=board, holder=ctx.args.holder, labels=labels, now=now,
         ttl_s=ttl, existing=existing, previous=None,
@@ -170,9 +183,10 @@ def _attempt(
     issued: datetime,
     names: list[str],
     ttl_s: int | None,
+    gate: bool = False,
 ) -> dict[str, Any]:
     def work(tx: Tx) -> dict[str, Any]:
-        return _examine(tx, ctx, cand, fetched, issued=issued, names=names, ttl_s=ttl_s)
+        return _examine(tx, ctx, cand, fetched, issued=issued, names=names, ttl_s=ttl_s, gate=gate)
 
     return manual._transact(ctx, store, work)
 
@@ -186,6 +200,70 @@ def _passed_unread(cand: Candidate) -> dict[str, Any]:
     return _passed(cand, cand.key, cand.requested_keys, "read_failed")
 
 
+def _settle(
+    ctx: Context,
+    store: Store,
+    site: str,
+    cand: Candidate,
+    fetched: Fetched,
+    issued: datetime,
+    names: list[str],
+    ttl_s: int | None,
+    out: Scan,
+    gate: bool,
+) -> dict[str, Any] | None:
+    """One candidate's transaction with the busy retry; None when the re-read settled nothing."""
+    try:
+        return _attempt(store, ctx, cand, fetched, issued, names, ttl_s, gate)
+    except TqError as err:
+        if err.code != "unavailable" or err.reason != "contended":
+            raise
+    issued, again = _read(ctx, site, [cand.key])  # steps 2 to 4 once more
+    again_fetched = again.get(cand.key, (departures.UNCHECKED, None))
+    if again_fetched[0] == departures.UNCHECKED:
+        out.passed_over.append(_passed_unread(cand))
+        return None
+    return _attempt(store, ctx, cand, again_fetched, issued, names, ttl_s, gate)
+
+
+def _ask_hook(
+    ctx: Context,
+    store: Store,
+    site: str,
+    cand: Candidate,
+    fetched: Fetched,
+    issued: datetime,
+    gate: dict[str, Any],
+    names: list[str],
+    ttl_s: int | None,
+    out: Scan,
+    budget: preclaim.Budget,
+) -> dict[str, Any] | None:
+    """Run the pre-claim hook with no transaction open; a veto passes the ticket over, anything
+    else re-reads it and re-validates it in a new transaction (the hook never decides alone).
+    The hook's failure warnings are kept only when that transaction claims the ticket."""
+    if budget.exhausted():  # no hook runs and no time passed: the read just made is still live
+        verdict = preclaim.exhausted_verdict(gate["key"])
+    else:
+        verdict = preclaim.check(
+            ctx.cfg, site=gate["site"], key=gate["key"], board=gate["board"],
+            holder=ctx.args.holder, ttl_s=gate["ttl_s"], budget=budget,
+        )  # fmt: skip
+        if verdict.vetoed:
+            return {
+                "passed": _passed(cand, gate["key"], gate["requested_keys"], "pre_claim_vetoed")
+            }
+        issued, again = _read(ctx, site, [cand.key])
+        fetched = again.get(cand.key, (departures.UNCHECKED, None))
+        if fetched[0] == departures.UNCHECKED:
+            out.passed_over.append(_passed_unread(cand))
+            return None
+    result = _settle(ctx, store, site, cand, fetched, issued, names, ttl_s, out, False)
+    if result is not None and "claimed" in result:
+        out.warnings.extend(verdict.warnings)
+    return result
+
+
 def scan(
     ctx: Context, store: Store, candidates: Sequence[Candidate], names: list[str], ttl_s: int | None
 ) -> Scan:
@@ -197,7 +275,9 @@ def scan(
     it is charged no scan-limit slot.
     """
     limit = ctx.cfg.claim.scan_limit
+    gate = preclaim.wanted(ctx.cfg)
     out = Scan()
+    budget = preclaim.Budget()
     seen: set[tuple[str, str]] = set()
     index = 0
     while index < len(candidates) and out.examined < limit:
@@ -214,7 +294,9 @@ def scan(
         if not batch:
             continue
         issued, outcomes = _read(ctx, site, [c.key for c in batch])
-        for cand in batch:
+        pending = list(batch)
+        while pending:
+            cand = pending.pop(0)
             fetched = outcomes.get(cand.key, (departures.UNCHECKED, None))
             canonical = (site, cand.key)
             if fetched[0] == departures.TICKET and fetched[1] is not None:
@@ -226,20 +308,39 @@ def scan(
             if fetched[0] == departures.UNCHECKED:  # nothing verified, nothing stored: no lock
                 out.passed_over.append(_passed_unread(cand))
                 continue
-            try:
-                result = _attempt(store, ctx, cand, fetched, issued, names, ttl_s)
-            except TqError as err:
-                if err.code != "unavailable" or err.reason != "contended":
-                    raise
-                issued, again = _read(ctx, site, [cand.key])  # steps 2 to 4 once more
-                again_fetched = again.get(cand.key, (departures.UNCHECKED, None))
-                if again_fetched[0] == departures.UNCHECKED:
-                    out.passed_over.append(_passed_unread(cand))
-                    continue
-                result = _attempt(store, ctx, cand, again_fetched, issued, names, ttl_s)
-            if "claimed" in result:
+            result = _settle(ctx, store, site, cand, fetched, issued, names, ttl_s, out, gate)
+            reread = unread = False
+            if result is not None and "gate" in result:
+                # the hook can run for minutes: the rest of the batch was read before it, so it is
+                # read again and the hook only ever runs for a ticket that passed a live read
+                ran = budget.runs
+                result = _ask_hook(
+                    ctx, store, site, cand, fetched, issued, result["gate"], names, ttl_s, out,
+                    budget,
+                )  # fmt: skip
+                reread = budget.runs != ran and bool(pending)
+                if reread and not (result is not None and "claimed" in result):
+                    try:
+                        issued, outcomes = _read(ctx, site, [c.key for c in pending])
+                    except TqError:  # the vetoes and pass-overs so far stay: the rest is unread
+                        unread = True
+            if result is not None and "claimed" in result:
                 out.claimed = result["claimed"]
                 return out
-            out.passed_over.append(result["passed"])
+            if result is not None:
+                out.passed_over.append(result["passed"])
+            if unread:
+                for rest in pending:
+                    if (site, rest.key) not in seen:
+                        out.examined += 1
+                        seen.add((site, rest.key))
+                        out.passed_over.append(_passed_unread(rest))
+                return _finish(out, candidates, index, seen)
+    return _finish(out, candidates, index, seen)
+
+
+def _finish(
+    out: Scan, candidates: Sequence[Candidate], index: int, seen: set[tuple[str, str]]
+) -> Scan:
     out.unexamined = sum(1 for c in candidates[index:] if (c.site, c.key) not in seen)
     return out

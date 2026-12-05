@@ -213,7 +213,11 @@ def _args_list(p: argparse.ArgumentParser) -> None:
 
 def _args_next(p: argparse.ArgumentParser) -> None:
     _add_board(p)
-    p.add_argument("--claim", action="store_true", help="claim the ticket")
+    p.add_argument(
+        "--claim",
+        action="store_true",
+        help="claim the ticket (a pre-claim hook may pass candidates over)",
+    )
     _add_claim_options(p)
     _add_query(p)
     p.add_argument("--refresh", action="store_true", help="refresh stale boards first")
@@ -333,7 +337,12 @@ SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("show", "print one stored ticket", _key, 23),
     CommandSpec("why", "explain a ticket's score and verdicts", _key, 24),
     CommandSpec("next", "print the top eligible ticket, optionally claiming it", _args_next, 24),
-    CommandSpec("claim", "reserve a ticket or renew a claim", _args_claim, 25),
+    CommandSpec(
+        "claim",
+        "reserve a ticket or renew a claim (exit 11: a pre-claim hook vetoed)",
+        _args_claim,
+        25,
+    ),
     CommandSpec("release", "end a claim", _args_release, 26),
     CommandSpec("claims", "list live claims", _args_claims, 29),
     CommandSpec("pin", "append a ticket to the pin list", _args_pin, 28),
@@ -735,8 +744,11 @@ def _marked_lines(text: str) -> str:
     return render.sanitize_text(text)
 
 
-def _error_writes(err: TqError, *, as_json: bool) -> _Writes:
-    writes: _Writes = [("err", f"{PROG}: error: {safe_message(err.message)}\n")]
+def _error_writes(err: TqError, *, as_json: bool, quiet: bool = False) -> _Writes:
+    writes: _Writes = []
+    if not quiet:
+        writes.extend(("err", f"{render.sanitize_line(note)}\n") for note in err.notes)
+    writes.append(("err", f"{PROG}: error: {safe_message(err.message)}\n"))
     if as_json:
         writes.append(("out", _dumps(envelope(err))))
     return writes
@@ -900,7 +912,9 @@ def _produce(argv: Sequence[str]) -> tuple[int, _Writes, Iterator[str] | None]:
         return outcome.exit_code, _outcome_writes(ctx, outcome), outcome.stream
     except TqError as err:
         try:
-            return err.exit_code, _error_writes(err, as_json=as_json), None
+            seen = _delivery["ctx"]
+            quiet = seen is not None and seen.quiet
+            return err.exit_code, _error_writes(err, as_json=as_json, quiet=quiet), None
         except Exception as exc:  # e.g. details that are not JSON
             return (*_internal(exc, as_json=as_json, verbose=verbose), None)
     except Exception as exc:  # the last resort: exit 1, no traceback unless --verbose

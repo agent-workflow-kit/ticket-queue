@@ -159,6 +159,40 @@ def build_payload(
     return payload
 
 
+def pre_claim_payload(
+    event_ts: str,
+    *,
+    site: str,
+    key: str,
+    board: str | None,
+    holder: str | None,
+    ttl_s: int,
+) -> dict[str, Any]:
+    """The stdin of a ``pre-claim`` hook (``schemas/hooks/pre-claim.json``): identifiers only.
+
+    No event is written, so there is no ``event_id`` or ``seq``; no labels, no ticket text. Like
+    ``build_payload`` it raises for an identifier that fails its pattern and drops a bad holder or
+    board.
+    """
+    object_id = ticket_object_id(site, key)
+    if _text(event_ts, _TS) is None or _text(object_id, _OBJECT_ID) is None:
+        raise ValueError("invalid time or object id")
+    if _text(key, _KEY) is None or _text(site, _SITE) is None:
+        raise ValueError("invalid key or site")
+    return {
+        "tool": "ticket-queue",
+        "hook": "pre-claim",
+        "event_ts": event_ts,
+        "object_type": "ticket",
+        "object_id": object_id,
+        "board": _text(board, _BOARD),
+        "key": key,
+        "site": site,
+        "holder": _text(holder, _HOLDER),
+        "ttl_s": max(1, int(ttl_s)),
+    }
+
+
 def _dump(payload: Mapping[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=True, allow_nan=False, sort_keys=True)
 

@@ -111,6 +111,22 @@ def _hook_timeout(value: Any) -> Any:
     raise ValueError("must be 1 to 600 seconds or a duration such as 30s")
 
 
+PRE_CLAIM_TIMEOUT_DEFAULT = 5
+PRE_CLAIM_TIMEOUT_MAX_S = 60
+
+
+def _pre_claim_timeout(value: Any) -> Any:
+    """1 to 60 seconds, or a duration of at most 60 seconds (a gate on every new claim)."""
+    message = "must be 1 to 60 seconds or a duration of at most 60s such as 5s or 500ms"
+    if type(value) is int and 1 <= value <= PRE_CLAIM_TIMEOUT_MAX_S:
+        return value
+    if isinstance(value, str) and _DURATION.fullmatch(value):
+        seconds = grammars.parse_duration(value).total_seconds()
+        if 0 < seconds <= PRE_CLAIM_TIMEOUT_MAX_S:
+            return value
+    raise ValueError(message)
+
+
 # --- sections ---------------------------------------------------------------------------
 
 
@@ -208,7 +224,18 @@ class HookEntry(Model):
     async_: bool = Field(default=False, alias="async")
 
 
+class PreClaimEntry(Model):
+    """A ``pre-claim`` entry: synchronous by nature, so no ``async``; a short default timeout."""
+
+    cmd: Annotated[str, StringConstraints(min_length=1, max_length=4096)]
+    timeout: Annotated[Any, PlainValidator(_pre_claim_timeout)] = PRE_CLAIM_TIMEOUT_DEFAULT
+
+
 def _hooks() -> list[HookEntry]:
+    return []
+
+
+def _pre_claim_entries() -> list[PreClaimEntry]:
     return []
 
 
@@ -220,6 +247,7 @@ class Hooks(Model):
     post_auto_skip: list[HookEntry] = Field(default_factory=_hooks, alias="post-auto-skip")
     post_refresh: list[HookEntry] = Field(default_factory=_hooks, alias="post-refresh")
     post_rerank: list[HookEntry] = Field(default_factory=_hooks, alias="post-rerank")
+    pre_claim: list[PreClaimEntry] = Field(default_factory=_pre_claim_entries, alias="pre-claim")
     refresh_repeat: Duration = "6h"
 
 

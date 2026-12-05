@@ -233,7 +233,8 @@ _TICKET: dict[str, _Check] = {
 _TTY: dict[str, _Check] = {"tty": _bool}
 _ERROR_CODES = (
     "internal invalid_argument not_found partial_results lower_failed rerank_failed unavailable "
-    "tui_missing tool_missing tool_too_old schema_newer not_implemented refused ambiguous_key"
+    "tui_missing tool_missing tool_too_old schema_newer not_implemented refused ambiguous_key "
+    "vetoed"
 ).split()
 _RERANK_REASONS = (
     "tool_missing tool_too_old sandbox_unavailable launch_failed unreported blocked timeout "

@@ -112,8 +112,9 @@ browse:
 cron:
   env_file: null                  # the absolute path of a user-owned env file sourced by the cron line
 
-# Post-hooks only in 0.x. Each entry: cmd (run via sh -c), timeout (1 to 600 seconds or a duration; default 30),
-# async (default false).
+# Post-hooks: each entry is cmd (run via sh -c), timeout (1 to 600 seconds or a duration; default 30),
+# async (default false). pre-claim is the one synchronous hook: entries are {cmd, timeout} only
+# (timeout 1 to 60 seconds, default 5); exit 11 vetoes a new claim, anything else lets it proceed.
 hooks:
   refresh_repeat: 6h              # post-refresh repeats at most this often while a board stays failed
   post-claim: []
@@ -121,8 +122,11 @@ hooks:
   post-auto-skip: []
   post-refresh: []
   post-rerank: []
+  pre-claim: []
   # post-claim:
   #   - {cmd: "notify-send claimed", timeout: 10, async: true}
+  # pre-claim:
+  #   - {cmd: "/usr/local/bin/claim-gate", timeout: 5}   # exit 11 vetoes, with its first output line as the reason
 
 log:
   max_bytes: 10MiB                # log.jsonl rotation size

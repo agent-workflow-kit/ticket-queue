@@ -58,9 +58,10 @@
               "unblocked",
               "assignee",
               "parent",
-              "read_failed"
+              "read_failed",
+              "pre_claim_vetoed"
             ],
-            "description": "The failing rule's name, gone for a ticket not found, or read_failed for any other per-key error."
+            "description": "The failing rule's name, gone for a ticket not found, or read_failed for any other per-key error. pre_claim_vetoed: the pre-claim hook vetoed the ticket for this call."
           }
         },
         "additionalProperties": false,

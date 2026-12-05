@@ -33,7 +33,7 @@ Specified in [docs/interface.md](docs/interface.md#commands).
 - `ticket-queue rerank`
 - `ticket-queue boards`, `validate [--probe]`, `cron install|uninstall`, `export`, `prune`, `browse`
 
-Exit codes follow the design guide. The tool-specific code is 22: `next` found no eligible candidate (`list` always exits 0 and reports `empty`). Errors carry a closed `error.code` per exit (`invalid_argument`, `not_found`, `partial_results`, `lower_failed`, `refused`, `ambiguous_key` and others) and a separate `error.reason` such as `claimed`, `done`, `gone`, `skipped`, `hidden`, `holder_mismatch`, `not_held`, `not_in_pool`, `bad_query`, `invalid_config` (an invalid config is exit 2 `invalid_argument`, reason `invalid_config`), `unsafe_path`, `unsafe_block`, `too_many_labels`, `result_file_exists`, `contended` or `deadline`. A board has the status `ok`, `refresh_failed`, `truncated`, `disabled` (a configuration error, retried on every refresh) or `excluded` (`enabled: false`; never affects an exit code). Every command accepts `--yes` and ignores it (no command asks for confirmation). See [Exit codes](docs/interface.md#exit-codes).
+Exit codes follow the design guide. The tool-specific codes are 22 (`next` found no eligible candidate; `list` always exits 0 and reports `empty`) and 11 (`claim KEY` was vetoed by the `pre-claim` hook: `vetoed`, reason `pre_claim`). Errors carry a closed `error.code` per exit (`invalid_argument`, `not_found`, `partial_results`, `lower_failed`, `refused`, `ambiguous_key`, `vetoed` and others) and a separate `error.reason` such as `claimed`, `done`, `gone`, `skipped`, `hidden`, `holder_mismatch`, `not_held`, `not_in_pool`, `pre_claim`, `bad_query`, `invalid_config` (an invalid config is exit 2 `invalid_argument`, reason `invalid_config`), `unsafe_path`, `unsafe_block`, `too_many_labels`, `result_file_exists`, `contended` or `deadline`. A board has the status `ok`, `refresh_failed`, `truncated`, `disabled` (a configuration error, retried on every refresh) or `excluded` (`enabled: false`; never affects an exit code). Every command accepts `--yes` and ignores it (no command asks for confirmation). See [Exit codes](docs/interface.md#exit-codes).
 
 ## Dependencies
 
@@ -49,7 +49,7 @@ A missing sibling produces an error naming its install command.
 
 ## Hooks
 
-`post-claim`, `post-release`, `post-auto-skip`, `post-refresh` (fires on changes), `post-rerank` (failed runs only), delivered at least once with an `event_id` and a `seq`, by the commands that write. See [Hooks](docs/interface.md#hooks).
+`post-claim`, `post-release`, `post-auto-skip`, `post-refresh` (fires on changes), `post-rerank` (failed runs only), delivered at least once with an `event_id` and a `seq`, by the commands that write. `pre-claim` is the one synchronous hook: it runs before a new claim (`claim KEY`, `next --claim`) and a hook that exits 11 vetoes it; any other outcome fails open with a `pre_claim_failed` warning, and no event is written. See [Hooks](docs/interface.md#hooks).
 
 ## Install
 

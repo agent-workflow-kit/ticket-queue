@@ -499,7 +499,7 @@ def test_error_code_maps_to_its_exit_and_validates(
 def test_error_table_matches_defs_schema() -> None:
     defs = json.loads((ROOT / "schemas" / "defs.json").read_text(encoding="utf-8"))["$defs"]
     assert set(ERROR_EXIT) == set(defs["error_code"]["enum"])
-    assert set(ERROR_EXIT.values()) == {1, 2, 10, 12, 20, 21}
+    assert set(ERROR_EXIT.values()) == {1, 2, 10, 11, 12, 20, 21}
     from ticket_queue.exitcodes import REASONS
 
     assert {r for rs in REASONS.values() for r in rs} == set(defs["error_reason"]["enum"])
@@ -635,7 +635,7 @@ def test_real_process_exit_12(tmp_path: Path) -> None:
 
 
 def test_unused_exit_codes_are_not_produced() -> None:
-    assert {11, 13, *range(14, 20)}.isdisjoint(ERROR_EXIT.values())
+    assert {13, *range(14, 20)}.isdisjoint(ERROR_EXIT.values())
 
 
 # --- signals -----------------------------------------------------------------------------------
