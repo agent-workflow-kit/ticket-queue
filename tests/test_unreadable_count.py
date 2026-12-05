@@ -1,8 +1,9 @@
 """The count of unreadable stored ticket rows: ``validate`` and the ``--json`` warning (issue #124).
 
-D-40: only a count is reported (never a key, title, project or byte of a row), covering every
-unreadable ticket row whether or not its ticket would have been hidden, so the number is the same
-for a hidden and a visible ticket.
+D-40: only a count is reported (never a key, title, project or byte of a row), and the
+validate count covers every unreadable ticket row (a damaged tombstone too), so it is the same
+whether or not the ticket would have been hidden. The read-command count excludes damaged
+tombstones (D-34, silent).
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from tests.claimhelpers import good, live
 from tests.cmdhelpers import run
 from tests.fakes import FakeBins
 from tests.helpers import validate_against
@@ -147,6 +149,9 @@ def test_damaged_rows_of_other_tables_are_not_counted(
     sql("UPDATE pins SET key = CAST(x'ff' AS TEXT)")
     sql("UPDATE claims SET site = CAST(x'ff' AS TEXT)")
     sql("UPDATE board_members SET key = CAST(x'fe' AS TEXT) WHERE key = 'AB-5'")
+    sql("UPDATE skips SET key = CAST(x'fd' AS TEXT)")
+    sql("INSERT INTO ticket_state(site, key) VALUES ('main', CAST(x'fc' AS TEXT))")
+    sql("INSERT INTO aliases(site, alias_key, key) VALUES ('main', CAST(x'fb' AS TEXT), 'AB-1')")
     code, body, _ = validate(cfg, capsys)
     assert code == 0 and tickets_check(body) is None
 
@@ -241,14 +246,60 @@ def test_validate_never_runs_the_sweep_and_writes_nothing(
     assert sql("SELECT count(*) FROM claims") != [(0,)]
 
 
+def test_validate_leaves_the_database_files_untouched(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+) -> None:
+    import hashlib
+
+    from ticket_queue import statedir
+
+    cfg = build(tmp_path, monkeypatch, JUNK["invalid_json"])
+    validate(cfg, capsys)  # opens, migrates and checkpoints once: no pending WAL after this
+    base = statedir.state_directory() / "state.db"
+    files = [base, base.with_name("state.db-wal"), base.with_name("state.db-shm")]
+
+    def snapshot() -> list[str | None]:
+        return [hashlib.sha256(f.read_bytes()).hexdigest() if f.exists() else None for f in files]
+
+    before = snapshot()
+    code, _, _ = validate(cfg, capsys)
+    assert code == 12
+    assert snapshot() == before
+
+
+def test_a_sqlite_error_during_the_scan_drops_the_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+) -> None:
+    import sqlite3
+
+    from ticket_queue import cmd_validate
+
+    cfg = build(tmp_path, monkeypatch, JUNK["invalid_json"])
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise sqlite3.DatabaseError("disk image is malformed")
+
+    monkeypatch.setattr(cmd_validate.model, "load_all", broken)
+    code, body, err = validate(cfg, capsys)
+    assert code == 0 and tickets_check(body) is None
+    assert "Traceback" not in err
+
+
 # --- the read commands' --json warning ---------------------------------------------------------
 
-JSON_COMMANDS: list[tuple[str, str, ...]] = [  # type: ignore[assignment]
+JSON_COMMANDS: list[tuple[str, ...]] = [
     ("list",),
     ("list", "--all"),
     ("boards",),
     ("claims",),
     ("next",),
+    ("next", "--claim", "--holder", "h1"),
     ("show", "AB-1"),
     ("why", "AB-1"),
 ]
@@ -264,9 +315,11 @@ def test_a_read_command_carries_the_count_as_a_warning(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
 ) -> None:
     cfg = build(tmp_path, monkeypatch, JUNK["invalid_json"])
     inject("ZZ-2", JUNK["list"])
+    live(fakebin, good("AB-1"), good("AB-3"))
     code, out, err = run(capsys, cfg, *argv, "--json")
     body = json.loads(out)
     assert code == 0
@@ -289,8 +342,10 @@ def test_the_warning_is_absent_when_every_row_is_readable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
 ) -> None:
     cfg = build(tmp_path, monkeypatch, None)
+    live(fakebin, good("AB-1"), good("AB-3"))
     code, out, err = run(capsys, cfg, *argv, "--json")
     assert code == 0 and unreadable_warnings(json.loads(out)) == []
     assert "note:" not in err
@@ -338,6 +393,22 @@ def test_the_warning_is_the_same_for_a_hidden_and_a_visible_ticket(
             _, out, err = run(capsys, cfg, *argv, "--json")
             seen.add((argv, json.dumps(unreadable_warnings(json.loads(out))), err))
     assert len(seen) == 5
+
+
+def test_next_claim_with_nothing_claimable_still_has_one_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fakebin: FakeBins,
+) -> None:
+    cfg = build(tmp_path, monkeypatch, JUNK["invalid_json"])
+    live(fakebin, good("AB-1"))
+    codes = []
+    for _ in range(3):  # the first claims AB-1; the later ones find nothing claimable (exit 22)
+        code, out, _ = run(capsys, cfg, "next", "--claim", "--holder", "h1", "--json")
+        codes.append(code)
+        assert len(unreadable_warnings(json.loads(out))) == 1
+    assert codes[0] == 0 and codes[-1] == 22
 
 
 def test_rerank_carries_the_warning(

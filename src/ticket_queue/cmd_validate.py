@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import os
 import re
+import sqlite3
 from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path
@@ -369,7 +370,7 @@ def _tickets_checks() -> list[Check]:
         with store.Store.open() as opened, opened.read() as conn:
             for _ in model.load_all(conn, junk, hidden_junk):
                 pass
-    except TqError:
+    except (TqError, sqlite3.Error):
         return []
     n = len(junk) + len(hidden_junk)
     if n == 0:
