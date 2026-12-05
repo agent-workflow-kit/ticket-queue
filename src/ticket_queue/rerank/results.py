@@ -15,9 +15,12 @@ is needed; ``rerank_runs`` (v1) counts started runs per local day, for every boa
 from __future__ import annotations
 
 import json
+import math
+import re
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Any
 
 from ..fetch import parse_ts
@@ -26,6 +29,11 @@ from .output_doc import Output
 
 STATE_PREFIX = "rerank_state:"
 BACKOFF_CAP = timedelta(hours=24)
+COST_KEY = "rerank_cost"
+_MICRO = Decimal(1_000_000)
+_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+# a stored day further ahead than this is a clock that jumped (or a damaged row), not a later day
+_DAY_HORIZON = timedelta(days=2)
 
 
 @dataclass(frozen=True)
@@ -265,18 +273,114 @@ def count_start(tx: Tx, now: datetime) -> None:
     )
 
 
-def try_start(tx: Tx, now: datetime, limit: int | None) -> bool:
-    """Count a run as started in this write transaction; False (nothing counted) at the limit.
+def cost_micro(usd: float) -> int:
+    """A cost in whole micro-dollars, rounded up (a sum of these never drifts like float sums)."""
+    return int((Decimal(repr(float(usd))) * _MICRO).to_integral_value(ROUND_CEILING))
 
-    The read and the increment share one ``BEGIN IMMEDIATE`` transaction, so boards starting at
-    the same time cannot all pass a check made earlier. ``limit`` None (a manual run) never
-    refuses.
+
+def cap_micro(max_cost: float | None) -> int | None:
+    """``rerank.max_cost`` in whole micro-dollars (rounded down), None when there is no cap."""
+    if max_cost is None:
+        return None
+    return int((Decimal(repr(float(max_cost))) * _MICRO).to_integral_value(ROUND_FLOOR))
+
+
+def _cost_doc(conn: sqlite3.Connection) -> tuple[str, int, int] | None:
+    """(day, runs with a recorded cost, their micro-dollars) of the stored total, or None."""
+    raw = conn.execute("SELECT value FROM meta WHERE key = ?", (COST_KEY,)).fetchone()
+    if raw is None:
+        return None
+    try:
+        doc = json.loads(raw[0])
+    except (ValueError, RecursionError, TypeError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    day, costed, micro = doc.get("day"), doc.get("costed"), doc.get("micro")
+    if (
+        not isinstance(day, str)
+        or type(costed) is not int
+        or type(micro) is not int
+        or costed < 0
+        or micro < 0
+    ):
+        return None
+    return day, costed, micro
+
+
+def cost_state(conn: sqlite3.Connection, now: datetime) -> tuple[int, int]:
+    """(recorded micro-dollars, runs of the local day without a recorded cost).
+
+    A started run whose cost is not (yet) recorded is unknown: one still in flight, a failed one,
+    one of a command that reports no cost, one started before the total existed. A damaged or
+    older-day total reads as nothing recorded, so every started run of the day is unknown.
+    """
+    day = local_day(now)
+    doc = _cost_doc(conn)
+    started = started_today(conn, now)
+    costed, micro = (doc[1], doc[2]) if doc is not None and doc[0] == day else (0, 0)
+    if costed > started:  # more costed runs than started ones: the row is damaged
+        return 0, started
+    return micro, started - costed
+
+
+def _later_day(stored: str, day: str) -> bool:
+    """True when ``stored`` is a valid date after ``day`` but within the horizon (a real later day).
+
+    Anything else that differs from ``day`` (an invalid date, one beyond the horizon) is damage.
+    """
+    if _DAY.fullmatch(stored) is None:
+        return False
+    try:
+        later, base = date.fromisoformat(stored), date.fromisoformat(day)
+    except ValueError:
+        return False
+    return base < later <= base + _DAY_HORIZON
+
+
+def record_cost(tx: Tx, start: datetime, usd: float) -> None:
+    """Add the cost of a run that started at ``start`` to its start day's total.
+
+    A cost for a day older than the stored total's is dropped (that day no longer counts); a
+    stored day that is no valid date, or too far ahead to be real, is damage and is overwritten.
+    A negative or non-finite cost is ignored (the run stays unknown).
+    """
+    if not math.isfinite(usd) or usd < 0:
+        return
+    day = local_day(start)
+    doc = _cost_doc(tx.conn)
+    if doc is not None and _later_day(doc[0], day):
+        return
+    costed, micro = (doc[1], doc[2]) if doc is not None and doc[0] == day else (0, 0)
+    tx.set_meta(
+        COST_KEY,
+        json.dumps(
+            {"day": day, "costed": costed + 1, "micro": micro + cost_micro(usd)},
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+    )
+
+
+def try_start_reason(tx: Tx, now: datetime, limit: int | None, cap: int | None) -> str | None:
+    """Count a run as started in this write transaction; the skip reason (nothing counted) if not.
+
+    The reads and the increment share one ``BEGIN IMMEDIATE`` transaction, so boards starting at
+    the same time cannot all pass a check made earlier. ``limit`` None (a manual run) is never
+    refused by ``daily_limit``; ``cap`` None (a manual run, or no ``rerank.max_cost``) is never
+    refused by the cost gate.
     """
     if limit is not None:
         row = tx.conn.execute(
             "SELECT started FROM rerank_runs WHERE day = ?", (local_day(now),)
         ).fetchone()
         if row is not None and int(row[0]) >= limit:
-            return False
+            return "daily_limit"
+    if cap is not None:
+        spent, unknown = cost_state(tx.conn, now)
+        if spent >= cap:
+            return "max_cost"
+        if unknown > 0:
+            return "max_cost_unknown"
     count_start(tx, now)
-    return True
+    return None

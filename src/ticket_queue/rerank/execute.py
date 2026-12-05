@@ -137,9 +137,25 @@ def skipped(board: str, reason: str) -> dict[str, Any]:
     return _result(board, "skipped", reason)
 
 
+_SKIP_NOTES = {
+    "max_cost_unknown": (
+        "automatic re-rank paused until the next local day: a run started today has no recorded "
+        "cost (failed, still running, or a custom rerank.command). Raising rerank.max_cost does "
+        "not lift it; removing the cap does. A manual `rerank` runs regardless but does not "
+        "clear the block."
+    ),
+    "max_cost": (
+        "today's recorded cost reached rerank.max_cost; automatic re-rank resumes at the next "
+        "local day (or raise or remove the cap); `rerank` runs manually."
+    ),
+}
+
+
 def _skip_result(
     board: str, reason: str, prepared: _Prepared | None, candidates: int, notes: list[str]
 ) -> BoardResult:
+    if reason in _SKIP_NOTES:
+        notes = [*notes, f"re-rank of board {board} skipped: {_SKIP_NOTES[reason]}"]
     return BoardResult(
         _result(
             board,
@@ -227,6 +243,7 @@ def _run(
         stored = results.latest(conn, board)
         state = results.get_state(conn, board)
         today = results.started_today(conn, now)
+        spent, unknown = results.cost_state(conn, now)
     owned = [r.candidate for r in view.ranked if r.candidate.board == board]
     chosen = rerank_apply.select(owned, cfg.resolve("rerank.top_n", board=board))
     keys = [c.ticket.key for c in chosen]
@@ -252,6 +269,9 @@ def _run(
         min_interval=grammars.parse_duration(rr.min_interval, "rerank.min_interval"),
         daily_limit=rr.daily_limit,
         now=now,
+        max_cost_micro=results.cap_micro(rr.max_cost),
+        cost_spent_micro=spent,
+        cost_unknown=unknown,
     )
     reason = triggers.skip_reason(plan)
     if reason is not None:
@@ -305,11 +325,17 @@ def _run(
         with store.write() as tx:  # the run counts as started, whatever happens next
             lease.assert_held(tx)
             at = clock()
-            # the limit is checked again here, in the transaction that counts the start: boards
-            # running at once cannot all pass a check made before. A manual run has no limit.
-            if not results.try_start(tx, at, None if manual else plan.daily_limit):
-                _log_skip(ctx, tx, log, board, "daily_limit")
-                return _skip_result(board, "daily_limit", prepared, len(chosen), notes)
+            # the limits are checked again here, in the transaction that counts the start: boards
+            # running at once cannot all pass a check made before. A manual run has none.
+            blocked = results.try_start_reason(
+                tx,
+                at,
+                None if manual else plan.daily_limit,
+                None if manual else plan.max_cost_micro,
+            )
+            if blocked is not None:
+                _log_skip(ctx, tx, log, board, blocked)
+                return _skip_result(board, blocked, prepared, len(chosen), notes)
             state = triggers.started(state, at, run_id)
             results.set_state(tx, board, state)
         try:
@@ -333,6 +359,8 @@ def _run(
                     cost_usd=cost_usd,
                 )  # fmt: skip
                 results.set_state(tx, board, triggers.after_success(state, run_id))
+                if cost_usd is not None:  # counted under the day the run started
+                    results.record_cost(tx, at, cost_usd)
                 # the slot got the fitted document, so only this run knows what was dropped
                 fields = {**outcome.log_fields(), "candidates_dropped": len(dropped)}
                 tx.append_log(log, _log_fields(ctx, board, fields, None))

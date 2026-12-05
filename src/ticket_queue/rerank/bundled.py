@@ -102,7 +102,10 @@ def _cost(value: Any) -> float | None:
     """A finite, non-negative number (not a boolean), else None: the cost is advisory."""
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:  # an int too large for a float
+        return None
     return number if math.isfinite(number) and number >= 0 else None
 
 

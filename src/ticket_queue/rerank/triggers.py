@@ -8,7 +8,9 @@ refresh) is skipped, the first matching reason in this order, when:
 ``rerank_disabled`` (the global switch, or the board's own, is off), ``no_candidates``,
 ``unchanged`` (the input hash equals the last valid, unexpired result's), ``backoff`` (a failed
 run's wait has not passed), ``min_interval`` (the last started run is too recent) or
-``daily_limit`` (the runs started today reached the limit). A stored instant more than
+``daily_limit`` (the runs started today reached the limit), ``max_cost`` (``rerank.max_cost`` is set
+and the day's recorded cost reached it) or ``max_cost_unknown`` (it is set and a run started today
+has no recorded cost). A stored instant more than
 ``max(min_interval, 24 h)`` ahead of now is ignored.
 
 The comparison at each boundary is inclusive for the run: a run exactly ``min_interval`` after the
@@ -37,6 +39,9 @@ class Plan:
     min_interval: timedelta
     daily_limit: int
     now: datetime
+    max_cost_micro: int | None = None  # rerank.max_cost; None: no cap
+    cost_spent_micro: int = 0  # recorded cost of the local day's runs
+    cost_unknown: int = 0  # the day's started runs with no recorded cost (in flight included)
 
 
 def skip_reason(plan: Plan) -> str | None:
@@ -61,6 +66,11 @@ def skip_reason(plan: Plan) -> str | None:
         return "min_interval"
     if plan.started_today >= plan.daily_limit:
         return "daily_limit"
+    if plan.max_cost_micro is not None:
+        if plan.cost_spent_micro >= plan.max_cost_micro:
+            return "max_cost"
+        if plan.cost_unknown > 0:
+            return "max_cost_unknown"
     return None
 
 

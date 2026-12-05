@@ -19,7 +19,8 @@ from .bundledhelpers import fake_sid
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [(0, 0.0), (1.5, 1.5), (0.0123, 0.0123), (-0.01, None), (float("inf"), None),
-     (float("nan"), None), (True, None), ("1", None), (None, None), ([1], None), ({}, None)],
+     (float("nan"), None), (True, None), ("1", None), (None, None), ([1], None), ({}, None),
+     (10**400, None), (-(10**400), None)],
 )  # fmt: skip
 def test_cost_is_a_finite_non_negative_number_or_none(raw: object, expected: float | None) -> None:
     assert bundled._cost(raw) == expected

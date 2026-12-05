@@ -203,6 +203,20 @@
           "maximum": 2147483647,
           "default": 8
         },
+        "max_cost": {
+          "oneOf": [
+            {
+              "type": "number",
+              "minimum": 0.000001,
+              "maximum": 10000
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "USD per machine-local day: automatic runs are blocked once the recorded costs of the day's runs reach it, or when any run of the day has no recorded cost (a gate before launch, not a hard spend limit). Null: no cap."
+        },
         "auto": {
           "type": "boolean",
           "default": false
