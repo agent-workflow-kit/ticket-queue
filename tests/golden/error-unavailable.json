@@ -1,0 +1,1 @@
+{"error": {"code": "unavailable", "message": "the store <TMP>/state.db cannot be read. Hint: it may be damaged or not a ticket-queue store; move it aside (or restore a backup) and run `ticket-queue refresh` to rebuild it", "reason": null, "details": {}}}

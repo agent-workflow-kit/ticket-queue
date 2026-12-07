@@ -1,0 +1,1 @@
+{"error": {"code": "not_found", "message": "AB-9 is in no pool: nothing stored holds it", "reason": null, "details": {"key": "AB-9", "boards": [{"board": "zeta", "site": "main", "source": {"query": "mine"}}, {"board": "alpha", "site": "other", "source": {"projects": ["ABC"]}}, {"board": "mid", "site": "main", "source": {"labels": ["x"]}}]}}}
